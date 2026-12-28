@@ -577,10 +577,23 @@ def cmd_score(args: argparse.Namespace) -> int:
         raise ValueError("provide either --transcript or --results")
 
     graded_rows = [r for r in rows if r["binary_pass"] is not None]
+    contaminated_a = [
+        str(r.get("run_id") or r["task_id"])
+        for r in rows
+        if r["arm"] == "A"
+        and (
+            r["skill_reads"] > 0
+            or r["blood_probe_calls"] > 0
+            or r["hook_denials"] > 0
+            or r["hook_asks"] > 0
+        )
+    ]
     report = {
         "schema_version": 1,
         "rows": rows,
         "macro": macro_summary(graded_rows, require_paired=bool(args.results)) if graded_rows else {},
+        "arm_a_contaminated": bool(contaminated_a),
+        "contaminated_arm_a_runs": contaminated_a,
     }
     if args.json:
         print(json.dumps(report, indent=2))
@@ -595,6 +608,14 @@ def cmd_score(args: argparse.Namespace) -> int:
             )
         for arm, info in report["macro"].items():
             print(f"MACRO [{arm}]: tasks={info['tasks']} pass_rate={info['macro_pass_rate']:.4f}")
+        if contaminated_a:
+            print(
+                f"ERROR: Arm A contamination detected in {contaminated_a} "
+                "(global agy-blood was likely enabled in Antigravity config; disable it before running Arm A).",
+                file=sys.stderr,
+            )
+    if contaminated_a and not getattr(args, "allow_contaminated_a", False):
+        return 2
     return 0
 
 
@@ -618,6 +639,7 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--workspace", help="Workspace to grade with grade.py if binary_pass is omitted.")
     p_score.add_argument("--binary-pass", type=int, choices=(0, 1), help="Explicit graded result (0 or 1).")
     p_score.add_argument("--results", help="JSON manifest/list of completed runs with transcript_path.")
+    p_score.add_argument("--allow-contaminated-a", action="store_true", help="Exit 0 even if Arm A transcripts show agy-blood skill/probe/hook usage.")
     p_score.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_score.set_defaults(func=cmd_score)
 

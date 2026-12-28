@@ -3281,6 +3281,49 @@ class TestV070Upgrades(unittest.TestCase):
         self.assertEqual(p_sc.returncode, 0, p_sc.stdout + p_sc.stderr)
         self.assertTrue(json.loads(p_sc.stdout).get("examples"))
 
+    def test_run_ab_score_fails_closed_on_arm_a_contamination(self) -> None:
+        run_ab_py = ROOT / "evals" / "run_ab.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            clean_a = t / "clean_a_transcript_full.jsonl"
+            clean_a.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 50}) + "\n",
+                encoding="utf-8",
+            )
+            dirty_a = t / "dirty_a_transcript_full.jsonl"
+            dirty_a.write_text(
+                json.dumps({
+                    "type": "PLANNER_RESPONSE",
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 60,
+                    "tool_calls": [{"name": "read_file", "args": {"Path": "/x/.gemini/config/plugins/agy-blood/skills/blood/SKILL.md"}}],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            p_ok = subprocess.run(
+                [sys.executable, str(run_ab_py), "score", "--transcript", str(clean_a), "--task", "T1_api_reuse", "--arm", "A", "--binary-pass", "1", "--json"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertFalse(json.loads(p_ok.stdout)["arm_a_contaminated"])
+
+            p_bad = subprocess.run(
+                [sys.executable, str(run_ab_py), "score", "--transcript", str(dirty_a), "--task", "T1_api_reuse", "--arm", "A", "--binary-pass", "1", "--json"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+            d_bad = json.loads(p_bad.stdout)
+            self.assertTrue(d_bad["arm_a_contaminated"])
+            self.assertEqual(d_bad["contaminated_arm_a_runs"], ["T1_api_reuse"])
+
+            p_allow = subprocess.run(
+                [sys.executable, str(run_ab_py), "score", "--transcript", str(dirty_a), "--task", "T1_api_reuse", "--arm", "A", "--binary-pass", "1", "--allow-contaminated-a", "--json"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_allow.returncode, 0, p_allow.stdout + p_allow.stderr)
+            self.assertTrue(json.loads(p_allow.stdout)["arm_a_contaminated"])
+
 
 if __name__ == "__main__":
     unittest.main()
