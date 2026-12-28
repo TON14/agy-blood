@@ -17,7 +17,7 @@ Order: `blood test --list SYM` → `-k`/`--exact`/`--tag`/`--skip-tag`/`--failed
 - **`--trace` is a switch** (not `--trace=VAL`): `--trace TEST`, `--trace --seed S TEST`, or `--trace --replay TOKEN`.
 - Gotchas: exit `2` = zero matches; `--all-reaching` widens beyond sibling `*_tests.blood` + 1-hop callers; `--fuzz` is VM only and rejects `--guard`; `--dev` (`-O0`, default) vs `--release` (`-O3`); `--asan`/`--tsan`/`--ubsan` are C/Obj-C only.
 - Test env: `BLOOD_TEST_TIMEOUT_MS`, `BLOOD_TEST_VM`, `BLOOD_TEST_CC`, `BLOOD_TEST_COHORT`, `BLOOD_TEST_ALL_REACHING`, `BLOOD_TEST_PROFILE`, `BLOOD_NO_VERDICT_CACHE`.
-- Layers/fakes: `std.sys.MemFs()` (0-arg), `std.r#test.TempDir`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`, `std.tasks.Tasks.Deterministic` + `SimClock` (VM), `std.test.{verify_*_contract,expect_trap_kind,assert_clang_c11}`.
+- Layers/fakes: `provide { std.sys.MemFs() }` (0-arg in-memory layer, zero caps; standalone struct is `std.r#test.MemFs.new()`, not `std.sys.MemFs.*`), `std.r#test.TempDir` (host effects → `--engine native`), `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`, `std.tasks.Tasks.Deterministic` + `SimClock` (VM), `std.test.{verify_*_contract,expect_trap_kind,assert_clang_c11}`. **Custom host-service `layer`s** (`std.sys.Fs`/`Net`) require declaring that capability in `test_caps` (`test_caps: [.Fs]`) — prefer built-in `MemFs()` / `SimHost` which need zero host caps.
 - Fault injection: `std.sim.{SimHost,SimFsFaults,sim_fs_cut_sweep,NetFaults}`, `bsqlite.TraceDisk`, `gpu.Gpu.Sim`, `sql.{ReadOnly,QueryBudget,SlowLog,Recorder,sqlite.Memory}`, `http.{Call.Loopback,Client.Stub}`, `ui.app.Runner.open_headless`.
 
 ## 2. `pkg/verify`
