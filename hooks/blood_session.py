@@ -295,6 +295,19 @@ def build_message(payload: dict) -> str | None:
     if os.environ.get("BLOOD_DAEMON") == "1":
         lines.append("- Daemon: BLOOD_DAEMON=1 enabled (check/build use resident daemon)")
 
+    lint_cfgs: list[str] = []
+    for root, _ in roots:
+        try:
+            if (root / "blood-lint.json").is_file():
+                lint_cfgs.append(root.name)
+        except OSError:
+            continue
+    if lint_cfgs:
+        shown = lint_cfgs[:5]
+        if len(lint_cfgs) > 5:
+            shown.append(f"+{len(lint_cfgs) - 5} more")
+        lines.append(f"- Lint config: blood-lint.json in {', '.join(shown)}")
+
     lines.append("- Docs: `blood guide [topic]`, `blood map --sig`, `blood show --docs`. Inner loop: `blood test`; finish gate: `blood check && blood lint`.")
     return "\n".join(lines)
 

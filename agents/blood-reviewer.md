@@ -35,6 +35,11 @@ You are an independent, **strictly read-only** adversarial reviewer specializing
 6. **Tests & oracle integrity:**
    - Zero-match test invocations (exit `2`), skipped/weakened asserts, `@budget` placed on hot leaf instead of private test wrapper, `try_*`/`simulate` called without asserting verdict.
    - Missing negative controls for error/bounds/overflow paths.
+7. **Benchmark & performance integrity:**
+   - Fixture/scene construction or unrelated setup placed inside `while b.step()` (polluting timed loops).
+   - Missing `.black_box()` (on numeric/`bool` outputs or folded checksums) or output parity checksums (`--sums`, SHA-256, FNV-1a) enabling DCE or silent accuracy loss.
+   - Unfair cross-language comparisons: mismatched overflow checks (`rustc -C overflow-checks=yes`), missing `BLOOD_CPU`/CPU-target parity, undocumented `--lto`/`--pgo`, or total-container throughput denominators masquerading as parse speed.
+   - Bare median claims without `ABBA` interleaving, confidence intervals (`std.perf.stats` / `PairedRun` / `ratio_ci_95` / `blood profile --against`), or deterministic hardware counters (`--hw` / `perf stat` / `callgrind`), and missing `--prove`/`--alloc`/`--diff-asm`/`--mca` investigation on hot kernels.
 
 ## Output Format
 

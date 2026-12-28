@@ -1,11 +1,11 @@
 ---
 name: blood-verify-perf
-description: Verification, property testing, fuzzing, model checking (pkg/verify), profiling, benchmarking, @budget, and @overflow workflows in Blood. Use when writing seeded/tape tests, diagnosing fuzz failures, running model/mutation checks, investigating allocations/clones/slowdowns, or tuning release builds.
+description: Verification, property testing, fuzzing, model checking (pkg/verify), profiling, benchmarking (blood bench/profile, std.perf, std.perf.stats, PairedRun), @budget, and @overflow workflows in Blood. Use when writing seeded/tape tests, diagnosing fuzz failures, running model/mutation checks, investigating allocations/clones/slowdowns, designing cross-language benchmarks, or tuning release builds.
 ---
 
 # Blood Verification & Performance
 
-Read `blood guide testing` and `blood guide perf` first for exact current signatures in the installed toolchain.
+Read `blood guide testing` and `blood guide perf` first, and check exact live APIs with `blood map --sig 'std.perf.*'` and `blood map --sig 'std.perf.stats.*'` before writing custom harnesses.
 
 ## 1. Testing, Fuzzing & Determinism
 
@@ -31,26 +31,41 @@ Check `blood map --sig 'verify.*'` after adding `verify`.
 - Simulation & mutation testing: `verify.simulate` / `simulate_with`, `verify.breaks(mutant, proof, .{}).assert_caught()`, `verify.assert_all_break(checks)`.
 - Verify proof verdicts explicitly: `try_*`, `simulate`, and `verify.campaign` do not assert on their own.
 
-## 3. Profiling & Benchmarking
+## 3. Built-in `blood bench`, `blood profile` & `std.perf`
 
-Measure on the same machine, one change at a time, interleaving old and new runs:
+Do **not** hand-roll naive `warmup + iters` + bare `median`/`p95` harnesses in Python/shell before checking what Blood already ships (and probe which host tools exist: `perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `taskset`):
 
 | Goal | Command |
 |---|---|
 | Compiler stage cost | add `--self-profile` (`--self-profile-json`, `--self-profile-trace FILE`) |
-| Hot lines / callers | `blood profile ENTRY --lines` (`--callers SUBSTR`) |
-| Generated assembly | `blood profile ENTRY --fn SUBSTR --asm` |
+| Microbenchmarks | `blood bench [-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--save REF] [--compare REF] [--sums TSV] [--twin NAME]` |
+| Hot lines / callers / flamegraph | `blood profile ENTRY --lines`, `--callers SUBSTR`, `--folded PATH`, `--samply` |
+| Assembly / diff / pipeline | `blood profile ENTRY --fn SUBSTR --asm`, `--diff-asm PATH[:SYM]`, `--mca` |
 | Allocations & leaks at exit | `blood profile ENTRY --alloc`, `--heap-live` |
-| Remaining traps / spills / proofs | `blood profile ENTRY --static`, `--prove` |
+| Remaining traps / proofs before LLVM | `blood profile ENTRY --static`, `--prove` |
+| PGO profile counts | `blood profile --profdata PATH` (counts, not time) |
 | Regression gate | `blood profile ENTRY --save TAG` then `--compare TAG` (exits `2` on regression) |
-| Head-to-head rival | `blood profile ENTRY --against CMD --runs 6` (even runs >= 6) |
-| Microbenchmarks | `blood bench [-k SUBSTR] [--samples N] [--hw] [--save TAG] [--compare REF]` |
+| Paired rival comparison | `blood profile ENTRY --against CMD --runs 6 [--warmup N] [--sums TSV]` (even runs >= 6) |
+| Thread scaling | `blood profile ENTRY --threads LIST` (plus `--bin PATH`, `--cdylib`, `--no-checksum`) |
+
+Built-in Blood statistics & PMU modules (verify exact signatures via `blood map --sig 'std.perf.*'` and `'std.perf.stats.*'`):
+- **`std.perf.stats`:** `build_abba_schedule`, `abba_order`, `analyze` / `analyze_ns`, `VerdictConfig`, `PerfVerdict` (`ci()`, `ratio()`, `reason()`), `InconclusiveReason`, `is_bimodal`, `summarize_spread_ns`, `relative_iqr`, `relative_mad`, `resample_median`.
+- **`std.perf` pairing & PMU:** `PairedRun`, `PairedReport`, `PairOrder`, `ratio_ci_95` (unpaired 95% Hodges-Lehmann `cur/prev` CI; `< 1.0` is faster, opposite of paired `PairedReport.verdict` `base/cand`), `Bencher.step_hw(mut b, hw)`, `HwCounters` (`open_profile_core`, `open_profile_aux`, `open_profile_mem` — `needs { std.sys.Process }`, `read_stlf`), `InstCounter`, `PerfSampler`, `RusageDelta`, `EpochLock`.
+- **In-code counters:** `std.perf.now_ns()`, `heap_allocs()`, `heap_bytes()`, `buffer_copies()`, `steps()`, `rss_bytes()`, `peak_rss_bytes()`, `x.black_box()` (numeric/`bool` primitives).
 
 - `bench_*` functions must be `pub fn bench_x(mut b: std.perf.Bencher) -> u64` with no `needs`, `fails`, `requires`, or type params.
 - Release builds keep overflow checks by default — compare against rivals compiled with overflow checks enabled and the same CPU target.
 - Tuning knobs: `--opt 3`, `--lto thin` (Linux requires `ld.lld`), `--pgo generate` -> `--pgo use=merged.profdata`, `BLOOD_CPU=native|generic|<cpu>` (default `x86-64-v3` / `apple-m1`), `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`.
 
-## 4. Budgets, Overflow & Zero-Clone Hot Paths
+## 4. Benchmark Integrity Checklist
+
+- **Setup outside the timed loop:** build fixtures, scenes, and input buffers *before* `while b.step()`. Never allocate or construct synthetic test inputs inside the measured loop unless explicitly benchmarking construction.
+- **Anti-DCE & parity:** pass numeric/`bool` outputs or folded checksums through `.black_box()`, return them, and assert byte-exact output parity (`--sums`, SHA-256, or FNV-1a) across every rival and optimization pass.
+- **Honest throughput denominator:** measure MB/s against the bytes actually parsed/processed (e.g., JSON chunk bytes), never total container size when a large payload is only viewed zero-copy.
+- **Control noise:** separate **cold** vs **warm** runs; pin cores (`taskset -c 0`) for single-thread wall-clock runs; record CPU governor (`powersave` vs `performance`), `perf_event_paranoid`, compiler versions, and exact flags (`BLOOD_CPU`, `--lto`, `--pgo`, rival `-C overflow-checks=yes`) in the report.
+- **Interleave & test significance:** use `ABBA` scheduling and confidence intervals (`std.perf.stats` / `PairedRun` / `ratio_ci_95` or `blood profile --against`), plus deterministic hardware counters (`--hw` / `perf stat` / `callgrind`) on noisy hosts. Use external `valgrind --tool=dhat`/`heaptrack` when comparing heap profiles across C++/Rust/Blood, and `perf c2c` for false sharing.
+
+## 5. Budgets, Overflow & Zero-Clone Hot Paths
 
 - `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: compile-time error in `const`, runtime trap in `fn`. Budgets inhibit inlining — attach them to a private test wrapper, never a hot leaf.
 - `@overflow(wrap)`: wraps `+ - *` and unary `-`, masks shift counts; `/ 0`, `MIN / -1`, and `MIN % -1` still trap.

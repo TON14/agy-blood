@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -179,11 +180,13 @@ class TestSessionHook(unittest.TestCase):
         self.assertEqual(run_hook(HOOK_SCRIPT_SESSION, "{not json"), {})
         self.assertEqual(run_hook(HOOK_SCRIPT_SESSION, "[]"), {})
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
     def test_detects_pin_ignoring_comments_and_raw_strings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             ws = t / "my-blood-app"
             ws.mkdir()
+            (ws / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
             (ws / "workspace.blood").write_text(
                 '// comment toolchain: "9.9.9"\n'
                 'Workspace {\n'
@@ -219,7 +222,9 @@ class TestSessionHook(unittest.TestCase):
             self.assertIn("SKILL.md", msg)
             self.assertIn("UPGRADE.md", msg)
             self.assertIn("BLOOD_DAEMON=1", msg)
+            self.assertIn("blood-lint.json", msg)
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
     def test_flags_pin_mismatch_and_old_clang_not_apple_clang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -255,6 +260,7 @@ class TestSessionHook(unittest.TestCase):
             )
             self.assertNotIn("Clang:", out_apple["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
     def test_failed_version_reports_unknown_and_failed_blood_cc(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -320,6 +326,7 @@ class TestStopHook(unittest.TestCase):
                 {"decision": "allow"},
             )
 
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
     def test_dirty_detection_and_real_json_shapes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
@@ -397,6 +404,39 @@ class TestStopHook(unittest.TestCase):
             # Clean blood check -> allow.
             make_fake_bin(bindir, "blood", 'echo \'{"ok":true,"diagnostics":[]}\'; exit 0')
             self.assertEqual(run_hook(HOOK_SCRIPT_STOP, payload, env_extra=env), {"decision": "allow"})
+
+    @unittest.skipUnless(shutil.which("blood"), "real blood CLI not on PATH")
+    def test_stop_hook_against_real_blood_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "realpkg"
+            ws.mkdir()
+            init_git_repo(ws)
+            (ws / "package.blood").write_text('Package { name: "realpkg" }\n', encoding="utf-8")
+            (ws / "main.blood").write_text(
+                "namespace realpkg\npub fn main() -> u8 { 0 }\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "."], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(ws), check=True)
+            payload = {
+                "cwd": str(ws),
+                "workspacePaths": [str(ws)],
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+            }
+            # Valid change -> allow.
+            (ws / "main.blood").write_text(
+                "namespace realpkg\npub fn main() -> u8 { 42 }\n", encoding="utf-8"
+            )
+            self.assertEqual(run_hook(HOOK_SCRIPT_STOP, payload), {"decision": "allow"})
+
+            # Broken syntax -> continue with real Blood diagnostics.
+            (ws / "main.blood").write_text(
+                "namespace realpkg\npub fn main( -> u8 { 42 }\n", encoding="utf-8"
+            )
+            out = run_hook(HOOK_SCRIPT_STOP, payload)
+            self.assertEqual(out["decision"], "continue")
+            self.assertIn("syntax_error", out["reason"])
+            self.assertIn("main.blood:2:14", out["reason"])
 
 
 if __name__ == "__main__":
