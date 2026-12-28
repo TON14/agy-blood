@@ -595,6 +595,18 @@ def check_guard_parity(snap: dict) -> dict:
         )
     )
 
+    cache_ask_ok = (
+        blood_guard.check_run_command("blood cache prune").get("decision") == "ask"
+        and blood_guard.check_run_command("blood cache prune --dry-run") == {}
+    )
+    checks.append(
+        (
+            "guard.cache_prune_dry_run",
+            cache_ask_ok,
+            "blood_guard failed cache prune / --dry-run contract",
+        )
+    )
+
     missing = [detail for _name, ok, detail in checks if not ok]
     found = len(checks) - len(missing)
     return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
@@ -817,6 +829,28 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
         [sys.executable, str(probe), "--search", "moved_read_param", "--scope", "guide", "--deep-guides", "--json"]
     )
     checks.append(("search.deep_guides(moved_read_param)", drc == 0 and bool(json.loads(dout).get("guide_deep"))))
+
+    mt_rc, mt_out, _ = run_cmd([sys.executable, str(probe), "--search", "write text", "--scope", "std", "--json"])
+    checks.append(("search.multi_token(write text)", mt_rc == 0 and any("write_text" in x for x in json.loads(mt_out).get("std", []))))
+
+    # --explain
+    ex_rc, ex_out, _ = run_cmd([sys.executable, str(probe), "--explain", "moved_read_param", "--json"])
+    checks.append(("explain.moved_read_param", ex_rc == 0 and bool(json.loads(ex_out).get("ok"))))
+    ex_trap_rc, ex_trap_out, _ = run_cmd([sys.executable, str(probe), "--explain", "bounds_check", "--json"])
+    checks.append(("explain.bounds_check", ex_trap_rc == 0 and bool(json.loads(ex_trap_out).get("ok"))))
+    ex_miss_rc, _, _ = run_cmd([sys.executable, str(probe), "--explain", "definitely_unknown_code_999", "--json"])
+    checks.append(("explain.unknown_rc_nonzero", ex_miss_rc != 0))
+
+    # --health
+    h_rc, h_out, _ = run_cmd([sys.executable, str(probe), "--health", "--cwd", str(pkg_ws), "--json"])
+    checks.append(("health.live", h_rc == 0 and bool(json.loads(h_out).get("ok"))))
+
+    # --lsp doc-symbols
+    lsp_rc, lsp_out, _ = run_cmd(
+        [sys.executable, str(probe), "--lsp", "doc-symbols", "--cwd", str(pkg_ws), "--file", "main.blood", "--json"]
+    )
+    lsp_data = json.loads(lsp_out) if lsp_out.strip() else {}
+    checks.append(("lsp.doc_symbols", lsp_rc == 0 and bool(lsp_data.get("ok")) and int(lsp_data.get("total", 0)) >= 1))
 
     # --env
     erc, eout, _ = run_cmd([sys.executable, str(probe), "--env", "--cwd", str(pkg_ws), "--json"])

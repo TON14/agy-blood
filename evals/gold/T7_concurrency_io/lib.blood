@@ -1,0 +1,47 @@
+namespace t7_concurrency_io
+
+pub fn fanout_sum(values: [u64]) -> u64 needs { std.tasks.Tasks } {
+    if values.len() == 0 {
+        return 0
+    }
+    let total = std.sync.Shared.new_atomic<u64>(0)
+    let mid = values.len() / 2
+    let lo_sum: u64 = 0
+    for i in 0u64..mid {
+        lo_sum += values[i]
+    }
+    let hi_sum: u64 = 0
+    for i in mid..values.len() {
+        hi_sum += values[i]
+    }
+    scope {
+        let t1 = fork {
+            let h = total.share()
+            defer std.sync.Shared.release_atomic(move h)
+            h.with { a => let _ = a.fetch_add(lo_sum, .Relaxed) }
+        }
+        let t2 = fork {
+            let h = total.share()
+            defer std.sync.Shared.release_atomic(move h)
+            h.with { a => let _ = a.fetch_add(hi_sum, .Relaxed) }
+        }
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+    }
+    let out = total.with { a => a.load(.Acquire) }
+    std.sync.Shared.release_atomic(move total)
+    out
+}
+
+pub fn send_all_nonblocking(fd: std.os.Fd, payload: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let total = payload.len()
+    let sent: u64 = 0
+    while sent < total {
+        let n = std.sys.Net.send_from(fd, payload, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            e => fail e,
+        }
+        sent += n
+    }
+    sent
+}

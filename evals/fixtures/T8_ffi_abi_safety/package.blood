@@ -1,0 +1,4 @@
+Package {
+    name: "t8_ffi_abi_safety"
+    caps: []
+}

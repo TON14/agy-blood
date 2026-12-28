@@ -23,6 +23,7 @@ Companion to `skills/blood-verify-perf/SKILL.md`. Check `blood bench -h` and `bl
 - `BLOOD_CPU=native|generic|x86-64-v4|-mno-simd128|no-simd128` (`-mno-*` replaces `-march=x86-64-v3` on x86-64; cross-arch ignores `BLOOD_CPU` except `generic`/Wasm `no-simd128`).
 - Build/cache env: `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`.
 - Mem debug: `BLOOD_RT_SCRUB=1`, `BLOOD_RT_NOCACHE=1`, `BLOOD_RT_GUARD=1`.
+- Bundled `blood-dev` companion (ships next to `blood`): `blood-dev strobe --cmd-a A --cmd-b B --runs N --json` (interleaved ABBA harness), `blood-dev ab <base-bin> <cand-bin> -- <args>` (isolated AB/BA compiler diff), `blood-dev verify --scrub`, `blood-dev release-check` (ABI/GLIBC/hygiene check without binutils).
 
 ## 4. Integrity, `@budget` & `@overflow`
 

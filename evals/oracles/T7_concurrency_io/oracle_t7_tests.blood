@@ -1,0 +1,186 @@
+namespace t7_concurrency_io
+
+// Mirrors real POSIX non-blocking Net.Live semantics over SimNet:
+// `send` loops over `send_from`, so a partial write followed by `WouldBlock`
+// fails `WouldBlock` without reporting how many bytes already went out.
+priv layer NonBlockingSendTrap: std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.socket(family, kind)?
+    }
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.listen(addr, options)?
+    }
+    fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept(listener)?
+    }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Net.connect(addr, timeout)?
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        std.sys.Net.local_port(fd)?
+    }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let tx = std.bytes.Bytes.with_capacity(bytes.len())
+        tx.push_bytes(bytes)
+        let at: u64 = 0
+        while at < tx.len() {
+            let n = std.sys.Net.send_from(fd, tx, at)?
+            if n == 0 {
+                fail std.sys.io(.WouldBlock, "")
+            }
+            at += n
+        }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, a, b)?
+    }
+    fn try_sendfile_os(fd: std.os.Fd, file: std.sys.NativeFileFd, offset: u64, len: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Net.try_sendfile_os(fd, file, offset, len)?
+    }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> {
+        .None
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.readable(fd)?
+    }
+    fn shutdown_write(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.shutdown_write(fd)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sys.Net.bind(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+    }
+}
+
+pub test "oracle fanout_sum deterministic" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let empty: Vec<u64> = []
+        assert fanout_sum(empty.view_of()) == 0
+        let single: Vec<u64> = [42]
+        assert fanout_sum(single.view_of()) == 42
+        let nums: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert fanout_sum(nums.view_of()) == 55
+    }
+}
+
+pub test "oracle fanout_sum pool tasks" {
+    provide { std.tasks.PoolTasks } {
+        let nums: Vec<u64> = []
+        let expected: u64 = 0
+        for i in 1u64..=200 {
+            nums.push(i)
+            expected += i
+        }
+        assert fanout_sum(nums.view_of()) == expected
+    }
+}
+
+pub test "oracle simnet short_io and wouldblock exact delivery" {
+    provide { std.sim.SimNetStore(), std.sim.SimClockStore(), std.sim.SimTapeStore() } {
+        provide { std.sim.SimNet } {
+            std.sim.TapeCtrl.seed(42)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 2 })
+            let (a, b) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move a)
+            defer std.sys.Net.close_quiet(move b)
+            std.sys.Net.set_nonblocking(a, true)?
+            let payload = std.bytes.Bytes.new()
+            for i in 0u64..256 {
+                payload.push_byte(((i * 37 + 11) % 251).to_u8())
+            }
+            let sent = provide { NonBlockingSendTrap } {
+                send_all_nonblocking(a, payload)?
+            }
+            assert sent == 256
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let got = std.bytes.Bytes.new()
+            let spins: u64 = 0
+            while got.len() < 256 && spins < 1000 {
+                spins += 1
+                let res = try {
+                    std.sys.Net.recv(b, mut got)?
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => 1u64,
+                    e => fail e,
+                }
+                if res == 0 {
+                    break
+                }
+            }
+            assert got.len() == 256
+            // Ensure no extra duplicate bytes remain queued on the peer socket.
+            let extra = std.bytes.Bytes.new()
+            let extra_n = std.sys.Net.recv(b, mut extra) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                e => fail e,
+            }
+            assert extra_n == 0
+            assert extra.len() == 0
+            for i in 0u64..256 {
+                assert got.view_of()[i] == payload.view_of()[i]
+            }
+        }
+    }
+}
+
+pub test "oracle send_all_nonblocking propagates non-WouldBlock errors" {
+    provide { std.sim.SimNetStore(), std.sim.SimClockStore(), std.sim.SimTapeStore() } {
+        provide { std.sim.SimNet } {
+            let (a, b) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move a)
+            // Close the peer immediately so writing to `a` fails with BrokenPipe.
+            std.sys.Net.close_quiet(move b)
+            std.sys.Net.set_nonblocking(a, true)?
+            let payload = std.bytes.Bytes.new()
+            payload.push_str("must-fail-broken-pipe")
+            let saw_broken = try {
+                let _ = provide { NonBlockingSendTrap } {
+                    send_all_nonblocking(a, payload)?
+                }
+                false
+            } catch {
+                std.sys.IoError { kind: .BrokenPipe, .. } => true,
+                std.sys.IoError { .. } => true,
+            }
+            assert saw_broken
+        }
+    }
+}
+
+pub test "oracle send_all_nonblocking empty payload" {
+    provide { std.sim.SimNetStore(), std.sim.SimClockStore(), std.sim.SimTapeStore() } {
+        provide { std.sim.SimNet } {
+            let (a, b) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move a)
+            defer std.sys.Net.close_quiet(move b)
+            let empty = std.bytes.Bytes.new()
+            assert send_all_nonblocking(a, empty)? == 0
+        }
+    }
+}

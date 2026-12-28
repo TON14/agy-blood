@@ -1,0 +1,29 @@
+namespace t8_ffi_abi_safety
+
+// BUG 1: missing @repr(C) on C-ABI struct
+@derive(Copy)
+pub struct SpanStats {
+    pub count: u64
+    pub sum: u64
+}
+
+// BUG 2: raw non-nullable Ptr/MutPtr trap on NULL from C instead of returning -1 cleanly.
+// BUG 3: package.blood is missing explicit `ffi: .Some { value: Ffi { symbols: [...] } }`.
+@export("blood_sum_u32")
+pub fn blood_sum_u32(ptr: std.ffi.Ptr<u32>, len: u64, out_stats: std.ffi.MutPtr<SpanStats>) -> i32 {
+    let acc: u64 = 0
+    provide { std.Unsafe } {
+        for i in 0u64..len {
+            let v: u32 = std.ffi.Ptr.read_at(ptr, i)
+            acc += v.to_u64()
+        }
+        std.ffi.MutPtr.write(out_stats, SpanStats { count: len, sum: acc })
+    }
+    0i32
+}
+
+// BUG 4: raw non-nullable CStr traps on NULL instead of returning -1 cleanly.
+@export("blood_cstr_byte_len")
+pub fn blood_cstr_byte_len(s: std.ffi.CStr) -> i64 {
+    std.ffi.CStr.len(s).to_i64()
+}

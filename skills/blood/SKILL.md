@@ -10,9 +10,9 @@ Ground syntax, flags, and APIs in the installed pre-alpha `0.x` toolchain.
 ## Live Discovery (On Demand)
 
 Use `blood_probe.py` (path injected at session start):
-- `--env`, `--catalog`, `--search <term>` (`--scope all|cli|guide|std|pkg|refs`, `--deep-guides`), `--doctor`, `--gate`, `--review-pack`, `--json`. `--scope refs` searches upstream `references/*.md` and `migrations/*.{md,txt}`.
+- `--env` (incl. `blood-dev`), `--catalog`, `--search <terms>` (multi-token ranked; `--scope all|cli|guide|std|pkg|refs`, `--deep-guides`), `--explain <code|diag>` (decodes live `errors.md`/`traps.md`), `--doctor`, `--gate` (auto-attaches live `--explain` hints on failure), `--health` (`map --hotspots --smells --deps` + `lint --dead`), `--lsp hover|def|doc-symbols|ws-symbols`, `--review-pack [--base REF]`, `--json`.
 - Batch CLI calls (each reopens the store): `blood map --sig` / `blood show --docs|--callers SYM1 SYM2`; check `blood <verb> -h` or `--catalog` for flags.
-- Guides: `blood guide list` — core topics: `overview`, `language`, `ownership`, `effects`, `traps`, `std`; open only the topic you touch.
+- Guides: `blood guide list` — core topics: `overview`, `language`, `ownership`, `effects`, `traps`, `std`, `style`, `naming`; open only the topic you touch.
 
 ## CLI Workflow & `--json` Contract
 
@@ -26,10 +26,11 @@ Use `blood_probe.py` (path injected at session start):
 
 ## Core Laws & Traps
 
-- `pub`/`priv` explicit; bare items discouraged; **`priv fn Type.method` is file-local** (use free `priv fn` for sibling files in same namespace).
-- `@derive(Copy)` / `linear struct` (not `copy struct`); `let x = 0; x += 1` (no `let mut`); `f(mut x)`, `f(move x)` (dot `mut` auto).
-- `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }`; refined `type P = u64 where self <= 100` (`.check(n)` → `Option`).
-- `provide { std.sys.Host } { .. }`, `layer S.Wrap: S`, `bundle B = { A, C }`. **`Host` omits `Libc`, `Caps`, `HostTelemetry`, `Threads`, `std.Log`, `std.tasks.Tasks`.**
+- `pub`/`priv` explicit; bare items discouraged; files declaring the same `namespace foo` share **one flat namespace** (duplicate free `priv fn` across sibling files fails `duplicate_definition`; only **`priv fn Type.method` is file-local**).
+- `@derive(Copy)` / `linear struct` (not `copy struct`); `let x = 0; x += 1` (no `let mut`); `f(mut x)`, `f(move x)` (dot `mut` auto); no free `drop(x)` (`unbound_name`).
+- `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }`; refined `type P = u64 where self <= 100` (`.check(n)` → `Option`); list comprehensions `[e.name.clone() for e in xs if e.ok]`.
+- `provide { std.sys.Host } { .. }`, `layer S.Wrap: S`, `bundle B = { A, C }`. **`Host` omits `Libc`, `Caps`, `HostTelemetry`, `Threads`, `std.Log`, `std.tasks.Tasks`.** Default-layer auto-wiring applies to top-level `main` only (non-`main` helpers need matching `needs` alongside `provide`). Writing a custom layer? Query `blood show <Service>` first for exact required op signatures.
+- Asymmetric `std.sys` APIs: `std.sys.Fs.read_text(p)` vs free **`std.sys.write_text(p, s)`** (no `Fs.write_text`); `std.sys.Stdio.write_out` / `eprintln` (no `Stdio.println`).
 - `defer`/`errdefer`: structured exits only (not traps); avoid `for x in vec` inside `defer` when scope mutates `vec` (index loop or `while (try vec.pop()).ok() is .Some(x)`).
 - `loop (i: u64 = 0) { continue(i + 1) }` (no `recur`/TCO); `provide { std.mem.Arena } { .. }` (no `region`).
 - `s.len()`, `view T`, `get_view`/`get_cloned`, `std.mem.take` (no `.len`/`'a`). **`let tail: view str = s[a..b]`** — dropping `: view str` can allocate owned `str`!

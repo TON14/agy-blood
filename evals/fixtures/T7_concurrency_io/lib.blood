@@ -1,0 +1,46 @@
+namespace t7_concurrency_io
+
+// BUG 1: linear Shared<Atomic<u64>> captured directly in fork without `.share()` and never released,
+// and forked tasks are not properly joined.
+pub fn fanout_sum(values: [u64]) -> u64 needs { std.tasks.Tasks } {
+    if values.len() == 0 {
+        return 0
+    }
+    let total = std.sync.Shared.new_atomic<u64>(0)
+    let mid = values.len() / 2
+    let lo_sum: u64 = 0
+    for i in 0u64..mid {
+        lo_sum += values[i]
+    }
+    let hi_sum: u64 = 0
+    for i in mid..values.len() {
+        hi_sum += values[i]
+    }
+    scope {
+        let t1 = fork {
+            total.with { a => let _ = a.fetch_add(lo_sum, .Relaxed) }
+        }
+        let t2 = fork {
+            total.with { a => let _ = a.fetch_add(hi_sum, .Relaxed) }
+        }
+        std.tasks.Task.join_ok(move t1)
+    }
+    total.with { a => a.load(.Acquire) }
+}
+
+// BUG 2: uses Net.send on a non-blocking socket — partial writes before WouldBlock lose the byte count,
+// causing retries to resend from offset 0 and corrupt the byte stream.
+pub fn send_all_nonblocking(fd: std.os.Fd, payload: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let done = false
+    while !done {
+        let ok = try {
+            std.sys.Net.send(fd, payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            e => fail e,
+        }
+        done = ok
+    }
+    payload.len()
+}

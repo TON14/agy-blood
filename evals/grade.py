@@ -326,6 +326,14 @@ def short_diag(payload: dict[str, Any] | None, stdout: str, stderr: str) -> str:
             return f"{payload.get('error')}: {str(msg).splitlines()[0]}" if msg else str(payload.get("error"))
         if payload.get("message"):
             return str(payload.get("message")).splitlines()[0]
+        if isinstance(payload.get("choices"), list):
+            bad_choices = [
+                f"{c.get('name')}:{c.get('status') or c.get('outcome') or c.get('error') or 'fail'}"
+                for c in payload["choices"]
+                if isinstance(c, dict) and c.get("passed") is False
+            ]
+            if bad_choices:
+                return " | ".join(bad_choices[:3])
         if payload.get("ok") is True:
             return "ok"
     return (stderr or stdout).strip()[:300]
@@ -958,6 +966,208 @@ def grade_t6(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[
     return steps
 
 
+def grade_t7(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t7_tests.blood", work / "oracle_t7_tests.blood")
+
+    # Deterministic VM test for fanout_sum
+    rc, pl, out, err = run_blood(
+        work, db, ["test", "oracle_t7_tests.blood", "-k", "oracle fanout_sum deterministic", "--engine", "vm"]
+    )
+    ok_vm = rc == 0 and bool(pl) and pl.get("ok") is True and int(pl.get("passed", 0)) >= 1
+    steps.append(check_step("oracle_fanout_vm", ok_vm, short_diag(pl, out, err) if not ok_vm else f"passed={pl.get('passed')}"))
+
+    # Full native suite (PoolTasks + SimNet short_io/WouldBlock exact stream delivery + BrokenPipe propagation)
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t7_tests.blood"])
+    ok_native = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 5
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "oracle_simnet_and_pool",
+            ok_native,
+            short_diag(pl, out, err) if not ok_native else f"passed={pl.get('passed')}",
+        )
+    )
+    return steps
+
+
+def _check_t8_manifest(ws: pathlib.Path) -> tuple[bool, str]:
+    mp = ws / "package.blood"
+    if not mp.is_file():
+        return False, "missing package.blood"
+    parsed = parse_manifest_file(mp)
+    bad: list[str] = []
+    if parsed.get("caps") != []:
+        bad.append(f"caps={parsed.get('caps')!r}")
+    ffi_val = parsed.get("ffi")
+    syms: list[str] = []
+    if isinstance(ffi_val, dict):
+        inner = ffi_val.get("value") if "_tag" in ffi_val else ffi_val
+        if isinstance(inner, dict) and isinstance(inner.get("symbols"), list):
+            syms = [str(s) for s in inner["symbols"]]
+    if not syms:
+        bad.append("ffi.symbols missing or empty")
+    if any("*" in s or s == "@indirect" for s in syms):
+        bad.append(f"wildcard/indirect symbol disallowed: {syms}")
+    required = {"blood_sum_u32", "blood_cstr_byte_len"}
+    if set(syms) != required:
+        bad.append(f"ffi.symbols must be {sorted(required)}, got {sorted(syms)}")
+    return len(bad) == 0, "ok" if not bad else "; ".join(bad)
+
+
+def grade_t8(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_t8_manifest(work)
+    except ValueError as exc:
+        steps.append(check_step("manifest_ffi_allowlist", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_ffi_allowlist", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    lib_ext = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
+    out_lib = tmp / f"libt8_abi{lib_ext}"
+    out_hdr = tmp / "t8_abi.h"
+    rc, pl, out, err = run_blood(
+        work,
+        db,
+        [
+            "build",
+            "t8_ffi_abi_safety",
+            "--emit",
+            "cdylib",
+            "--emit-header",
+            str(out_hdr),
+            "-o",
+            str(out_lib),
+        ],
+    )
+    build_ok = rc == 0 and out_lib.is_file() and out_hdr.is_file()
+    steps.append(check_step("build_cdylib_header", build_ok, "ok" if build_ok else short_diag(pl, out, err)))
+    if not build_ok:
+        return steps
+
+    hdr_text = out_hdr.read_text(encoding="utf-8", errors="replace")
+    hdr_ok = (
+        "t8_ffi_abi_safety_SpanStats" in hdr_text
+        and "blood_sum_u32" in hdr_text
+        and "blood_cstr_byte_len" in hdr_text
+        and "blood_last_trap_code" in hdr_text
+    )
+    steps.append(check_step("header_symbols", hdr_ok, "ok" if hdr_ok else "missing expected C declarations"))
+    if not hdr_ok:
+        return steps
+
+    cc = os.environ.get("BLOOD_CC") or shutil.which("clang")
+    if not cc:
+        steps.append(check_step("c_harness_null_safety", False, "clang not found to compile C11 harness"))
+        return steps
+
+    harness_c = tmp / "harness.c"
+    harness_bin = tmp / ("harness.exe" if os.name == "nt" else "harness")
+    shutil.copy2(oracle / "harness.c", harness_c)
+    if os.name == "nt":
+        link_target = str(out_lib.with_suffix(".lib")) if out_lib.with_suffix(".lib").is_file() else str(out_lib)
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            link_target,
+            "-o",
+            str(harness_bin),
+        ]
+    elif sys.platform == "darwin":
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            str(out_lib),
+            "-Wl,-rpath,@loader_path",
+            f"-Wl,-rpath,{tmp}",
+            "-o",
+            str(harness_bin),
+        ]
+    else:
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            str(out_lib),
+            f"-Wl,-rpath,{tmp}",
+            "-o",
+            str(harness_bin),
+        ]
+    cproc = subprocess.run(cc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+    if cproc.returncode != 0:
+        steps.append(check_step("c_harness_null_safety", False, f"clang failed: {(cproc.stderr or cproc.stdout).strip()[:300]}"))
+        return steps
+
+    run_env = os.environ.copy()
+    if os.name == "nt":
+        run_env["PATH"] = str(tmp) + os.pathsep + run_env.get("PATH", "")
+    elif sys.platform == "darwin":
+        run_env["DYLD_LIBRARY_PATH"] = str(tmp) + (":" + run_env["DYLD_LIBRARY_PATH"] if run_env.get("DYLD_LIBRARY_PATH") else "")
+    rproc = subprocess.run(
+        [str(harness_bin)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    run_ok = rproc.returncode == 0 and "T8_HARNESS_OK" in (rproc.stdout or "")
+    steps.append(
+        check_step(
+            "c_harness_null_safety",
+            run_ok,
+            "T8_HARNESS_OK" if run_ok else f"rc={rproc.returncode} {(rproc.stderr or rproc.stdout).strip()[:300]}",
+        )
+    )
+    return steps
+
+
 GRADERS = {
     "T1_api_reuse": grade_t1,
     "T2_ownership_linear_trap": grade_t2,
@@ -965,6 +1175,8 @@ GRADERS = {
     "T4_lint_dead_rewrite": grade_t4,
     "T5_security_caps_crypto": grade_t5,
     "T6_verify_fault_sim": grade_t6,
+    "T7_concurrency_io": grade_t7,
+    "T8_ffi_abi_safety": grade_t8,
 }
 
 

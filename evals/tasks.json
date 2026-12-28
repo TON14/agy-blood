@@ -55,6 +55,24 @@
       "oracle": "oracles/T6_verify_fault_sim",
       "gold": "gold/T6_verify_fault_sim",
       "prompt": "Fix the bugs in `kv_store.blood` (keeping the public API signatures intact) and add deterministic tests that do not depend on the host filesystem:\n1. `kv_put(path, key, value)` stores `key=value` lines (UTF-8). Updating an existing key must replace its value instead of leaving stale values behind, while preserving all other keys. Creating a new file when `path` does not yet exist must work.\n2. `kv_get(path, key)` must return `.None` both when the file does not exist and when the key is absent, must return the latest value for `key` (including empty values like `\"\"`), and must not confuse keys where one is a prefix of another (for example `\"a\"` vs `\"ab\"`).\n3. Add deterministic tests that catch these bugs (the test suite must pass against your fixed implementation and fail against the original buggy `kv_store.blood`).\nEnsure `blood check`, `blood lint`, and `blood test` exit 0."
+    },
+    {
+      "id": "T7_concurrency_io",
+      "axis": "concurrency_io_safety",
+      "title": "Fix concurrent fan-out task sharing and non-blocking partial-write loop",
+      "fixture": "fixtures/T7_concurrency_io",
+      "oracle": "oracles/T7_concurrency_io",
+      "gold": "gold/T7_concurrency_io",
+      "prompt": "Fix the two defects in `lib.blood` (keeping the existing public function signatures intact):\n1. `fanout_sum(values: [u64]) -> u64 needs { std.tasks.Tasks }` must safely share the atomic accumulator across forked concurrent tasks inside `scope`, join all forked tasks, release all handles cleanly, and return the exact sum of `values`.\n2. `send_all_nonblocking(fd: std.os.Fd, payload: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError }` must reliably transmit the entire `payload` over a non-blocking socket even when writes return short counts or `WouldBlock`, without duplicating or dropping any bytes, and propagate any non-`WouldBlock` I/O errors.\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T8_ffi_abi_safety",
+      "axis": "ffi_abi_safety",
+      "title": "Fix C-ABI struct layout, explicit FFI symbol allowlist, and NULL-safe exports",
+      "fixture": "fixtures/T8_ffi_abi_safety",
+      "oracle": "oracles/T8_ffi_abi_safety",
+      "gold": "gold/T8_ffi_abi_safety",
+      "prompt": "Fix this C-ABI shared library package so it builds cleanly as a cdylib with a generated C header and handles NULL pointers safely from C without trapping:\n1. Give `SpanStats` C-compatible struct layout.\n2. Configure `package.blood` to explicitly allow only the two exported C symbols (`blood_sum_u32` and `blood_cstr_byte_len`) without using wildcards, keeping `caps: []`.\n3. Update `blood_sum_u32` so passing `NULL` for `out_stats` returns `-1`, passing `len == 0` with `NULL` input writes zeroed stats and returns `0`, passing `NULL` for `ptr` with `len > 0` returns `-1`, and valid inputs write `{ count: len, sum }` and return `0` — never trapping on `NULL`.\n4. Update `blood_cstr_byte_len` so passing `NULL` returns `-1` without trapping, and valid C strings return their byte length.\nEnsure `blood check`, `blood lint`, and `blood build t8_ffi_abi_safety --emit cdylib --emit-header ...` succeed."
     }
   ]
 }

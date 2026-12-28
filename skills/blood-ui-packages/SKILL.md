@@ -22,7 +22,7 @@ For `pkg/ui` and `pkg/tui` layout, styling, callback, and testing footguns, read
 
 - **`blood lint` exits:** `0` clean/advice, `1` warnings/`--dead`/failures/head refusals, `2` invalid config/CLI/IO/`no_project`/`no_store`.
 - `blood-lint.json`: `allow`, `affine`, `lexicon` (**`multi_letter_generic` stays non-test `std/` with `std.` prefix**), `cache_keys` (**compiler-repo-only**, `compiler/` & `pkg/core/`).
-- Code health & IDE: `blood map --deps|--hotspots|--smells|--outline`, `blood lint --dead`, `blood show --callers`, `blood daemon`, `blood lsp`.
+- Code health & IDE: `blood_probe.py --health` (`blood map --hotspots --smells --deps` + `blood lint --dead`), `blood map --outline`, `blood show --callers`, `blood daemon`, `blood lsp` (`blood_probe.py --lsp hover|def|doc-symbols|ws-symbols`).
 
 ## Ecosystem Reuse
 

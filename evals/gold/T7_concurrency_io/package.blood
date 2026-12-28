@@ -1,0 +1,5 @@
+Package {
+    name: "t7_concurrency_io"
+    caps: []
+    test_caps: [.Scheduler, .Net]
+}

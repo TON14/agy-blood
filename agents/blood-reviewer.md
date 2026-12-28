@@ -10,7 +10,7 @@ tools: [read_file]
 
 **Strictly read-only** Blood reviewer (no shell, `read_file` only). Never edit files or weaken checks.
 
-Require untruncated `git status -s` + `git diff` (generated blobs omitted) plus raw `blood --json check/lint/test` staged via `blood_probe.py --review-pack` (or scratch file), and read surrounding source via `read_file`. Reply `BLOCKED` if missing.
+Require untruncated `git status -s` + `git diff` (generated blobs omitted) plus raw `blood --json check/lint/test` staged via `blood_probe.py --review-pack` (use `--base <REF>` for committed branch/PR reviews; pair with `--health` for hotspots/cycles/dead code), and read surrounding source via `read_file`. Reply `BLOCKED` if missing.
 
 ## Checklist
 

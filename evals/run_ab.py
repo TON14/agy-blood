@@ -71,6 +71,111 @@ def load_tasks() -> list[dict[str, Any]]:
     return list(data["tasks"])
 
 
+def _strip_jsonc(raw: str) -> str:
+    """Minimal string-safe JSONC cleaner stripping //, /* */ comments, and trailing commas outside strings."""
+    no_comments: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            no_comments.append(ch)
+            if ch == "\\" and i + 1 < n:
+                no_comments.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            no_comments.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        no_comments.append(ch)
+        i += 1
+
+    text = "".join(no_comments)
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < n and text[j] in ("}", "]"):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_global_enabled_plugin() -> pathlib.Path | None:
+    """Detect if a global ~/.gemini/config/plugins/* agy-blood plugin may be active (fail-closed)."""
+    try:
+        global_dir = pathlib.Path.home() / ".gemini" / "config" / "plugins"
+    except RuntimeError:
+        return None
+    if not global_dir.is_dir():
+        return None
+    try:
+        entries = list(global_dir.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        pj = entry / "plugin.json"
+        if not pj.is_file():
+            continue
+        is_name_match_dir = entry.name.startswith("agy-blood")
+        try:
+            raw = pj.read_text(encoding="utf-8")
+            data = json.loads(_strip_jsonc(raw))
+        except (OSError, json.JSONDecodeError):
+            # Fail closed on unreadable/malformed agy-blood* plugin manifests.
+            if is_name_match_dir:
+                return entry
+            continue
+        if not isinstance(data, dict):
+            if is_name_match_dir:
+                return entry
+            continue
+        is_blood_plugin = is_name_match_dir or data.get("name") == "agy-blood"
+        if is_blood_plugin and data.get("disabled") is not True:
+            return entry
+    return None
+
+
 def _find_contaminated_plugin_ancestor(out_root: pathlib.Path) -> pathlib.Path | None:
     for anc in (out_root, *out_root.parents):
         plugins_dir = anc / ".agents" / "plugins"
@@ -123,6 +228,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         raise ValueError(
             f"refusing --out {out_root}: ancestor contains plugin {contaminated} "
             "(Arm A would be contaminated)"
+        )
+    global_enabled = _find_global_enabled_plugin()
+    if global_enabled is not None and not getattr(args, "allow_global_plugin", False):
+        if not args.out and out_root.exists():
+            shutil.rmtree(out_root, ignore_errors=True)
+        raise ValueError(
+            f"refusing prepare: global plugin {global_enabled} has disabled != true in plugin.json "
+            "(Arm A would be contaminated; disable it in Customizations or pass --allow-global-plugin if explicitly overridden off)"
         )
 
     if not args.dry_run:
@@ -494,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--out", help="Output directory root (default: fresh temp dir).")
     p_prep.add_argument("--plugin-dir", help="Plugin root to install into Arm B (default: agy-blood root).")
     p_prep.add_argument("--dry-run", action="store_true", help="Print plan without creating workspaces.")
+    p_prep.add_argument("--allow-global-plugin", action="store_true", help="Allow prepare even if global plugin.json omits disabled: true.")
     p_prep.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_prep.set_defaults(func=cmd_prepare)
 

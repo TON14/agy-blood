@@ -102,7 +102,9 @@ def build_message(payload: dict) -> str | None:
     if rc == 0:
         override = os.environ.get("BLOOD_TOOLCHAIN")
         extra = f", BLOOD_TOOLCHAIN={override}" if override else ""
-        lines.append(f"- Active CLI: {first_ver_line} (`{blood_bin}`{extra})")
+        bdev = probe.locate_blood_dev(blood_bin)
+        bdev_tag = " + blood-dev" if bdev else ""
+        lines.append(f"- Active CLI: {first_ver_line}{bdev_tag} (`{blood_bin}`{extra})")
     else:
         lines.append(f"- Active CLI: failed to run `{blood_bin} --version` (rc={rc})")
 
@@ -174,10 +176,13 @@ def build_message(payload: dict) -> str | None:
             shown.append(f"+{len(lint_cfgs) - 5} more")
         lines.append(f"- Lint config: blood-lint.json in {', '.join(shown)}")
 
+    if any(probe.is_compiler_repo(r) for r, _m in roots) or probe.is_compiler_repo(first_cwd):
+        lines.append("- Compiler repo: see `docs/compiler-workflow.md`, `docs/invariants.md`, and `blood-dev` (`verify`, `kaizen`, `strobe`, `ab`).")
+
     probe_script = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
     if probe.safe_is_file(probe_script):
         quoted = subprocess.list2cmdline([str(probe_script)]) if os.name == "nt" else shlex.quote(str(probe_script))
-        probe_hint = f", `python3 {quoted} --search TERM|--env`"
+        probe_hint = f", `python3 {quoted} --search TERM|--explain CODE|--env`"
     else:
         probe_hint = ""
     lines.append(f"- Docs & probe: `blood guide [topic]`, `blood map --sig`, `blood show --docs`{probe_hint}. Inner loop: `blood test`; finish gate: `blood check && blood lint`.")

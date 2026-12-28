@@ -1,0 +1,34 @@
+namespace t8_ffi_abi_safety
+
+@repr(C) @derive(Copy)
+pub struct SpanStats {
+    pub count: u64
+    pub sum: u64
+}
+
+@export("blood_sum_u32")
+pub fn blood_sum_u32(ptr: Option<std.ffi.Ptr<u32>>, len: u64, out_stats: Option<std.ffi.MutPtr<SpanStats>>) -> i32 {
+    let .Some(out) = out_stats else { return -1i32 }
+    if len == 0 {
+        provide { std.Unsafe } {
+            std.ffi.MutPtr.write(out, SpanStats { count: 0, sum: 0 })
+        }
+        return 0i32
+    }
+    let .Some(p) = ptr else { return -1i32 }
+    let acc: u64 = 0
+    provide { std.Unsafe } {
+        for i in 0u64..len {
+            let v: u32 = std.ffi.Ptr.read_at(p, i)
+            acc += v.to_u64()
+        }
+        std.ffi.MutPtr.write(out, SpanStats { count: len, sum: acc })
+    }
+    0i32
+}
+
+@export("blood_cstr_byte_len")
+pub fn blood_cstr_byte_len(s: Option<std.ffi.CStr>) -> i64 {
+    let .Some(cs) = s else { return -1i64 }
+    std.ffi.CStr.len(cs).to_i64()
+}

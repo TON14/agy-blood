@@ -1,0 +1,5 @@
+Package {
+    name: "t8_ffi_abi_safety"
+    caps: []
+    ffi: .Some { value: Ffi { symbols: ["blood_sum_u32", "blood_cstr_byte_len"] } }
+}

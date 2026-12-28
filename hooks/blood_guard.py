@@ -17,6 +17,7 @@ import os
 import posixpath
 import re
 import sys
+import urllib.parse
 
 SINGLE_UNAUDITED_PKGS = frozenset({"bls", "jwt", "kzg", "merkle", "secp256k1", "tls"})
 PAIR_UNAUDITED_PKGS = frozenset({("tls", "io"), ("http", "tls")})
@@ -279,14 +280,13 @@ def _first_cmd_word(seg: str) -> str | None:
     return None
 
 
-def _split_shell_segments(cmd: str) -> list[str]:
-    """Split a shell command line into simple command segments.
+def _split_shell_segments_scoped(cmd: str) -> list[tuple[str, str]]:
+    """Split a shell command line into scoped events: `("seg", text)`, `("push", "")`, `("pop", "")`.
 
-    Handles line continuations, unquoted # comments, ANSI-C $'...' quotes,
-    arithmetic $((... << ...)), nested $(...) / backticks / subshells, `case`
-    patterns inside `$(...)`, and command substitutions inside unquoted heredocs.
+    Entering/leaving `(...)`, `$(...)`, or backticks emits balanced push/pop events so
+    `cd`/`pushd`/`popd` takes effect inside its subshell and restores outer cwd on exit.
     """
-    segments: list[str] = []
+    events: list[tuple[str, str]] = []
     # Each frame is [kind, buf, quote, arith_depth, case_depth].
     # kind is "top"|"subst"|"paren"|"backtick"|"arith".
     frames: list[list] = [["top", [], None, 0, 0]]
@@ -304,8 +304,18 @@ def _split_shell_segments(cmd: str) -> list[str]:
                 frame[4] += 1
             elif word == "esac" and frame[4] > 0:
                 frame[4] -= 1
-            segments.append(seg)
+            events.append(("seg", seg))
         buf.clear()
+
+    def push_frame(kind_name: str) -> None:
+        frames.append([kind_name, [], None, 0, 0])
+        if kind_name in ("paren", "subst", "backtick"):
+            events.append(("push", ""))
+
+    def pop_frame() -> None:
+        popped = frames.pop()
+        if popped[0] in ("paren", "subst", "backtick"):
+            events.append(("pop", ""))
 
     while i < n:
         frame = frames[-1]
@@ -354,16 +364,16 @@ def _split_shell_segments(cmd: str) -> list[str]:
             if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
                 if i + 2 < n and cmd[i + 2] == "(":
                     buf.append("$((...))")
-                    frames.append(["arith", [], None, 0, 0])
+                    push_frame("arith")
                     i += 3
                     continue
                 buf.append("$(...)")
-                frames.append(["subst", [], None, 0, 0])
+                push_frame("subst")
                 i += 2
                 continue
             if ch == "`":
                 buf.append("`...`")
-                frames.append(["backtick", [], None, 0, 0])
+                push_frame("backtick")
                 i += 1
                 continue
             buf.append(ch)
@@ -406,20 +416,20 @@ def _split_shell_segments(cmd: str) -> list[str]:
         if ch == "$" and i + 1 < n and cmd[i + 1] == "(":
             if i + 2 < n and cmd[i + 2] == "(":
                 buf.append("$((...))")
-                frames.append(["arith", [], None, 0, 0])
+                push_frame("arith")
                 i += 3
                 continue
             buf.append("$(...)")
-            frames.append(["subst", [], None, 0, 0])
+            push_frame("subst")
             i += 2
             continue
         if ch == "`":
             if kind == "backtick":
                 flush(frame)
-                frames.pop()
+                pop_frame()
             else:
                 buf.append("`...`")
-                frames.append(["backtick", [], None, 0, 0])
+                push_frame("backtick")
             i += 1
             continue
         if kind == "arith":
@@ -436,7 +446,7 @@ def _split_shell_segments(cmd: str) -> list[str]:
                     continue
                 if i + 1 < n and cmd[i + 1] == ")":
                     flush(frame)
-                    frames.pop()
+                    pop_frame()
                     i += 2
                     continue
             buf.append(ch)
@@ -463,22 +473,24 @@ def _split_shell_segments(cmd: str) -> list[str]:
                 i, heredoc_subs = _consume_heredocs(cmd, i, pending_heredocs)
                 pending_heredocs.clear()
                 for sub in heredoc_subs:
-                    segments.extend(_split_shell_segments(sub))
+                    events.append(("push", ""))
+                    events.extend(_split_shell_segments_scoped(sub))
+                    events.append(("pop", ""))
             continue
         if ch == "(":
             if i + 1 < n and cmd[i + 1] == "(":
                 flush(frame)
-                frames.append(["arith", [], None, 0, 0])
+                push_frame("arith")
                 i += 2
                 continue
             flush(frame)
-            frames.append(["paren", [], None, 0, 0])
+            push_frame("paren")
             i += 1
             continue
         if ch == ")":
             flush(frame)
             if kind in ("subst", "paren") and frame[4] == 0:
-                frames.pop()
+                pop_frame()
             i += 1
             continue
         if ch in (";", "\r"):
@@ -508,8 +520,14 @@ def _split_shell_segments(cmd: str) -> list[str]:
         i += 1
 
     while frames:
-        flush(frames.pop())
-    return segments
+        flush(frames[-1])
+        pop_frame()
+    return events
+
+
+def _split_shell_segments(cmd: str) -> list[str]:
+    """Split a shell command line into simple command segments."""
+    return [val for kind, val in _split_shell_segments_scoped(cmd) if kind == "seg"]
 
 
 _ANSI_SIMPLE_ESCAPES = {
@@ -940,18 +958,68 @@ def _extract_raw_win_tail(raw_seg: str | None, base: str, *, is_powershell: bool
     return _unwrap_win_shell_tail(tail)
 
 
+def _extract_chdir_from_wrapper(
+    tokens: list[str],
+    start: int,
+    end: int,
+    flags: tuple[str, ...],
+    all_value_flags: frozenset[str] = frozenset(),
+) -> str | None:
+    """Extract directory argument from `-C DIR` / `--chdir=DIR` / `-D DIR` inside wrapper options."""
+    chdir: str | None = None
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok in flags:
+            if i + 1 < end:
+                chdir = tokens[i + 1]
+            i += 2
+            continue
+        if tok in all_value_flags:
+            i += 2
+            continue
+        for fl in flags:
+            if fl.startswith("--") and tok.startswith(fl + "="):
+                chdir = tok.split("=", 1)[1]
+                break
+            if len(fl) == 2 and fl.startswith("-") and tok.startswith(fl) and len(tok) > 2:
+                chdir = tok[2:]
+                break
+        i += 1
+    return chdir
+
+
+def _resolve_dir(target: str, base_cwd: str | None) -> str | None:
+    if not target or target.startswith("$"):
+        return base_cwd
+    if target == "~":
+        return os.path.expanduser("~")
+    if target.startswith("~/"):
+        return os.path.expanduser(target)
+    base = base_cwd or os.getcwd()
+    return os.path.abspath(target if os.path.isabs(target) else os.path.join(base, target))
+
+
 def _extract_command_target(
     tokens: list[str],
     *,
     skip_env_opts: bool = False,
     raw_seg: str | None = None,
-) -> tuple[str, list[str] | str, bool] | None:
-    """Return ("blood", args, False), ("shell_c"|"env_s", cmd_str, preserve_bs), or None."""
+    base_cwd: str | None = None,
+) -> tuple[str, list[str] | str, bool, str | None] | None:
+    """Return (kind, args_or_cmd, preserve_bs, effective_cwd) or None."""
     i = 0
+    cmd_cwd = base_cwd
     if skip_env_opts:
-        split_cmd, i = _extract_env_split_or_skip(tokens, 0)
+        split_cmd, next_i = _extract_env_split_or_skip(tokens, 0)
+        env_cd = _extract_chdir_from_wrapper(tokens, 0, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"])
+        if env_cd:
+            cmd_cwd = _resolve_dir(env_cd, cmd_cwd)
         if split_cmd is not None:
-            return ("env_s", split_cmd, False)
+            return ("env_s", split_cmd, False, cmd_cwd)
+        i = next_i
     n = len(tokens)
     while i < n:
         tok = tokens[i]
@@ -964,12 +1032,15 @@ def _extract_command_target(
             if j < n and tokens[j] == "--":
                 j += 1
             if j < n:
-                return ("shell_c", _join_shell_tokens(tokens[j:], windows=False), False)
+                return ("shell_c", _join_shell_tokens(tokens[j:], windows=False), False, cmd_cwd)
             return None
         if base == "env":
             split_cmd, next_i = _extract_env_split_or_skip(tokens, i + 1)
+            env_cd = _extract_chdir_from_wrapper(tokens, i + 1, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"])
+            if env_cd:
+                cmd_cwd = _resolve_dir(env_cd, cmd_cwd)
             if split_cmd is not None:
-                return ("env_s", split_cmd, False)
+                return ("env_s", split_cmd, False, cmd_cwd)
             i = next_i
             continue
         if base == "command":
@@ -1003,27 +1074,32 @@ def _extract_command_target(
             i = _skip_taskset_args(tokens, i + 1)
             continue
         if base in WRAPPER_CMDS:
-            i = _skip_value_flag_args(tokens, i + 1, WRAPPER_VALUE_FLAGS.get(base, frozenset()))
+            next_i = _skip_value_flag_args(tokens, i + 1, WRAPPER_VALUE_FLAGS.get(base, frozenset()))
+            if base == "sudo":
+                sudo_cd = _extract_chdir_from_wrapper(tokens, i + 1, next_i, ("-D", "--chdir"), WRAPPER_VALUE_FLAGS["sudo"])
+                if sudo_cd:
+                    cmd_cwd = _resolve_dir(sudo_cd, cmd_cwd)
+            i = next_i
             continue
         if base in SHELL_CMDS:
             inner = _extract_shell_c_arg(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, False)
+                return ("shell_c", inner, False, cmd_cwd)
             return None
         if base in POWERSHELL_CMDS:
             raw_inner = _extract_raw_win_tail(raw_seg, base, is_powershell=True)
             inner = raw_inner if raw_inner is not None else _extract_powershell_cmd(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, True)
+                return ("shell_c", inner, True, cmd_cwd)
             return None
         if base in CMD_CMDS:
             raw_inner = _extract_raw_win_tail(raw_seg, base, is_powershell=False)
             inner = raw_inner if raw_inner is not None else _extract_cmd_exe_cmd(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, True)
+                return ("shell_c", inner, True, cmd_cwd)
             return None
         if base in ("blood", "blood.exe"):
-            return ("blood", tokens[i + 1 :], False)
+            return ("blood", tokens[i + 1 :], False, cmd_cwd)
         return None
     return None
 
@@ -1054,8 +1130,30 @@ def _normalize_pkg_spec(spec: str) -> str:
     return base
 
 
-def _is_unaudited_path(val: str) -> bool:
-    norm = _normalize_pkg_spec(val)
+def _unquote_bounded(val: str) -> str:
+    cur = val
+    for _ in range(2):
+        nxt = urllib.parse.unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _is_unaudited_path(val: str, *, _check_query: bool = True) -> bool:
+    raw_low = val.strip().lower().replace("\\", "/")
+    # Inspect explicit path-like query parameters (e.g. ?subdir=pkg%2Ftls or ?a=1?path=tls/io)
+    # without recursion or false positives on git branch/tag fragments like `csv.git#tls`.
+    if _check_query and "?" in raw_low:
+        qpart = raw_low.split("?", 1)[1].split("#", 1)[0]
+        for pair in re.split(r"[&?]", qpart):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                if k in ("subdir", "path", "pkg", "dir") and v:
+                    decoded = _unquote_bounded(v)
+                    if _is_unaudited_path(decoded, _check_query=False):
+                        return True
+    norm = _normalize_pkg_spec(_unquote_bounded(val) if "%" in val else val)
     if not norm:
         return False
     stripped = norm[4:] if norm.startswith("pkg/") else norm
@@ -1146,6 +1244,93 @@ def _is_rewrite_pass_enabled(pass_name: str, cwd: str | None = None) -> bool:
         return False
 
 
+def _is_git_tree_dirty(cwd: str | None) -> bool:
+    """Return True if cwd is inside a git repo with modified or untracked files (fails open)."""
+    import importlib.util
+    from pathlib import Path
+
+    if not cwd:
+        return False
+    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_agy_blood_probe_guard_git", probe_path)
+        if spec is None or spec.loader is None:
+            return False
+        probe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(probe)
+        info = probe.inspect_git_status(Path(cwd))
+        return bool(info.get("in_repo")) and int(info.get("total_changed", 0)) > 0
+    except Exception:
+        return False
+
+
+def _update_cwd_state(
+    tokens: list[str],
+    current_cwd: str | None,
+    prev_cwd: str | None,
+    dir_stack: list[str],
+) -> tuple[str | None, str | None]:
+    """Track `cd`, `pushd`, and `popd` directory changes (outside subshells)."""
+    if not tokens:
+        return current_cwd, prev_cwd
+    i = 0
+    while i < len(tokens) and (tokens[i] in SHELL_KEYWORDS or ENV_ASSIGN_RE.match(tokens[i])):
+        i += 1
+    if i >= len(tokens):
+        return current_cwd, prev_cwd
+    cmd = tokens[i]
+    if cmd == "popd":
+        if dir_stack:
+            old = current_cwd
+            return dir_stack.pop(), old
+        return current_cwd, prev_cwd
+    if cmd not in ("cd", "pushd"):
+        return current_cwd, prev_cwd
+    j = i + 1
+    while j < len(tokens) and tokens[j].startswith("-") and tokens[j] != "-":
+        if tokens[j] == "--":
+            j += 1
+            break
+        j += 1
+    if j >= len(tokens):
+        if cmd == "cd":
+            return os.path.expanduser("~"), current_cwd
+        return current_cwd, prev_cwd
+    target = tokens[j]
+    if target == "-":
+        if prev_cwd:
+            return prev_cwd, current_cwd
+        return current_cwd, prev_cwd
+    resolved = _resolve_dir(target, current_cwd)
+    if resolved is None:
+        return current_cwd, prev_cwd
+    if cmd == "pushd" and current_cwd:
+        dir_stack.append(current_cwd)
+    return resolved, current_cwd
+
+
+def _any_lint_target_dirty(effective_cwd: str | None, operands: list[str]) -> bool:
+    checked: set[str] = set()
+    dirs_to_check: list[str] = []
+    if effective_cwd:
+        dirs_to_check.append(effective_cwd)
+    for op in operands:
+        resolved = _resolve_dir(op, effective_cwd)
+        if not resolved:
+            continue
+        if os.path.isdir(resolved):
+            dirs_to_check.append(resolved)
+        elif os.path.isfile(resolved):
+            dirs_to_check.append(os.path.dirname(resolved))
+    for d in dirs_to_check:
+        if d in checked:
+            continue
+        checked.add(d)
+        if _is_git_tree_dirty(d):
+            return True
+    return False
+
+
 def check_run_command(
     cmd: str,
     _depth: int = 0,
@@ -1161,24 +1346,49 @@ def check_run_command(
             }
         return {}
     ask_result: dict | None = None
-    for seg_idx, seg in enumerate(_split_shell_segments(cmd)):
-        if "blood" not in seg.lower() and not _has_obfuscation_chars(seg):
+    effective_cwd = _cwd
+    prev_cwd: str | None = None
+    dir_stack: list[str] = []
+    scope_stack: list[tuple[str | None, str | None, list[str]]] = []
+    seg_idx = 0
+    for ev_kind, seg in _split_shell_segments_scoped(cmd):
+        if ev_kind == "push":
+            scope_stack.append((effective_cwd, prev_cwd, list(dir_stack)))
+            continue
+        if ev_kind == "pop":
+            if scope_stack:
+                effective_cwd, prev_cwd, dir_stack = scope_stack.pop()
+            continue
+        cur_seg_idx = seg_idx
+        seg_idx += 1
+        seg_low = seg.lower()
+        has_dir_builtin = bool(re.search(r"\b(?:cd|pushd|popd)\b", seg))
+        if "blood" not in seg_low and not _has_obfuscation_chars(seg):
+            if has_dir_builtin:
+                effective_cwd, prev_cwd = _update_cwd_state(
+                    _tokenize_segment(seg, preserve_bs=_preserve_bs),
+                    effective_cwd,
+                    prev_cwd,
+                    dir_stack,
+                )
             continue
         tokens = _tokenize_segment(seg, preserve_bs=_preserve_bs)
+        effective_cwd, prev_cwd = _update_cwd_state(tokens, effective_cwd, prev_cwd, dir_stack)
         target = _extract_command_target(
             tokens,
-            skip_env_opts=(_skip_env_opts and seg_idx == 0),
+            skip_env_opts=(_skip_env_opts and cur_seg_idx == 0),
             raw_seg=seg,
+            base_cwd=effective_cwd,
         )
         if target is None:
             continue
-        kind, payload_arg, child_preserve_bs = target
+        kind, payload_arg, child_preserve_bs, cmd_cwd = target
         if kind in ("shell_c", "env_s"):
             inner_res = check_run_command(
                 str(payload_arg),
                 _depth=_depth + 1,
                 _preserve_bs=child_preserve_bs,
-                _cwd=_cwd,
+                _cwd=cmd_cwd,
                 _skip_env_opts=(kind == "env_s"),
             )
             if inner_res.get("decision") == "deny":
@@ -1225,7 +1435,7 @@ def check_run_command(
                     j += 2
                     continue
                 j += 1
-            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", _cwd):
+            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", cmd_cwd):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -1250,6 +1460,68 @@ def check_run_command(
                         f"Unaudited pre-alpha Blood crypto/TLS package (`{hit}`): Blood's crypto and TLS "
                         "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `jwt`, `kzg`, `merkle`, `secp256k1`, "
                         "`tls`, `tls.io`, `http.tls`) are unaudited and not for production. Confirm adding it."
+                    ),
+                }
+        elif sub == "cache" and ask_result is None:
+            has_prune = False
+            has_dry_run = False
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if tok == "--":
+                    break
+                if tok == "--dry-run":
+                    has_dry_run = True
+                elif tok == "--max-gb" or tok in BLOOD_GLOBAL_VALUE_FLAGS:
+                    j += 2
+                    continue
+                elif not tok.startswith("-") and tok == "prune":
+                    has_prune = True
+                j += 1
+            if has_prune and not has_dry_run:
+                ask_result = {
+                    "decision": "ask",
+                    "reason": (
+                        "`blood cache prune` clears `objs/`, `pkgs/`, and active caches, triggering cold rebuilds. "
+                        "Confirm, or preview first with `blood cache prune --dry-run`."
+                    ),
+                }
+        elif sub == "lint" and ask_result is None:
+            has_fix = False
+            has_dry_run = False
+            lint_operands: list[str] = []
+            after_dd = False
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if not after_dd:
+                    if tok == "--":
+                        after_dd = True
+                        j += 1
+                        continue
+                    if tok == "--fix":
+                        has_fix = True
+                        j += 1
+                        continue
+                    if tok == "--dry-run":
+                        has_dry_run = True
+                        j += 1
+                        continue
+                    if tok == "--entry" or tok in BLOOD_GLOBAL_VALUE_FLAGS:
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                lint_operands.append(tok)
+                j += 1
+            if has_fix and not has_dry_run and _any_lint_target_dirty(cmd_cwd, lint_operands):
+                ask_result = {
+                    "decision": "ask",
+                    "reason": (
+                        "`blood lint --fix` modifies files in place with no built-in clean-tree guard, and the "
+                        "git working tree has uncommitted changes. Confirm, commit/stash first, or preview with "
+                        "`blood lint --fix --dry-run`."
                     ),
                 }
 

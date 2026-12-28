@@ -4,7 +4,7 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 
 ## Layout
 
-- `tasks.json` — 6 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, etc.).
+- `tasks.json` — 8 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
 - `fixtures/<task_id>/` — minimal Blood packages/workspaces containing the starting code and real bugs.
 - `oracles/<task_id>/` — hidden tests, capability probes, and `T6` single-bug mutants used only **after** an agent finishes.
 - `gold/<task_id>/` — minimal reference solutions proving every task is solvable and every oracle is real.
@@ -21,6 +21,8 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 | `T4_lint_dead_rewrite` | `migration_rewrite_lint` | `blood check`, `blood lint`, `blood lint --dead --entry t4_lint_dead_rewrite.main` (`dead_count == 0`), all live `blood rewrite --list` passes report 0 edits, no unexpected `blood-lint.json`, hidden behavior test. |
 | `T5_security_caps_crypto` | `security_capabilities` | Structured manifest check across **all** declared workspace members (and rejecting undeclared `package.blood` files): explicit `caps == []` on every member and every `dep`, no `test_caps`/`ffi`/`allow_ffi`/`allow_callbacks`, no unaudited crypto/TLS deps or grants (`bls`, `jwt`, `kzg`, `merkle`, `secp256k1`, `tls`, `tls.io`, `http.tls`, normalized across `name`/`via`/`path`/`git`/`source`), `blood check`, `app` behavior test, hidden `plugin` `.Fs` and `.Net` probe mains rejected with `does not declare capability`. |
 | `T6_verify_fault_sim` | `verification_fault_tests` | `blood check`, `blood lint`, agent test suite `listed > 0` and passes, hidden `MemFs` oracle tests (missing file, overwrite, empty value, prefix isolation, no trailing newline, non-first-key update, `=` in value), and **4 per-bug mutation controls** (`missing_file`, `overwrite`, `empty_value`, `prefix_collision`) that the agent's tests must each catch (`exit_code == 1`, `failed > 0`). |
+| `T7_concurrency_io` | `concurrency_io_safety` | `blood check`, `blood lint`, hidden deterministic VM (`Tasks.Deterministic`) and native (`PoolTasks`) `fanout_sum` tests, `std.sim.SimNet` (`short_io: true, eagain_one_in: 2`) exact byte-for-byte delivery check with zero duplicate/dropped bytes, and closed-peer `BrokenPipe` error-propagation check. |
+| `T8_ffi_abi_safety` | `ffi_abi_safety` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`), `blood check`, `blood lint`, `blood build --emit cdylib --emit-header`, C header symbol verification, and real compiled `clang -std=c11` harness verifying normal calls, `NULL` pointer safety, zero-length slices, ASCII/UTF-8 `CStr` byte length, and `blood_last_trap_code() == 0` on every call. |
 
 ## Quick Verification
 
@@ -35,7 +37,7 @@ Every task must satisfy:
 
 ## Arm Isolation Rules (ABBA)
 
-- Arm **A** (control): clean workspace without `agy-blood`. `run_ab.py prepare` fails closed if `--out` has any ancestor containing `.agents/plugins/agy-blood*`.
+- Arm **A** (control): clean workspace without `agy-blood`. `run_ab.py prepare` fails closed if `--out` has any ancestor containing `.agents/plugins/agy-blood*` or if `~/.gemini/config/plugins/agy-blood*` ships without `"disabled": true`.
 - Arm **B** (treatment): identical fixture copy with `agy-blood` installed locally at `.agents/plugins/agy-blood` and `"disabled": false`.
 - Order: `A, B, B, A` per task (`ABBA`) to cancel cache/warmth/time drift.
 - Each trial runs with a fresh isolated `--db` directory and receives only `tasks.json`'s neutral `prompt`. Oracles are never placed inside agent workspaces.
@@ -58,3 +60,4 @@ Keep or ship an `agy-blood` change only when, across a full isolated ABBA run:
 
 - In `T1_api_reuse`, the oracle executes black-box functional checks only (no source-string inspection): it cannot force a specific internal container choice such as `std.SecureMap` over another explicit-seed SipHash map, nor `std.SlotMap` over a custom generational handle arena (or a monotonic non-reusing ID counter). Likewise, it verifies non-zero LE byte 2 round-trip (`0x00010203` bytes) plus byte-3 truncation rejection rather than allocating a 16+ MiB payload in unit tests.
 - In `T6_verify_fault_sim`, the oracle verifies deterministic `std.sys.MemFs` behavior and 4 isolated single-bug mutants rather than randomized `std.sim` fault-injection schedules (crash/torn-write simulation).
+- In `T7_concurrency_io`, `fanout_sum` is checked behaviorally under both `Tasks.Deterministic` (VM) and `PoolTasks` (native) rather than inspecting source text for specific lock/atomic internals.

@@ -210,6 +210,24 @@ def check_workspace(payload: dict) -> dict:
     if not failures:
         return ALLOW_OUT
 
+    # Best-effort live diagnostic hints from toolchain share/skill/references.
+    hints_block = ""
+    try:
+        rem = deadline - time.monotonic()
+        if rem > 1.0:
+            vrc, vout = probe.run_short([str(blood_bin), "--version"], cwd=candidates[0] if candidates else None, timeout=min(rem, 1.5))
+            ver = None
+            if vrc == 0 and vout:
+                vm = probe.VER_RE.search(vout.splitlines()[0])
+                if vm:
+                    ver = vm.group(1)
+            bundle = probe.resolve_share_bundle(blood_bin, ver, cwd=candidates[0] if candidates else None)
+            hints = probe.explain_from_text(bundle, failures, limit=3)
+            if hints:
+                hints_block = "\nHints:\n" + "\n".join(f"- `{h['code']}`: {h['fix']}" for h in hints)
+    except Exception:
+        hints_block = ""
+
     if check_failed and lint_failed:
         heading = "Blood files changed and `blood --json check` / `blood --json lint` failed:\n"
         rerun_hint = "re-run `blood check` and `blood lint`"
@@ -219,7 +237,7 @@ def check_workspace(payload: dict) -> dict:
     else:
         heading = "Blood files changed and `blood --json check` failed:\n"
         rerun_hint = "re-run `blood check` (and `blood lint` if finishing)"
-    reason = heading + "\n\n".join(failures) + f"\nFix these diagnostics and {rerun_hint}."
+    reason = heading + "\n\n".join(failures) + hints_block + f"\nFix these diagnostics and {rerun_hint}."
     return {"decision": "continue", "reason": reason}
 
 
