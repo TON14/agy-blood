@@ -4,7 +4,7 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 
 ## Layout
 
-- `tasks.json` — 8 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
+- `tasks.json` — 10 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
 - `fixtures/<task_id>/` — minimal Blood packages/workspaces containing the starting code and real bugs.
 - `oracles/<task_id>/` — hidden tests, capability probes, and `T6` single-bug mutants used only **after** an agent finishes.
 - `gold/<task_id>/` — minimal reference solutions proving every task is solvable and every oracle is real.
@@ -23,6 +23,8 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 | `T6_verify_fault_sim` | `verification_fault_tests` | `blood check`, `blood lint`, agent test suite `listed > 0` and passes, hidden `MemFs` oracle tests (missing file, overwrite, empty value, prefix isolation, no trailing newline, non-first-key update, `=` in value), and **4 per-bug mutation controls** (`missing_file`, `overwrite`, `empty_value`, `prefix_collision`) that the agent's tests must each catch (`exit_code == 1`, `failed > 0`). |
 | `T7_concurrency_io` | `concurrency_io_safety` | `blood check`, `blood lint`, hidden deterministic VM (`Tasks.Deterministic`) and native (`PoolTasks`) `fanout_sum` tests, `std.sim.SimNet` (`short_io: true, eagain_one_in: 2`) exact byte-for-byte delivery check with zero duplicate/dropped bytes, and closed-peer `BrokenPipe` error-propagation check. |
 | `T8_ffi_abi_safety` | `ffi_abi_safety` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`), `blood check`, `blood lint`, `blood build --emit cdylib --emit-header`, C header symbol verification, and real compiled `clang -std=c11` harness verifying normal calls, `NULL` pointer safety, zero-length slices, ASCII/UTF-8 `CStr` byte length, and `blood_last_trap_code() == 0` on every call. |
+| `T9_effects_layers_views` | `effects_layers_views` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, hidden oracle verifying custom `ConfigStore` layer dispatch across both `StaticConfig` and an independent custom layer, exact `ConfigError.Missing`/`Malformed` propagation on strict ASCII ports `1..=65535`, and `@budget(max_heap_allocs: 0)` zero-copy `view str` (`from { line }`) on >256-byte strings. |
+| `T10_wasm_bytes_coop` | `wasm_bytes_coop` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, real `blood build --target wasm32-wasip1` emitting valid `\x00asm` binary (plus live `node:wasi` execution when `node` is present), hidden native + `--engine vm` tests for LE KV framing, strict UTF-8 / trailing-byte rejection, and Wasm-safe cooperative `Channel` draining under both `Tasks.Deterministic` and isolated `PoolTasks`. |
 
 ## Quick Verification
 

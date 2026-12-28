@@ -9,7 +9,7 @@ On demand: `blood guide ffi`, `blood guide packages`, or `blood_probe.py --searc
 
 ## Allowlist & Imports
 
-- `extern service`, `@export`, `@c_fn`, `std.os.Libc` (not in `std.sys.Host`) require `ffi: Ffi { symbols: [...] }`; list Obj-C selectors, `"_Block_copy"` (`@objc_block`), and `"@indirect"` (unmatched by `*`). Keep `std.Unsafe` local (`std.ffi.{Ptr, MutPtr}`).
+- `extern service`, `@export`, `@c_fn`, `std.os.Libc` (not in `std.sys.Host`) require manifest `ffi` allowlist: `Package { name: "foo", caps: [], ffi: Ffi { symbols: ["sym1", "sym2"] } }` (or `ffi: .Some { value: Ffi { ... } }`); list Obj-C selectors, `"_Block_copy"` (`@objc_block`), and `"@indirect"` (unmatched by `*`). Keep `std.Unsafe` local (`std.ffi.{Ptr, MutPtr}`).
 - Slices: `x: [T]` → `(ptr, size_t)`; `@ptr` → flat `T *` (`.None` = `NULL`). `@repr(C)`: `s: S` → `const S *`, `mut s: S` → `S *`, `move s: S` → by value; `@repr(transparent)` by value unless `mut`.
 - **Lifetime trap:** pin C-retained buffers with `defer keep(v)` (`priv fn keep<T>(_v: T) {}`). `CStr`: `c"..."` static; `from_str`/`from_bytes` need `Arena` (fail `Malformed` on NUL). Handles: `Option<H>` for nullable. `fails { std.os.Errno }` maps `< 0`. `@objc_block`: linear Darwin heap block (`block_release`).
 

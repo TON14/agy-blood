@@ -1,0 +1,4 @@
+Package {
+    name: "t10_wasm_bytes_coop"
+    caps: []
+}

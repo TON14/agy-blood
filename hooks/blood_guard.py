@@ -1582,6 +1582,334 @@ def check_search_web(query: str, payload: dict) -> dict:
     }
 
 
+_DEP_VALUE_FIELDS = frozenset({"path", "git", "url", "subdir", "source", "pkg", "package"})
+_MANIFEST_PUNCT = frozenset({"{", "}", "[", "]", ":", ","})
+
+
+def _tokenize_manifest(text: str) -> list[tuple[str, str]]:
+    """Single-pass O(N) Blood manifest tokenizer.
+
+    Emits `(kind, value)` tokens where `kind` is one of:
+      - "IDENT": identifier `[A-Za-z_][A-Za-z0-9_]*`
+      - "STR":   decoded string literal (`"..."` or raw `r#*"..."#*`)
+      - "CHAR":  char literal (`'a'`, `'\\''`, `'\\"'`, `'\\\\'`, etc.)
+      - "PUNCT": `{`, `}`, `[`, `]`, `:`, `,`
+      - "OTHER": any other single non-whitespace character
+    Skips whitespace and `//` line comments. Tracks an integer offset with no
+    quadratic string joining.
+    """
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        # Char literal ('a', '\'', '\"', '\\', '\xHH', '\u{...}')
+        if ch == "'" and i + 1 < n:
+            if text[i + 1] == "\\":
+                if i + 3 < n and text[i + 3] == "'":
+                    tokens.append(("CHAR", text[i : i + 4]))
+                    i += 4
+                    continue
+                if i + 5 < n and text[i + 2] == "x" and text[i + 5] == "'":
+                    tokens.append(("CHAR", text[i : i + 6]))
+                    i += 6
+                    continue
+                if i + 4 < n and text[i + 2] == "u" and text[i + 3] == "{":
+                    end_u = text.find("}'", i + 4)
+                    if end_u != -1 and end_u - (i + 4) <= 8:
+                        tokens.append(("CHAR", text[i : end_u + 2]))
+                        i = end_u + 2
+                        continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                tokens.append(("CHAR", text[i : i + 3]))
+                i += 3
+                continue
+        # Raw string literal: r"...", r#"..."#, r##"..."##
+        if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + 1
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start_val = j + 1
+                close_seq = '"' + ("#" * hashes)
+                end = text.find(close_seq, start_val)
+                if end == -1:
+                    tokens.append(("STR", text[start_val:]))
+                    break
+                tokens.append(("STR", text[start_val:end]))
+                i = end + len(close_seq)
+                continue
+        # Normal string literal: "..."
+        if ch == '"':
+            buf: list[str] = []
+            j = i + 1
+            while j < n:
+                c = text[j]
+                if c == "\\" and j + 1 < n:
+                    nxt = text[j + 1]
+                    if nxt in ("\\", '"', "'"):
+                        buf.append(nxt)
+                    else:
+                        buf.append("\\")
+                        buf.append(nxt)
+                    j += 2
+                    continue
+                if c == '"':
+                    break
+                buf.append(c)
+                j += 1
+            tokens.append(("STR", "".join(buf)))
+            i = j + 1 if j < n else n
+            continue
+        if ch in _MANIFEST_PUNCT:
+            tokens.append(("PUNCT", ch))
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("IDENT", text[i:j]))
+            i = j
+            continue
+        tokens.append(("OTHER", ch))
+        i += 1
+    return tokens
+
+
+def _has_parent_workspace_blood(manifest_path: str) -> bool:
+    """Return True if an ancestor directory above `manifest_path`'s parent contains `workspace.blood`."""
+    from pathlib import Path
+
+    try:
+        p = Path(manifest_path).resolve()
+    except OSError:
+        p = Path(manifest_path)
+    pkg_dir = p.parent
+    for anc in pkg_dir.parents:
+        try:
+            if (anc / "workspace.blood").is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _unaudited_manifest_ask(base: str, lit: str) -> dict:
+    return {
+        "decision": "ask",
+        "reason": (
+            f"Manifest edit to `{base}` references `{lit}` — Blood crypto/TLS packages "
+            "(pkg/tls, pkg/tls/io, pkg/http/tls, pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, "
+            "pkg/secp256k1) are unaudited and not for production use. Confirm this change?"
+        ),
+    }
+
+
+def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, bool]:
+    """Walk tokenized manifest snippet once.
+
+    Returns `(ask_decision_or_none, saw_package, package_missing_caps)`.
+    """
+    tokens = _tokenize_manifest(snip)
+    stack: list[dict] = [
+        {
+            "kind": "root",
+            "tag": None,
+            "field": None,
+            "has_caps": False,
+            "prev_str": None,
+            "is_symbols": False,
+            "is_grant_via": False,
+        }
+    ]
+    saw_package = False
+    package_missing_caps = False
+    prev_tok: tuple[str, str] | None = None
+    prev_prev_tok: tuple[str, str] | None = None
+
+    for kind, val in tokens:
+        top = stack[-1]
+
+        if kind == "PUNCT" and val == ":":
+            if prev_tok is not None and prev_tok[0] == "IDENT" and prev_prev_tok != ("OTHER", "."):
+                field_name = prev_tok[1]
+                top["field"] = field_name
+                if field_name == "caps" and top["kind"] == "{" and top["tag"] == "Package":
+                    top["has_caps"] = True
+            else:
+                top["field"] = None
+            if top["kind"] == "[":
+                top["prev_str"] = None
+        elif kind == "PUNCT" and val == "{":
+            tag = prev_tok[1] if (prev_tok is not None and prev_tok[0] == "IDENT") else None
+            top["field"] = None
+            if top["kind"] == "[":
+                top["prev_str"] = None
+            if tag == "Package":
+                saw_package = True
+            stack.append(
+                {
+                    "kind": "{",
+                    "tag": tag,
+                    "field": None,
+                    "has_caps": False,
+                    "prev_str": None,
+                    "is_symbols": False,
+                    "is_grant_via": False,
+                }
+            )
+        elif kind == "PUNCT" and val == "[":
+            is_symbols = top["field"] == "symbols"
+            is_grant_via = top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "via"
+            top["field"] = None
+            if top["kind"] == "[":
+                top["prev_str"] = None
+            stack.append(
+                {
+                    "kind": "[",
+                    "tag": None,
+                    "field": None,
+                    "has_caps": False,
+                    "prev_str": None,
+                    "is_symbols": is_symbols,
+                    "is_grant_via": is_grant_via,
+                }
+            )
+        elif kind == "PUNCT" and val == "}":
+            if len(stack) > 1 and stack[-1]["kind"] == "{":
+                popped = stack.pop()
+                if popped["tag"] == "Package" and not popped["has_caps"]:
+                    package_missing_caps = True
+            stack[-1]["field"] = None
+            if stack[-1]["kind"] == "[":
+                stack[-1]["prev_str"] = None
+        elif kind == "PUNCT" and val == "]":
+            if len(stack) > 1 and stack[-1]["kind"] == "[":
+                stack.pop()
+            stack[-1]["field"] = None
+            if stack[-1]["kind"] == "[":
+                stack[-1]["prev_str"] = None
+        elif kind == "STR":
+            cur_field = top["field"]
+            # Check 2: Wildcard entry in balanced `symbols: [...]`
+            if top["kind"] == "[" and top["is_symbols"] and "*" in val:
+                return (
+                    {
+                        "decision": "ask",
+                        "reason": (
+                            f"Manifest edit to `{base}` uses wildcard `ffi.symbols` entry `{val}`. "
+                            "Prefer an explicit symbol allowlist. Confirm this change?"
+                        ),
+                    },
+                    saw_package,
+                    package_missing_caps,
+                )
+            # Check 1: Unaudited crypto/TLS reference
+            check_unaudited = False
+            if cur_field in _DEP_VALUE_FIELDS:
+                check_unaudited = True
+            elif cur_field == "name" and top["kind"] == "{" and top["tag"] == "Dep":
+                check_unaudited = True
+            elif cur_field == "via" and top["kind"] == "{" and top["tag"] == "Grant":
+                check_unaudited = True
+            elif ("/" in val) or ("\\" in val):
+                check_unaudited = True
+
+            if check_unaudited and _is_unaudited_path(val):
+                return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps
+
+            if top["kind"] == "[" and top["is_grant_via"]:
+                if _is_unaudited_path(val):
+                    return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps
+                prev_s = top["prev_str"]
+                if isinstance(prev_s, str):
+                    joined = f"{prev_s}/{val}"
+                    if _is_unaudited_path(joined):
+                        return _unaudited_manifest_ask(base, joined), saw_package, package_missing_caps
+                top["prev_str"] = val
+            elif top["kind"] == "[":
+                top["prev_str"] = None
+
+            top["field"] = None
+        elif kind == "PUNCT" and val == ",":
+            top["field"] = None
+            # Keep `prev_str` across commas inside `Grant { via: [...] }` lists.
+        else:
+            top["field"] = None
+            if top["kind"] == "[":
+                top["prev_str"] = None
+
+        prev_prev_tok = prev_tok
+        prev_tok = (kind, val)
+
+    for frame in stack[1:]:
+        if frame["kind"] == "{" and frame["tag"] == "Package" and not frame["has_caps"]:
+            package_missing_caps = True
+
+    return None, saw_package, package_missing_caps
+
+
+def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
+    """Guard direct write_file/edit_file edits to package.blood and workspace.blood."""
+    raw_path = args.get("Path") if isinstance(args.get("Path"), str) else args.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {}
+    base = re.split(r"[/\\]", raw_path.strip().rstrip("/\\"))[-1].lower()
+    if base not in ("package.blood", "workspace.blood"):
+        return {}
+
+    snippets: list[str] = []
+    is_full_write = False
+    if tool_name == "write_file":
+        content = args.get("Content")
+        if isinstance(content, str):
+            snippets.append(content)
+        is_full_write = not bool(args.get("Append"))
+    elif tool_name == "edit_file":
+        repl = args.get("Replacement")
+        if isinstance(repl, str):
+            snippets.append(repl)
+        edits = args.get("Edits")
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, dict) and isinstance(item.get("Replacement"), str):
+                    snippets.append(item["Replacement"])
+    if not snippets:
+        return {}
+
+    for snip in snippets:
+        decision, saw_package, package_missing_caps = _scan_manifest_snippet(snip, base)
+        if decision is not None:
+            return decision
+        # 3. Full write of a workspace member `package.blood` omitting depth-1 `caps:` (grants all host caps)
+        if is_full_write and base == "package.blood" and saw_package and package_missing_caps:
+            cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+            target_for_walk = raw_path
+            if cwd and not os.path.isabs(raw_path):
+                target_for_walk = os.path.join(cwd, raw_path)
+            if _has_parent_workspace_blood(target_for_walk):
+                return {
+                    "decision": "ask",
+                    "reason": (
+                        "Writing workspace member `package.blood` without an explicit `caps:` field "
+                        "grants ALL host capabilities by default (even under a caller with `caps: []`). "
+                        "Add `caps: []` (or minimal explicit caps) or confirm."
+                    ),
+                }
+
+    return {}
+
+
 def evaluate(payload: dict) -> dict:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
@@ -1605,6 +1933,9 @@ def evaluate(payload: dict) -> dict:
         if not isinstance(query, str) or not _has_search_cue(query):
             return {}
         return check_search_web(query, payload)
+
+    if name in ("write_file", "edit_file"):
+        return check_manifest_edit(name, args, payload)
 
     return {}
 

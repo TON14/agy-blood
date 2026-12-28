@@ -12,10 +12,12 @@ Axes:
   4. std_gems:          High-leverage std/bind/cli gems in authoring corpus
   5. budgets:           rules/AGENTS.md < 2048 B; every skills/*/SKILL.md < 6000 B
   6. live_probe:        Independent oracle parity for blood_probe.py --catalog,
-                        --env, --doctor, --gate, --review-pack, --search (incl.
-                        --deep-guides & --scope refs), and missing-blood exit
-  7. guard_parity:      blood_guard.py value-flag sets & UNAUDITED_CRYPTO_PKGS vs
-                        live CLI help and rules/AGENTS.md
+                        --env, --doctor, --gate, --review-pack, --examples,
+                        --search (incl. --deep-guides, --scope refs & examples),
+                        --explain, --health, --lsp, and missing-blood exit
+  7. guard_parity:      blood_guard.py value-flag sets, UNAUDITED_CRYPTO_PKGS,
+                        and write_file/edit_file manifest guards vs live CLI
+                        help, hooks.json matcher, and rules/AGENTS.md
   8. env_drift:         Every BLOOD_* env var in live help/guides covered by
                         blood_probe.BLOOD_ENV_KEYS
   9. json_schemas:      Live `blood --json check|lint|test` (+ --dead + warning
@@ -607,6 +609,40 @@ def check_guard_parity(snap: dict) -> dict:
         )
     )
 
+    hooks_cfg = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
+    matcher = hooks_cfg.get("blood-guard", {}).get("PreToolUse", [{}])[0].get("matcher", "")
+    matcher_tools = {t.strip() for t in matcher.split("|") if t.strip()}
+    expected_tools = {"run_command", "search_web", "write_file", "edit_file"}
+    checks.append(
+        (
+            "guard.hooks_matcher_manifest_tools",
+            matcher_tools == expected_tools,
+            f"hooks.json blood-guard matcher mismatch: got={sorted(matcher_tools)} expected={sorted(expected_tools)}",
+        )
+    )
+
+    manifest_ok = (
+        blood_guard.evaluate(
+            {"toolCall": {"name": "write_file", "args": {"Path": "package.blood", "Content": 'Package { name: "p", caps: [], deps: [Dep { path: "../pkg/tls" }] }\n'}}}
+        ).get("decision") == "ask"
+        and blood_guard.evaluate(
+            {"toolCall": {"name": "edit_file", "args": {"Path": "package.blood", "Replacement": 'ffi: Ffi { symbols: ["*"] }'}}}
+        ).get("decision") == "ask"
+        and blood_guard.evaluate(
+            {"toolCall": {"name": "write_file", "args": {"Path": "package.blood", "Content": 'Package { name: "p", caps: [], ffi: Ffi { symbols: ["blood_sum_u32"] } }\n'}}}
+        ) == {}
+        and blood_guard.evaluate(
+            {"toolCall": {"name": "write_file", "args": {"Path": "lib.blood", "Content": 'path: "../pkg/tls"\nsymbols: ["*"]\n'}}}
+        ) == {}
+    )
+    checks.append(
+        (
+            "guard.manifest_guard_parity",
+            manifest_ok,
+            "blood_guard failed write_file/edit_file manifest guard parity check",
+        )
+    )
+
     missing = [detail for _name, ok, detail in checks if not ok]
     found = len(checks) - len(missing)
     return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
@@ -832,6 +868,51 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
 
     mt_rc, mt_out, _ = run_cmd([sys.executable, str(probe), "--search", "write text", "--scope", "std", "--json"])
     checks.append(("search.multi_token(write text)", mt_rc == 0 and any("write_text" in x for x in json.loads(mt_out).get("std", []))))
+
+    # --examples (list, show, and --scope examples)
+    ex_dir = (snap["share_dir"] / "skill" / "examples") if snap.get("share_dir") else None
+    oracle_examples: list[str] = []
+    if ex_dir and ex_dir.is_dir():
+        for p in sorted(ex_dir.rglob("*.blood")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(ex_dir)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            oracle_examples.append(rel.as_posix()[:-6])
+        oracle_examples.sort()
+    if not oracle_examples:
+        checks.append(("examples.dir_present", False))
+    else:
+        exl_rc, exl_out, _ = run_cmd([sys.executable, str(probe), "--examples", "--json"])
+        exl_data = json.loads(exl_out) if exl_out.strip() else {}
+        checks.append(
+            (
+                "examples.list_exact",
+                exl_rc == 0
+                and exl_data.get("ok") is True
+                and exl_data.get("mode") == "list"
+                and [e.get("name") for e in exl_data.get("examples", [])] == oracle_examples,
+            )
+        )
+        first_ex = oracle_examples[0]
+        exs_rc, exs_out, _ = run_cmd([sys.executable, str(probe), "--examples", first_ex, "--json"])
+        exs_data = json.loads(exs_out) if exs_out.strip() else {}
+        checks.append(
+            (
+                "examples.show_live",
+                exs_rc == 0
+                and exs_data.get("ok") is True
+                and exs_data.get("mode") == "show"
+                and int(exs_data.get("total_lines", 0)) >= 1
+                and bool(exs_data.get("content")),
+            )
+        )
+        exsc_rc, exsc_out, _ = run_cmd(
+            [sys.executable, str(probe), "--search", first_ex, "--scope", "examples", "--json"]
+        )
+        exsc_data = json.loads(exsc_out) if exsc_out.strip() else {}
+        checks.append(("search.examples", exsc_rc == 0 and bool(exsc_data.get("examples"))))
 
     # --explain
     ex_rc, ex_out, _ = run_cmd([sys.executable, str(probe), "--explain", "moved_read_param", "--json"])

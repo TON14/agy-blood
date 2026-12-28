@@ -1,0 +1,52 @@
+namespace t9_effects_layers_views
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Missing { key: str },
+    Malformed { key: str },
+}
+
+pub service ConfigStore {
+    fn get(key: str) -> str fails { ConfigError };
+}
+
+// BUG 1: ignores `entries` and always fails Missing.
+pub layer StaticConfig(_entries: [(str, str)]): ConfigStore {
+    fn get(key: str) -> str fails { ConfigError } {
+        fail ConfigError.Missing { key: key.clone() }
+    }
+}
+
+// BUG 2: swallows Missing into default port 80, swallows parse errors into 0,
+// accepts leading '+' via std.text.parse_u64, and narrows to u16 without checking 1..=65535.
+pub fn lookup_port(key: str) -> u16 needs { ConfigStore } fails { ConfigError } {
+    let raw = try {
+        ConfigStore.get(key)?
+    } catch {
+        ConfigError.Missing { .. } => return 80u16,
+        e => fail e,
+    }
+    let parsed = try {
+        std.text.parse_u64(raw)?
+    } catch {
+        _ => return 0u16,
+    }
+    parsed.to_u16()
+}
+
+// BUG 3: allocates an owned `str` via `.trim()` (violating zero-allocation budget on long lines),
+// rejects empty tails, omits the ASCII separator guard, and returns an off-by-one slice including `sep`.
+pub fn extract_value_view(line: str, sep: u8) -> Option<view str> from { line } {
+    let bytes: [u8] = line
+    for i in 0u64..bytes.len() {
+        if bytes[i] == sep {
+            let check = line[i + 1..bytes.len()].trim()
+            if check.len() == 0 {
+                return .None
+            }
+            let tail: view str = line[i..bytes.len()]
+            return .Some(tail)
+        }
+    }
+    .None
+}

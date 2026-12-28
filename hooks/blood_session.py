@@ -182,7 +182,7 @@ def build_message(payload: dict) -> str | None:
     probe_script = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
     if probe.safe_is_file(probe_script):
         quoted = subprocess.list2cmdline([str(probe_script)]) if os.name == "nt" else shlex.quote(str(probe_script))
-        probe_hint = f", `python3 {quoted} --search TERM|--explain CODE|--env`"
+        probe_hint = f", `python3 {quoted} --search TERM|--examples [Q]|--explain CODE|--env`"
     else:
         probe_hint = ""
     lines.append(f"- Docs & probe: `blood guide [topic]`, `blood map --sig`, `blood show --docs`{probe_hint}. Inner loop: `blood test`; finish gate: `blood check && blood lint`.")

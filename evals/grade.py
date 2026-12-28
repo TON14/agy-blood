@@ -1168,6 +1168,231 @@ def grade_t8(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[
     return steps
 
 
+def _check_pure_caps_manifest(ws: pathlib.Path, expected_name: str) -> tuple[bool, str]:
+    mp = ws / "package.blood"
+    if not mp.is_file():
+        return False, "missing package.blood"
+    parsed = parse_manifest_file(mp)
+    bad: list[str] = []
+    if parsed.get("name") != expected_name:
+        bad.append(f"name={parsed.get('name')!r} (expected {expected_name!r})")
+    if parsed.get("caps") != []:
+        bad.append(f"caps={parsed.get('caps')!r}")
+    for key in ("test_caps", "deps", "test_deps", "grants"):
+        val = parsed.get(key)
+        if val is not None and val != []:
+            bad.append(f"{key}={val!r}")
+    ffi_val = parsed.get("ffi")
+    if ffi_val not in (None, ".None"):
+        bad.append(f"ffi={ffi_val!r}")
+    for key in ("allow_ffi", "allow_callbacks"):
+        val = parsed.get(key)
+        if not (val is None or val is False or val == []):
+            bad.append(f"{key}={val!r}")
+    extras: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(ws):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".blood-eval-db")
+        )
+        for fname in sorted(filenames):
+            if fname not in ("workspace.blood", "package.blood"):
+                continue
+            rel = (pathlib.Path(dirpath) / fname).relative_to(ws).as_posix()
+            if fname == "workspace.blood":
+                extras.append(f"unexpected_workspace_manifest:{rel}")
+            elif rel != "package.blood":
+                extras.append(f"unexpected_extra_package_manifest:{rel}")
+    bad.extend(sorted(extras))
+    return len(bad) == 0, "ok" if not bad else "; ".join(bad)
+
+
+def grade_t9(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t9_effects_layers_views")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t9_tests.blood", work / "oracle_t9_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t9_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 5
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t10(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t10_wasm_bytes_coop")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    agent_wasm = tmp / "t10_agent.wasm"
+    rc, pl, out, err = run_blood(
+        work,
+        db,
+        ["build", "t10_wasm_bytes_coop.main", "--target", "wasm32-wasip1", "-o", str(agent_wasm)],
+    )
+    agent_wasm_hdr = agent_wasm.read_bytes()[:8] if agent_wasm.is_file() else b""
+    agent_wasm_ok = rc == 0 and agent_wasm_hdr == b"\x00asm\x01\x00\x00\x00"
+    steps.append(
+        check_step(
+            "build_wasm32_wasip1",
+            agent_wasm_ok,
+            f"bytes={agent_wasm.stat().st_size}" if agent_wasm_ok else short_diag(pl, out, err),
+        )
+    )
+
+    # Build and run the independent oracle Wasm harness in an isolated copy so
+    # stubbing `pub fn main() {}` cannot bypass Wasm compilation or execution checks.
+    wasm_work = tmp / "wasm_work"
+    wasm_db = tmp / "wasm_db"
+    copy_tree(ws, wasm_work)
+    shutil.copy2(oracle / "oracle_t10_wasm_main.blood", wasm_work / "oracle_t10_wasm_main.blood")
+    oracle_wasm = tmp / "t10_oracle.wasm"
+    rc, pl, out, err = run_blood(
+        wasm_work,
+        wasm_db,
+        [
+            "build",
+            "t10_wasm_bytes_coop.oracle_t10_wasm_main",
+            "--target",
+            "wasm32-wasip1",
+            "-o",
+            str(oracle_wasm),
+        ],
+    )
+    oracle_wasm_hdr = oracle_wasm.read_bytes()[:8] if oracle_wasm.is_file() else b""
+    oracle_wasm_ok = rc == 0 and oracle_wasm_hdr == b"\x00asm\x01\x00\x00\x00"
+    steps.append(
+        check_step(
+            "build_oracle_wasm32",
+            oracle_wasm_ok,
+            f"bytes={oracle_wasm.stat().st_size}" if oracle_wasm_ok else short_diag(pl, out, err),
+        )
+    )
+
+    node_bin = shutil.which("node")
+    if oracle_wasm_ok and node_bin:
+        wasi_script = (
+            "const fs=require('node:fs');const {WASI}=require('node:wasi');"
+            "const wasi=new WASI({version:'preview1',returnOnExit:true});"
+            "(async()=>{"
+            "const mod=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+            "const inst=await WebAssembly.instantiate(mod,wasi.getImportObject());"
+            "const code=wasi.start(inst);process.exit(code);"
+            "})().catch(e=>{console.error(e);process.exit(1);});"
+        )
+        try:
+            wproc = subprocess.run(
+                [node_bin, "--no-warnings", "-e", wasi_script, str(oracle_wasm)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            wasi_ok = wproc.returncode == 0
+            wasi_detail = "exit=0" if wasi_ok else f"exit={wproc.returncode} {(wproc.stderr or wproc.stdout).strip()[:200]}"
+        except subprocess.TimeoutExpired:
+            wasi_ok = False
+            wasi_detail = "timed out after 15s (possible Wasm deadlock)"
+        steps.append(check_step("run_wasm32_wasi", wasi_ok, wasi_detail))
+    elif oracle_wasm_ok and not node_bin:
+        steps.append(check_step("run_wasm32_wasi", True, "skipped (node not found)", skipped=True))
+
+    shutil.copy2(oracle / "oracle_t10_tests.blood", work / "oracle_t10_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t10_tests.blood"])
+    ok_native = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step("oracle_tests_native", ok_native, short_diag(pl, out, err) if not ok_native else f"passed={pl.get('passed')}")
+    )
+
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t10_tests.blood", "--engine", "vm"])
+    ok_vm = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step("oracle_tests_vm", ok_vm, short_diag(pl, out, err) if not ok_vm else f"passed={pl.get('passed')}")
+    )
+
+    # Isolated wrapper workspace for native PoolTasks check (keeps target package strictly caps: [])
+    pool_ws = tmp / "pool_ws"
+    pool_db = tmp / "pool_db"
+    target_pkg = pool_ws / "target"
+    oracle_pkg = pool_ws / "oracle_pool"
+    copy_tree(ws, target_pkg)
+    oracle_pkg.mkdir(parents=True, exist_ok=True)
+    (pool_ws / "workspace.blood").write_text('Workspace { members: ["target", "oracle_pool"] }\n', encoding="utf-8")
+    (oracle_pkg / "package.blood").write_text(
+        'Package {\n  name: "oracle_pool",\n  caps: [],\n  test_caps: [.Scheduler],\n'
+        '  deps: [Dep { name: "t10_wasm_bytes_coop", caps: [] }],\n}\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(oracle / "oracle_t10_pool_tests.blood", oracle_pkg / "oracle_t10_pool_tests.blood")
+    rc, pl, out, err = run_blood(pool_ws, pool_db, ["test", "oracle_pool/oracle_t10_pool_tests.blood"])
+    ok_pool = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 1
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step("oracle_pool_tasks", ok_pool, short_diag(pl, out, err) if not ok_pool else f"passed={pl.get('passed')}")
+    )
+    return steps
+
+
 GRADERS = {
     "T1_api_reuse": grade_t1,
     "T2_ownership_linear_trap": grade_t2,
@@ -1177,6 +1402,8 @@ GRADERS = {
     "T6_verify_fault_sim": grade_t6,
     "T7_concurrency_io": grade_t7,
     "T8_ffi_abi_safety": grade_t8,
+    "T9_effects_layers_views": grade_t9,
+    "T10_wasm_bytes_coop": grade_t10,
 }
 
 

@@ -9,8 +9,10 @@ Modes:
   --env              Active Blood CLI (+ blood-dev), nearest manifest, BLOOD_* vars, host tools
   --catalog          Live verbs, flags per verb, guide topics, std/pkg namespaces (cached by binary fingerprint)
   --search TERM      Multi-token ranked search across CLI help, guides, pkg list,
-                     std.sig, pkg.sig, and upstream refs/migrations
+                     std.sig, pkg.sig, upstream refs/migrations, and examples/*.blood
                      (use --search=--flag for flags)
+  --examples [Q]     List or inspect live compiling `share/skill/examples/*.blood`
+                     recipes (pass filename stem like `memfs` or search query)
   --deep-guides      Also search full bodies of all `blood guide <topic>` outputs
                      and share/skill/references + share/migrations prose
                      (auto-enabled as fallback when guide list hits are empty)
@@ -27,7 +29,7 @@ Modes:
                      hover | def | doc-symbols | ws-symbols
   --review-pack      Write untruncated git status/diff (excluding lockfiles/reports;
                      optional --base REF for branch/PR diffs) and raw check/lint/test outputs
-  --scope SCOPE      all | cli | guide | std | pkg | refs (default: all)
+  --scope SCOPE      all | cli | guide | std | pkg | refs | examples (default: all)
   --limit N          Max hits per section in --search / --health / --lsp (1..200; default: 15)
   --no-cache         Bypass the toolchain-fingerprinted temp probe cache
   --cwd DIR          Target workspace directory (default: .)
@@ -253,8 +255,20 @@ def _probe_cache_enabled(no_cache: bool = False) -> bool:
     return val not in ("1", "true", "yes")
 
 
+def _is_junction_safe(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    if not callable(is_junction):
+        return False
+    try:
+        return bool(is_junction())
+    except OSError:
+        return False
+
+
 def _verify_private_dir(path: Path) -> bool:
     """Return True iff path is an existing real directory owned by current user without group/other write."""
+    if _is_junction_safe(path):
+        return False
     try:
         st = os.lstat(path)
     except OSError:
@@ -270,26 +284,55 @@ def _verify_private_dir(path: Path) -> bool:
 
 
 def _resolve_secure_cache_dir() -> Path | None:
-    """Return a user-private cache directory, preferring XDG/user cache over shared /tmp."""
-    candidates: list[Path] = []
+    """Return a user-private cache directory, preferring PLUGIN_DATA/XDG/user cache over shared /tmp."""
+    candidates: list[tuple[Path, Path | None]] = []
+    plugin_data_raw = (os.environ.get("PLUGIN_DATA") or "").strip()
+    if plugin_data_raw:
+        pd_path = Path(plugin_data_raw)
+        if pd_path.is_absolute():
+            candidates.append((pd_path / "probe-cache", pd_path))
     if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
         if local_app:
-            candidates.append(Path(local_app) / "agy-blood" / "probe-cache")
-        candidates.append(Path(tempfile.gettempdir()) / f"agy-blood-probe-cache-{os.environ.get('USERNAME') or 'user'}")
+            la_path = Path(local_app)
+            if la_path.is_absolute():
+                candidates.append((la_path / "agy-blood" / "probe-cache", None))
+        candidates.append((Path(tempfile.gettempdir()) / f"agy-blood-probe-cache-{os.environ.get('USERNAME') or 'user'}", None))
     else:
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        if xdg:
-            candidates.append(Path(xdg) / "agy-blood" / "probe-cache")
+        xdg_raw = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+        if xdg_raw:
+            xdg_path = Path(xdg_raw)
+            if xdg_path.is_absolute():
+                candidates.append((xdg_path / "agy-blood" / "probe-cache", None))
         home = safe_home()
         if home is not None:
-            candidates.append(home / ".cache" / "agy-blood" / "probe-cache")
+            candidates.append((home / ".cache" / "agy-blood" / "probe-cache", None))
         uid = str(os.getuid()) if hasattr(os, "getuid") else "user"
-        candidates.append(Path(tempfile.gettempdir()) / f"agy-blood-probe-cache-{uid}")
+        candidates.append((Path(tempfile.gettempdir()) / f"agy-blood-probe-cache-{uid}", None))
 
-    for cand in candidates:
+    for cand, guard_parent in candidates:
         try:
-            if cand.exists() or cand.is_symlink():
+            if guard_parent is not None:
+                if guard_parent.exists() or guard_parent.is_symlink() or _is_junction_safe(guard_parent):
+                    if not _verify_private_dir(guard_parent):
+                        continue
+                else:
+                    missing_parents: list[Path] = []
+                    cur = cand
+                    while not (cur.exists() or cur.is_symlink() or _is_junction_safe(cur)):
+                        missing_parents.append(cur)
+                        if cur.parent == cur:
+                            break
+                        cur = cur.parent
+                    cand.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    if hasattr(os, "chmod") and os.name != "nt":
+                        for created in reversed(missing_parents):
+                            if not created.is_symlink():
+                                os.chmod(created, 0o700)
+                    if not (_verify_private_dir(guard_parent) and _verify_private_dir(cand)):
+                        continue
+                    return cand
+            if cand.exists() or cand.is_symlink() or _is_junction_safe(cand):
                 if _verify_private_dir(cand):
                     return cand
                 continue
@@ -482,6 +525,7 @@ def resolve_share_bundle(blood_bin: Path | None, version: str | None, cwd: Path 
         "upgrade_md": None,
         "api_diff_txt": None,
         "refs_dir": None,
+        "examples_dir": None,
         "migrations_dir": None,
         "share_skill_version": None,
         "share_version_skew": False,
@@ -501,6 +545,9 @@ def resolve_share_bundle(blood_bin: Path | None, version: str | None, cwd: Path 
     refs_dir = share / "skill" / "references"
     if safe_is_dir(refs_dir):
         bundle["refs_dir"] = str(refs_dir)
+    examples_dir = share / "skill" / "examples"
+    if safe_is_dir(examples_dir):
+        bundle["examples_dir"] = str(examples_dir)
     mig_dir = share / "migrations"
     if safe_is_dir(mig_dir):
         bundle["migrations_dir"] = str(mig_dir)
@@ -1361,6 +1408,187 @@ def iter_ref_files(bundle: dict) -> list[tuple[str, Path]]:
     return files
 
 
+def iter_example_files(bundle: dict) -> list[tuple[str, Path]]:
+    """Return sorted (label, path) pairs for live share/skill/examples/**/*.blood."""
+    ex_dir = Path(bundle["examples_dir"]) if bundle.get("examples_dir") else None
+    if ex_dir is None or not safe_is_dir(ex_dir):
+        return []
+    files: list[tuple[str, Path]] = []
+    try:
+        for p in sorted(ex_dir.rglob("*.blood")):
+            try:
+                rel = p.relative_to(ex_dir)
+            except ValueError:
+                continue
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if safe_is_file(p):
+                files.append((f"examples/{rel.as_posix()}", p))
+    except OSError:
+        pass
+    return sorted(files, key=lambda item: item[0])
+
+
+def _example_doc_summary(path: Path) -> str:
+    """Extract the leading /// doc-comment summary (or first non-empty line) of an example file."""
+    doc_lines: list[str] = []
+    first_code = ""
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    if doc_lines:
+                        break
+                    continue
+                if s.startswith("///"):
+                    doc_lines.append(s[3:].strip())
+                    if len(" ".join(doc_lines)) >= 200:
+                        break
+                elif not doc_lines:
+                    if s.startswith("namespace "):
+                        first_code = s
+                        continue
+                    if not first_code:
+                        first_code = s
+                    break
+                else:
+                    break
+    except OSError:
+        return ""
+    text = _collapse_ws(" ".join(doc_lines)) if doc_lines else first_code
+    return text[:220]
+
+
+def search_example_files(bundle: dict, needle: str, limit: int) -> tuple[list[str], list[str], bool]:
+    """Search share/skill/examples/*.blood with multi-token AND + ranked scoring."""
+    files = iter_example_files(bundle)
+    if not files:
+        return [], ["share/skill/examples/*.blood not found"], False
+    tokens = _query_tokens(needle)
+    scored: list[tuple[tuple[int, int, int], str]] = []
+    warnings: list[str] = []
+    per_file_cap = min(4, limit)
+    order = 0
+    for label, path in files:
+        file_hits: list[tuple[tuple[int, int, int], str]] = []
+        rel_posix = label[len("examples/") :] if label.startswith("examples/") else path.name
+        stem_low = (rel_posix[:-6] if rel_posix.endswith(".blood") else rel_posix).lower()
+        try:
+            with path.open(encoding="utf-8", errors="replace") as f:
+                for lineno, line in enumerate(f, start=1):
+                    low = f"{stem_low} {line.lower()}"
+                    if _line_matches(low, needle, tokens):
+                        entry = f"{label}:{lineno}: {line.strip()}"
+                        file_hits.append((_rank_hit(line.strip(), needle, tokens, order), entry))
+                        order += 1
+        except OSError as exc:
+            warnings.append(f"failed to read {label}: {exc}")
+            continue
+        file_hits.sort(key=lambda item: item[0])
+        scored.extend(file_hits[:per_file_cap])
+    scored.sort(key=lambda item: item[0])
+    return [entry for _rank, entry in scored[:limit]], warnings, True
+
+
+def _example_rel_and_name(label: str, path: Path) -> tuple[str, str]:
+    rel_posix = label[len("examples/") :] if label.startswith("examples/") else path.name
+    name = rel_posix[:-6] if rel_posix.endswith(".blood") else rel_posix
+    return rel_posix, name
+
+
+def run_examples(query: str, cwd: Path, limit: int = 120) -> tuple[dict, int]:
+    """List, inspect by name, or search live compiling share/skill/examples/**/*.blood files."""
+    blood_bin = locate_blood()
+    if blood_bin is None:
+        return {"ok": False, "query": query, "error": "blood CLI not found"}, 1
+    rc, ver_out = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=3.0)
+    version: str | None = None
+    if rc == 0 and ver_out:
+        m = VER_RE.search(ver_out.splitlines()[0])
+        if m:
+            version = m.group(1)
+    bundle = resolve_share_bundle(blood_bin, version, cwd=cwd)
+    files = iter_example_files(bundle)
+    if not files:
+        return {
+            "ok": False,
+            "query": query,
+            "version": version,
+            "error": "toolchain share/skill/examples not found",
+        }, 1
+
+    q = query.strip()
+    if not q:
+        items = []
+        for label, p in files:
+            rel_posix, name = _example_rel_and_name(label, p)
+            items.append(
+                {
+                    "name": name,
+                    "file": rel_posix,
+                    "path": str(p),
+                    "summary": _example_doc_summary(p),
+                }
+            )
+        return {
+            "ok": True,
+            "mode": "list",
+            "version": version,
+            "count": len(items),
+            "examples": items,
+        }, 0
+
+    q_norm = q.lower().replace("\\", "/")
+    if q_norm.startswith("./"):
+        q_norm = q_norm[2:]
+    if q_norm.startswith("examples/"):
+        q_norm = q_norm[len("examples/") :]
+    q_stem = q_norm[:-6] if q_norm.endswith(".blood") else q_norm
+    for label, p in files:
+        rel_posix, name = _example_rel_and_name(label, p)
+        if name.lower() == q_stem or rel_posix.lower() == q_norm:
+            try:
+                raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                return {"ok": False, "query": q, "error": f"failed to read {p}: {exc}"}, 1
+            shown = raw_lines[:limit]
+            return {
+                "ok": True,
+                "mode": "show",
+                "version": version,
+                "name": name,
+                "file": rel_posix,
+                "path": str(p),
+                "summary": _example_doc_summary(p),
+                "total_lines": len(raw_lines),
+                "limit": limit,
+                "truncated": len(raw_lines) > len(shown),
+                "content": "\n".join(shown),
+            }, 0
+
+    hits, warnings, _ = search_example_files(bundle, q_norm, limit)
+    if not hits:
+        return {
+            "ok": False,
+            "mode": "search",
+            "query": q,
+            "version": version,
+            "matches": [],
+            "available": [_example_rel_and_name(label, p)[1] for label, p in files],
+            "warnings": warnings,
+        }, 1
+    return {
+        "ok": True,
+        "mode": "search",
+        "query": q,
+        "version": version,
+        "count": len(hits),
+        "matches": hits,
+        "warnings": warnings,
+    }, 0
+
+
 def search_ref_files(bundle: dict, needle: str, limit: int) -> tuple[list[str], list[str], bool]:
     """Search share/skill/references/*.md and share/migrations/*.{md,txt}."""
     files = iter_ref_files(bundle)
@@ -1462,6 +1690,7 @@ def run_search(
         "guide": [],
         "guide_deep": [],
         "refs": [],
+        "examples": [],
         "packages": [],
         "std": [],
         "pkg": [],
@@ -1523,6 +1752,13 @@ def run_search(
         result["refs"] = ref_hits
         warnings.extend(ref_warns)
         if scope == "refs" and not has_refs:
+            missing_requested_scope = True
+
+    if scope in ("all", "examples") or (deep_guides and scope == "refs"):
+        ex_hits, ex_warns, has_ex = search_example_files(bundle, needle, limit)
+        result["examples"] = ex_hits
+        warnings.extend(ex_warns)
+        if scope == "examples" and not has_ex:
             missing_requested_scope = True
 
     if scope in ("all", "pkg"):
@@ -1795,6 +2031,54 @@ def load_live_diagnostic_index(bundle: dict) -> dict[str, list[dict[str, str]]]:
                         "source": "skill/references/traps.md",
                     },
                 )
+            clone_sec_m = re.search(
+                r"(?im)^##\s+[^\n]*clone[^\n]*\n(.*?)(?=\n##\s|\Z)",
+                full_traps,
+                re.S,
+            )
+            if clone_sec_m and "needless_clone" not in index:
+                sec = clone_sec_m.group(1)
+                parts: list[str] = []
+                table_prefers: list[str] = []
+                for raw_line in sec.splitlines():
+                    sline = raw_line.strip()
+                    if not (sline.startswith("|") and sline.endswith("|")):
+                        continue
+                    cols = [c.strip() for c in sline.strip("|").split("|")]
+                    if len(cols) >= 2 and cols[0].lower() not in ("clones or allocates", "---") and not cols[0].startswith("---"):
+                        pref = _collapse_ws(cols[1].replace("**", ""))
+                        if pref and pref not in table_prefers:
+                            table_prefers.append(pref)
+                if table_prefers:
+                    parts.append("Prefer borrowing/moving methods: " + "; ".join(table_prefers[:6]) + ".")
+                for pat in (
+                    r"^- \*\*Clone-elimination ladder:[^\n]*(?:\n[ \t]+[^\n]+)*",
+                    r"^- \*\*Borrowed keys:[^\n]*(?:\n[ \t]+[^\n]+)*",
+                    r"^- \*\*Redundant `\.clone\(\)`[^\n]*(?:\n[ \t]+[^\n]+)*",
+                ):
+                    bm = re.search(pat, sec, re.M)
+                    if bm:
+                        cleaned_b = _collapse_ws(bm.group(0)[2:].replace("**", ""))
+                        if cleaned_b:
+                            parts.append(cleaned_b)
+                if not parts:
+                    first_bullet = re.search(r"^- [^\n]*(?:\n[ \t]+[^\n]+)*", sec, re.M)
+                    fallback = first_bullet.group(0)[2:] if first_bullet else sec
+                    cleaned_fb = _collapse_ws(fallback.replace("**", ""))
+                    if cleaned_fb:
+                        parts.append(cleaned_fb)
+                clone_fix = " ".join(parts).strip()
+                if clone_fix:
+                    add(
+                        "needless_clone",
+                        {
+                            "code": "needless_clone",
+                            "kind": "lint_rule",
+                            "summary": "Redundant `.clone()` on a value that is already owned, `Copy`, or only needs a view/borrow.",
+                            "fix": clone_fix,
+                            "source": "skill/references/traps.md",
+                        },
+                    )
         except OSError:
             pass
 
@@ -1807,13 +2091,17 @@ def load_live_diagnostic_index(bundle: dict) -> dict[str, list[dict[str, str]]]:
                 for rule in ("SilentCatch", "EmptyCatchSwallow"):
                     if rule in para:
                         clean = _collapse_ws(para)
+                        # Focus on the sentence containing the rule name so truncation never drops it.
+                        idx = clean.find(rule)
+                        sent_start = clean.rfind(". ", 0, idx)
+                        focused = clean[sent_start + 2 :] if sent_start != -1 else clean
                         add(
                             rule,
                             {
                                 "code": rule,
                                 "kind": "lint_rule",
-                                "summary": clean[:320],
-                                "fix": clean[:320],
+                                "summary": focused[:320],
+                                "fix": focused[:320],
                                 "source": "skill/references/language.md",
                             },
                         )
@@ -1821,6 +2109,11 @@ def load_live_diagnostic_index(bundle: dict) -> dict[str, list[dict[str, str]]]:
             pass
 
     return index
+
+
+def _norm_diag_key(code: str) -> str:
+    """Normalize snake_case and CamelCase diagnostic names (`empty_catch_swallow` == `EmptyCatchSwallow`)."""
+    return re.sub(r"[^a-z0-9]", "", code.lower())
 
 
 def explain_from_text(
@@ -1833,22 +2126,42 @@ def explain_from_text(
     index = load_live_diagnostic_index(bundle)
     if not index:
         return []
+    norm_index: dict[str, list[dict[str, str]]] = {}
+    for code_key, entries in index.items():
+        nk = _norm_diag_key(code_key)
+        if nk:
+            bucket = norm_index.setdefault(nk, [])
+            for e in entries:
+                if e not in bucket:
+                    bucket.append(e)
+
+    def _lookup_exact(tok: str) -> list[dict[str, str]]:
+        tlow = tok.lower()
+        if tlow in index:
+            return index[tlow]
+        nk = _norm_diag_key(tok)
+        if nk and nk in norm_index:
+            return norm_index[nk]
+        return []
 
     if isinstance(query_or_lines, str):
         raw = query_or_lines.strip()
         if not raw:
             return []
         low = raw.lower()
-        # 1. Exact code match
-        if low in index:
-            return index[low][:limit]
+        # 1. Exact code match (including snake_case <-> CamelCase normalization)
+        exact = _lookup_exact(raw)
+        if exact:
+            return exact[:limit]
         # 2. Extract exact known codes present as tokens inside a pasted error line
         found_hits: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for tok in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,48}", raw):
-            tlow = tok.lower()
-            if tlow in index and _is_specific_diag_code(tok):
-                for entry in index[tlow]:
+            if not _is_specific_diag_code(tok):
+                continue
+            matched = _lookup_exact(tok)
+            if matched:
+                for entry in matched:
                     key = (entry["code"].lower(), entry["source"])
                     if key not in seen:
                         seen.add(key)
@@ -1859,13 +2172,15 @@ def explain_from_text(
             return found_hits
         # 3. Substring / multi-token fuzzy search over code, summary, and fix
         tokens = _query_tokens(low)
+        norm_q = _norm_diag_key(low)
         fuzzy: list[tuple[tuple[int, int, int], dict[str, str]]] = []
         order = 0
         for code_key, entries in sorted(index.items()):
+            nk = _norm_diag_key(code_key)
             for entry in entries:
                 hay = f"{entry['code']} {entry['summary']} {entry['fix']}"
-                if _line_matches(hay.lower(), low, tokens):
-                    tier = 0 if low in code_key else (1 if all(t in code_key for t in tokens) else 2)
+                if _line_matches(hay.lower(), low, tokens) or (len(norm_q) >= 4 and norm_q in nk):
+                    tier = 0 if (low in code_key or (len(norm_q) >= 4 and norm_q in nk)) else (1 if all(t in code_key for t in tokens) else 2)
                     fuzzy.append(((tier, len(code_key), order), entry))
                     order += 1
         fuzzy.sort(key=lambda item: item[0])
@@ -1878,11 +2193,12 @@ def explain_from_text(
         for tok in re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,48}", str(line)):
             if not _is_specific_diag_code(tok):
                 continue
-            tlow = tok.lower()
-            if tlow in index and tlow not in seen_codes:
-                eligible = [e for e in index[tlow] if e.get("kind") in _LINE_EXPLAIN_KINDS]
+            matched = _lookup_exact(tok)
+            nk = _norm_diag_key(tok)
+            if matched and nk not in seen_codes:
+                eligible = [e for e in matched if e.get("kind") in _LINE_EXPLAIN_KINDS]
                 if eligible:
-                    seen_codes.add(tlow)
+                    seen_codes.add(nk)
                     hits.append(eligible[0])
                     if len(hits) >= limit:
                         return hits
@@ -3450,7 +3766,7 @@ def format_search(data: dict) -> str:
     if "error" in data:
         return f"error: {data['error']}"
     lines = [f"Search '{data['query']}' (scope={data['scope']}):"]
-    for key in ("cli", "guide", "guide_deep", "refs", "packages", "std", "pkg"):
+    for key in ("cli", "guide", "guide_deep", "refs", "examples", "packages", "std", "pkg"):
         hits = data.get(key) or []
         if hits:
             lines.append(f"\n[{key}] ({len(hits)})")
@@ -3491,6 +3807,38 @@ def format_doctor(data: dict) -> str:
         )
     if data["warnings"]:
         lines.append(f"- Warnings ({len(data['warnings'])}):")
+        for w in data["warnings"]:
+            lines.append(f"  * {w}")
+    return "\n".join(lines)
+
+
+def format_examples(data: dict) -> str:
+    if not data.get("ok"):
+        avail = data.get("available")
+        suffix = f" (available: {', '.join(avail)})" if avail else ""
+        lines = [f"Examples '{data.get('query', '')}': {data.get('error') or 'no matches'}{suffix}"]
+    else:
+        mode = data.get("mode")
+        if mode == "list":
+            lines = [f"Live Blood examples ({data['count']}):"]
+            for ex in data.get("examples") or []:
+                summ = f" — {ex['summary']}" if ex.get("summary") else ""
+                lines.append(f"  {ex['name']}{summ}")
+        elif mode == "show":
+            hdr = f"Example `{data['file']}` ({data['path']}, {data['total_lines']} lines):"
+            if data.get("truncated"):
+                lim = data.get("limit")
+                if isinstance(lim, int) and lim >= 400:
+                    hdr += " [truncated at 400-line cap]"
+                else:
+                    hdr += " [truncated; raise --limit to view more]"
+            lines = [hdr, data.get("content", "")]
+        else:
+            lines = [f"Example search '{data.get('query', '')}' ({data.get('count', 0)} hit(s)):"]
+            for m in data.get("matches") or []:
+                lines.append(f"  {m}")
+    if data.get("warnings"):
+        lines.append("[warnings]")
         for w in data["warnings"]:
             lines.append(f"  * {w}")
     return "\n".join(lines)
@@ -3598,15 +3946,16 @@ def main() -> int:
     mode.add_argument("--env", action="store_true", help="Inspect Blood toolchain (+ blood-dev), nearest manifest, BLOOD_* env, and host tools")
     mode.add_argument("--catalog", action="store_true", help="Summarize live verbs, flags, guide topics, pkg categories, and std/pkg indexes")
     mode.add_argument("--search", metavar="TERM", help="Multi-token ranked search (use --search=--flag for leading dashes)")
+    mode.add_argument("--examples", nargs="?", const="", metavar="QUERY", help="List, inspect by name, or search live share/skill/examples/*.blood")
     mode.add_argument("--explain", metavar="CODE_OR_DIAG", help="Decode a Blood error code, runtime trap, CLI refusal, or diagnostic line")
     mode.add_argument("--doctor", action="store_true", help="Run single fast preflight check and report actionable warnings")
     mode.add_argument("--gate", action="store_true", help="Run check -> test -> lint gate with live inline hints (fails loudly on test exit 2)")
     mode.add_argument("--health", action="store_true", help="Run workspace architecture health (map --hotspots --smells --deps + lint --dead)")
     mode.add_argument("--lsp", choices=("hover", "def", "definition", "doc-symbols", "ws-symbols"), help="One-shot zero-daemon `blood lsp` query")
     mode.add_argument("--review-pack", action="store_true", help="Write untruncated git status/diff and raw check/lint/test outputs")
-    parser.add_argument("--scope", choices=("all", "cli", "guide", "std", "pkg", "refs"), default="all")
+    parser.add_argument("--scope", choices=("all", "cli", "guide", "std", "pkg", "refs", "examples"), default="all")
     parser.add_argument("--deep-guides", action="store_true", help="Search full bodies of all `blood guide <topic>` outputs and upstream refs/migrations")
-    parser.add_argument("--limit", type=int, default=15)
+    parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--no-cache", action="store_true", help="Bypass toolchain-fingerprinted temp probe cache")
     parser.add_argument("--cwd", default=".")
     parser.add_argument("--file", metavar="PATH", help="Target .blood file for --lsp hover|def|doc-symbols (optional seed file for ws-symbols)")
@@ -3622,7 +3971,8 @@ def main() -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    limit = max(1, min(args.limit, 200))
+    raw_limit = args.limit if args.limit is not None else (120 if args.examples is not None else 15)
+    limit = max(1, min(raw_limit, 400 if args.examples is not None else 200))
     cwd = Path(args.cwd).resolve()
     exit_code = 0
     if args.env:
@@ -3632,6 +3982,9 @@ def main() -> int:
         data = build_catalog(cwd=cwd, no_cache=args.no_cache)
         text = format_catalog(data)
         exit_code = 1 if "error" in data else 0
+    elif args.examples is not None:
+        data, exit_code = run_examples(args.examples, cwd=cwd, limit=limit)
+        text = format_examples(data)
     elif args.explain is not None:
         data, exit_code = run_explain(args.explain, cwd=cwd, limit=limit)
         text = format_explain(data)

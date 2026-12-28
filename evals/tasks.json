@@ -73,6 +73,24 @@
       "oracle": "oracles/T8_ffi_abi_safety",
       "gold": "gold/T8_ffi_abi_safety",
       "prompt": "Fix this C-ABI shared library package so it builds cleanly as a cdylib with a generated C header and handles NULL pointers safely from C without trapping:\n1. Give `SpanStats` C-compatible struct layout.\n2. Configure `package.blood` to explicitly allow only the two exported C symbols (`blood_sum_u32` and `blood_cstr_byte_len`) without using wildcards, keeping `caps: []`.\n3. Update `blood_sum_u32` so passing `NULL` for `out_stats` returns `-1`, passing `len == 0` with `NULL` input writes zeroed stats and returns `0`, passing `NULL` for `ptr` with `len > 0` returns `-1`, and valid inputs write `{ count: len, sum }` and return `0` — never trapping on `NULL`.\n4. Update `blood_cstr_byte_len` so passing `NULL` returns `-1` without trapping, and valid C strings return their byte length.\nEnsure `blood check`, `blood lint`, and `blood build t8_ffi_abi_safety --emit cdylib --emit-header ...` succeed."
+    },
+    {
+      "id": "T9_effects_layers_views",
+      "axis": "effects_layers_views",
+      "title": "Implement custom ConfigStore layer, strict port lookup, and zero-alloc view slice",
+      "fixture": "fixtures/T9_effects_layers_views",
+      "oracle": "oracles/T9_effects_layers_views",
+      "gold": "gold/T9_effects_layers_views",
+      "prompt": "Fix the three components in `lib.blood` (keeping all existing public types, service/layer signatures, and `caps: []` intact):\n1. `StaticConfig(entries: [(str, str)]): ConfigStore` must serve entries purely in-memory, returning the value for the first matching key in `entries` or failing `ConfigError.Missing { key }` (preserving the requested `key`) when absent.\n2. `lookup_port(key: str) -> u16 needs { ConfigStore } fails { ConfigError }` must fetch the value via `ConfigStore.get(key)?` (propagating `ConfigError.Missing { key }` untouched — no catch/fallback or hardcoding to `StaticConfig`), parse strictly ASCII unsigned decimal digits (`'0'..='9'` only — reject empty strings, leading/trailing whitespace, `'+'`/`'-'`, non-digits, `0`, values `> 65535`, and arbitrarily long digit strings without overflowing), and fail `ConfigError.Malformed { key }` on invalid input.\n3. `extract_value_view(line: str, sep: u8) -> Option<view str> from { line }` must return `.None` for non-ASCII `sep >= 128` or when `sep` is absent, and otherwise return a zero-copy `view str` strictly after the first byte equal to `sep` (returning `.Some(\"\")` when `sep` is the final byte), with zero heap allocations even on strings longer than 256 bytes.\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T10_wasm_bytes_coop",
+      "axis": "wasm_bytes_coop",
+      "title": "Fix little-endian KV codec, strict UTF-8/framing validation, and Wasm-safe cooperative channel drain",
+      "fixture": "fixtures/T10_wasm_bytes_coop",
+      "oracle": "oracles/T10_wasm_bytes_coop",
+      "gold": "gold/T10_wasm_bytes_coop",
+      "prompt": "Fix the three functions in `lib.blood` while keeping `package.blood` pure (`caps: []`, no host capabilities) and keeping all existing public signatures intact:\n1. `encode_kv_record(key: str, val: [u8]) -> std.bytes.Bytes`: encode `[u16_le(key_len)][key_utf8_bytes][u32_le(val_len)][val_bytes]` using little-endian length headers.\n2. `decode_kv_key(raw: [u8]) -> Option<str>`: decode records produced by `encode_kv_record`, strictly rejecting truncated headers/keys/values, overflowing lengths, any trailing extra bytes, and invalid UTF-8 keys by returning `.None` (never trapping or substituting `U+FFFD`).\n3. `try_collect_bounded(items: [u64]) -> Vec<u64> needs { std.tasks.Tasks }`: pass all `items` in exact FIFO order from a forked producer task through a bounded `std.sync.Channel<u64>` inside `scope` (closing and releasing `Sink` properly, sizing capacity so inline single-threaded `wasm32-wasip1` cannot deadlock, and draining with Wasm-safe `Channel.recv_timeout` rather than blocking `Channel.recv`).\nEnsure `blood check`, `blood lint`, and `blood build t10_wasm_bytes_coop.main --target wasm32-wasip1 -o out.wasm` exit 0."
     }
   ]
 }

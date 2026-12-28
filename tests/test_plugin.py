@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.6.0)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.7.0)."""
 
 from __future__ import annotations
 
@@ -161,7 +161,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.6.0")
+        self.assertEqual(manifest["version"], "0.7.0")
         logo = ROOT / manifest["logo"]
         self.assertTrue(logo.is_file(), f"missing logo: {logo}")
         tree = ET.parse(logo)
@@ -177,6 +177,10 @@ class TestManifestAndDocs(unittest.TestCase):
         self.assertIn("blood-guard", hooks)
         self.assertIn("blood-finish-check", hooks)
         self.assertIs(hooks["blood-finish-check"].get("enabled"), False)
+        self.assertEqual(
+            hooks["blood-guard"]["PreToolUse"][0]["matcher"],
+            "run_command|search_web|write_file|edit_file",
+        )
 
         for name, spec in hooks.items():
             for event in ("SessionStart", "Stop"):
@@ -2593,6 +2597,7 @@ class TestV060Upgrades(unittest.TestCase):
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("+ blood-dev", msg)
             self.assertIn("Compiler repo:", msg)
+            self.assertIn("--examples [Q]", msg)
             self.assertIn("--explain CODE", msg)
 
     def test_t8_manifest_checker_and_run_ab_global_isolation(self) -> None:
@@ -2704,6 +2709,577 @@ class TestV060Upgrades(unittest.TestCase):
             self.assertEqual(df.returncode, 0, df.stdout + df.stderr)
             locs = json.loads(df.stdout).get("locations") or []
             self.assertTrue(locs and locs[0]["line"] == 1, locs)
+
+
+class TestV070Upgrades(unittest.TestCase):
+    """Cross-OS tests for v0.7.0 --examples, lint --explain, PLUGIN_DATA cache, and manifest guards."""
+
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+
+    def run_guard(self, payload: dict, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT_GUARD)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.stderr, "", proc.stderr)
+        return proc.returncode, json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_examples_list_show_search_scope_and_missing_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            ws.mkdir()
+            bindir = t / "bin"
+            ex_dir = bindir / "share" / "skill" / "examples"
+            ex_dir.mkdir(parents=True)
+            (ex_dir / "memfs.blood").write_text(
+                "/// In-memory filesystem test recipe.\n"
+                "namespace memfs\n"
+                "pub fn demo() -> u64 { 1 }\n"
+                "pub fn extra() -> u64 { 2 }\n"
+                "pub fn tail() -> u64 { 3 }\n",
+                encoding="utf-8",
+            )
+            (ex_dir / "kqueue_server.blood").write_text(
+                "/// Non-blocking TCP server using std.sys.Poll.\n"
+                "namespace kqueue_server\n"
+                "pub fn serve() -> u64 { 0 }\n",
+                encoding="utf-8",
+            )
+            (ex_dir / "hello.blood").write_text(
+                "namespace hello\npub fn main() -> u8 { 0 }\n",
+                encoding="utf-8",
+            )
+            (ex_dir / "cli").mkdir()
+            (ex_dir / "cli" / "main.blood").write_text(
+                "/// Nested CLI example recipe.\n"
+                "namespace cli_main\n"
+                "pub fn run_cli() -> u8 { 0 }\n",
+                encoding="utf-8",
+            )
+            (ex_dir / ".hidden").mkdir()
+            (ex_dir / ".hidden" / "skip.blood").write_text(
+                "namespace skip\npub fn hidden() -> u8 { 0 }\n",
+                encoding="utf-8",
+            )
+            make_py_stub(
+                bindir,
+                "blood",
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('blood 0.0.25')\n"
+                "elif args == ['--help-all']: print('usage: blood\\n  blood check\\n  blood guide')\n"
+                "elif args == ['guide', 'list']: print('Topics:\\n  overview  basics')\n"
+                "elif args == ['guide', 'packages']: print('# Blood packages\\n## Data\\n- `pkg/csv`')\n"
+                "elif args == ['rewrite', '--list']: print('explicit-visibility')\n"
+                "elif len(args) == 2 and args[1] == '-h': print('usage: blood ' + args[0] + '\\nglobal: --json')\n"
+                "else: print('')",
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("LOCALAPPDATA", "BLOOD_CC", "BLOOD_DAEMON", "BLOOD_TOOLCHAIN")
+            }
+            env["PATH"] = path_with(bindir, include_git=False)
+            env["HOME"] = str(t / "nohome")
+            env["USERPROFILE"] = str(t / "nohome")
+
+            def call_probe(*extra: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(self.PROBE), *extra, "--cwd", str(ws), "--no-cache", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=15,
+                    check=False,
+                )
+
+            # List mode (includes nested cli/main, skips .hidden/)
+            p_list = call_probe("--examples")
+            self.assertEqual(p_list.returncode, 0, p_list.stdout + p_list.stderr)
+            d_list = json.loads(p_list.stdout)
+            self.assertTrue(d_list["ok"])
+            self.assertEqual(d_list["mode"], "list")
+            self.assertEqual(d_list["count"], 4)
+            self.assertEqual([e["name"] for e in d_list["examples"]], ["cli/main", "hello", "kqueue_server", "memfs"])
+            memfs_item = next(e for e in d_list["examples"] if e["name"] == "memfs")
+            self.assertIn("In-memory filesystem", memfs_item["summary"])
+
+            # Exact stem, filename, examples/ prefix, and nested path show mode + truncation flag
+            for q in ("memfs", "memfs.blood", "examples/memfs.blood"):
+                p_show = call_probe("--examples", q, "--limit", "2")
+                self.assertEqual(p_show.returncode, 0, p_show.stdout + p_show.stderr)
+                d_show = json.loads(p_show.stdout)
+                self.assertTrue(d_show["ok"], f"q={q}: {d_show}")
+                self.assertEqual(d_show["mode"], "show")
+                self.assertEqual(d_show["name"], "memfs")
+                self.assertEqual(d_show["total_lines"], 5)
+                self.assertEqual(d_show["limit"], 2)
+                self.assertTrue(d_show["truncated"])
+                self.assertEqual(len(d_show["content"].splitlines()), 2)
+
+            for q_nested in ("cli/main", "examples/cli/main.blood"):
+                p_nested = call_probe("--examples", q_nested)
+                self.assertEqual(p_nested.returncode, 0, p_nested.stdout + p_nested.stderr)
+                d_nested = json.loads(p_nested.stdout)
+                self.assertTrue(d_nested["ok"], f"q={q_nested}: {d_nested}")
+                self.assertEqual(d_nested["mode"], "show")
+                self.assertEqual(d_nested["name"], "cli/main")
+                self.assertEqual(d_nested["file"], "cli/main.blood")
+                self.assertIn("Nested CLI example", d_nested["summary"])
+
+            # format_examples renders warnings and distinguishes <400 vs 400-line cap
+            fmt_low = blood_probe.format_examples(
+                {"ok": True, "mode": "show", "file": "a.blood", "path": "/x/a.blood", "total_lines": 500, "limit": 120, "truncated": True, "content": "x", "warnings": ["read warn"]}
+            )
+            self.assertIn("[truncated; raise --limit to view more]", fmt_low)
+            self.assertIn("read warn", fmt_low)
+            fmt_cap = blood_probe.format_examples(
+                {"ok": True, "mode": "show", "file": "a.blood", "path": "/x/a.blood", "total_lines": 500, "limit": 400, "truncated": True, "content": "x"}
+            )
+            self.assertIn("[truncated at 400-line cap]", fmt_cap)
+            fmt_err = blood_probe.format_examples(
+                {"ok": False, "query": "zzz", "available": ["memfs"], "warnings": ["err warn"]}
+            )
+            self.assertIn("err warn", fmt_err)
+
+            p_full = call_probe("--examples", "memfs", "--limit", "20")
+            self.assertEqual(p_full.returncode, 0, p_full.stdout + p_full.stderr)
+            self.assertFalse(json.loads(p_full.stdout)["truncated"])
+
+            # Multi-token search mode & miss returning available list
+            p_srch = call_probe("--examples", "non-blocking poll")
+            self.assertEqual(p_srch.returncode, 0, p_srch.stdout + p_srch.stderr)
+            d_srch = json.loads(p_srch.stdout)
+            self.assertTrue(d_srch["ok"])
+            self.assertEqual(d_srch["mode"], "search")
+            self.assertTrue(any("kqueue_server.blood" in m for m in d_srch["matches"]), d_srch)
+
+            p_miss = call_probe("--examples", "no_such_example_token_999")
+            self.assertEqual(p_miss.returncode, 1)
+            d_miss = json.loads(p_miss.stdout)
+            self.assertFalse(d_miss["ok"])
+            self.assertEqual(d_miss["available"], ["cli/main", "hello", "kqueue_server", "memfs"])
+
+            # --search --scope examples and --search --scope all (including nested cli/main)
+            p_sc_ex = call_probe("--search", "non-blocking poll", "--scope", "examples")
+            self.assertEqual(p_sc_ex.returncode, 0, p_sc_ex.stdout + p_sc_ex.stderr)
+            d_sc_ex = json.loads(p_sc_ex.stdout)
+            self.assertTrue(any("kqueue_server.blood" in m for m in d_sc_ex["examples"]), d_sc_ex)
+
+            p_sc_nested = call_probe("--search", "cli/main", "--scope", "examples")
+            self.assertEqual(p_sc_nested.returncode, 0, p_sc_nested.stdout + p_sc_nested.stderr)
+            d_sc_nested = json.loads(p_sc_nested.stdout)
+            self.assertTrue(any("examples/cli/main.blood" in m for m in d_sc_nested["examples"]), d_sc_nested)
+
+            p_sc_all = call_probe("--search", "memfs", "--scope", "all")
+            self.assertEqual(p_sc_all.returncode, 0, p_sc_all.stdout + p_sc_all.stderr)
+            d_sc_all = json.loads(p_sc_all.stdout)
+            self.assertTrue(any("memfs.blood" in m for m in d_sc_all["examples"]), d_sc_all)
+
+            # Missing examples directory error path (+ scope=all warning propagation, Low #12)
+            shutil.rmtree(ex_dir)
+            p_no_ex = call_probe("--examples")
+            self.assertEqual(p_no_ex.returncode, 1)
+            d_no_ex = json.loads(p_no_ex.stdout)
+            self.assertFalse(d_no_ex["ok"])
+            self.assertIn("examples", d_no_ex["error"])
+
+            p_no_sc = call_probe("--search", "memfs", "--scope", "examples")
+            self.assertEqual(p_no_sc.returncode, 1)
+            self.assertTrue(json.loads(p_no_sc.stdout).get("missing_requested_scope"))
+
+            p_no_all = call_probe("--search", "memfs", "--scope", "all")
+            self.assertEqual(p_no_all.returncode, 0)
+            self.assertTrue(
+                any("examples" in w for w in json.loads(p_no_all.stdout).get("warnings", [])),
+                p_no_all.stdout,
+            )
+
+    def test_explain_lint_normalization_and_list_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refs = Path(tmp) / "refs"
+            refs.mkdir()
+            (refs / "language.md").write_text(
+                "Intro sentence about error handling. "
+                "Lint SilentCatch flags wildcard handlers that drop errors. "
+                "EmptyCatchSwallow flags empty catch blocks with no logging.\n",
+                encoding="utf-8",
+            )
+            (refs / "traps.md").write_text(
+                "## Visibility, sweeps & scanner traps\n\n"
+                "- **`assertless_test` helper naming:** prefix assertion helpers with assert.\n\n"
+                "## Silent-clone defaults & ownership traps\n\n"
+                "- **Redundant `.clone()` on owned or Copy values:** drop the clone and pass by view.\n",
+                encoding="utf-8",
+            )
+            bundle = {"refs_dir": str(refs)}
+
+            for query, expected_code in (
+                ("silent_catch", "SilentCatch"),
+                ("empty_catch_swallow", "EmptyCatchSwallow"),
+                ("assertless_test", "assertless_test"),
+                ("needless_clone", "needless_clone"),
+                ("warning lint[empty_catch_swallow]: block swallows error", "EmptyCatchSwallow"),
+            ):
+                hits = blood_probe.explain_from_text(bundle, query)
+                self.assertTrue(hits, f"expected explain hit for {query!r}")
+                self.assertEqual(hits[0]["code"], expected_code, f"query={query!r} got={hits}")
+
+            # List-mode matching (used by --gate and blood_finish_check.py)
+            list_hits = blood_probe.explain_from_text(
+                bundle, ["warning lint[silent_catch]: unused handler drops failure"]
+            )
+            self.assertTrue(list_hits, "expected list-mode lint hit for silent_catch")
+            self.assertEqual(list_hits[0]["code"], "SilentCatch")
+            self.assertEqual(list_hits[0]["kind"], "lint_rule")
+
+        # Live toolchain verification when blood is installed
+        live_blood = blood_probe.locate_blood()
+        if live_blood is not None:
+            live_bundle = blood_probe.resolve_share_bundle(live_blood, None)
+            if live_bundle.get("refs_dir"):
+                for query in (
+                    "silent_catch",
+                    "empty_catch_swallow",
+                    "assertless_test",
+                    "needless_clone",
+                    "warning lint[empty_catch_swallow]: swallowed",
+                ):
+                    self.assertTrue(
+                        blood_probe.explain_from_text(live_bundle, query),
+                        f"expected live explain hit for {query!r}",
+                    )
+                live_list = blood_probe.explain_from_text(
+                    live_bundle, ["warning lint[silent_catch]: dropped error"]
+                )
+                self.assertTrue(live_list and live_list[0]["code"] == "SilentCatch", live_list)
+                nc_hits = blood_probe.explain_from_text(live_bundle, "needless_clone")
+                self.assertTrue(nc_hits, "expected live needless_clone hit")
+                self.assertEqual(nc_hits[0]["code"], "needless_clone")
+                self.assertNotIn("**", nc_hits[0]["fix"])
+                self.assertIn("append_move", nc_hits[0]["fix"])
+                self.assertIn("get_view", nc_hits[0]["fix"])
+                self.assertIn("view_of()", nc_hits[0]["fix"])
+                self.assertFalse(nc_hits[0]["fix"].startswith("Redundant `.clone()` on `to_str()`"))
+
+    def test_resolve_secure_cache_dir_prefers_plugin_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            plugin_data = t / "plugin_data"
+            fallback_cache = t / "fallback_cache"
+            saved = {k: os.environ.get(k) for k in ("PLUGIN_DATA", "XDG_CACHE_HOME", "LOCALAPPDATA")}
+            try:
+                os.environ["PLUGIN_DATA"] = str(plugin_data)
+                os.environ["XDG_CACHE_HOME"] = str(fallback_cache)
+                os.environ["LOCALAPPDATA"] = str(fallback_cache)
+                resolved = blood_probe._resolve_secure_cache_dir()
+                self.assertEqual(resolved, plugin_data / "probe-cache")
+                self.assertTrue(resolved.is_dir())
+                if os.name != "nt":
+                    self.assertEqual(resolved.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(plugin_data.stat().st_mode & 0o777, 0o700)
+                    # Group-writable PLUGIN_DATA/probe-cache must be rejected in favor of private fallback.
+                    os.chmod(resolved, 0o775)
+                    fb = blood_probe._resolve_secure_cache_dir()
+                    self.assertEqual(fb, fallback_cache / "agy-blood" / "probe-cache")
+                    # Symlink PLUGIN_DATA/probe-cache must also be rejected.
+                    shutil.rmtree(resolved)
+                    real_target = t / "sym_target"
+                    real_target.mkdir(mode=0o700)
+                    resolved.symlink_to(real_target)
+                    fb2 = blood_probe._resolve_secure_cache_dir()
+                    self.assertEqual(fb2, fallback_cache / "agy-blood" / "probe-cache")
+                    # Group-writable pre-existing PLUGIN_DATA must be rejected without creating probe-cache.
+                    gw_pd = t / "gw_plugin_data"
+                    gw_pd.mkdir()
+                    os.chmod(gw_pd, 0o775)
+                    os.environ["PLUGIN_DATA"] = str(gw_pd)
+                    fb3 = blood_probe._resolve_secure_cache_dir()
+                    self.assertEqual(fb3, fallback_cache / "agy-blood" / "probe-cache")
+                    self.assertFalse((gw_pd / "probe-cache").exists())
+                    # Symlinked pre-existing PLUGIN_DATA must be rejected without creating probe-cache in target.
+                    sym_pd = t / "sym_plugin_data"
+                    sym_pd_target = t / "sym_pd_target"
+                    sym_pd_target.mkdir(mode=0o700)
+                    sym_pd.symlink_to(sym_pd_target)
+                    os.environ["PLUGIN_DATA"] = str(sym_pd)
+                    fb4 = blood_probe._resolve_secure_cache_dir()
+                    self.assertEqual(fb4, fallback_cache / "agy-blood" / "probe-cache")
+                    self.assertFalse((sym_pd_target / "probe-cache").exists())
+                    # Relative and blank PLUGIN_DATA must be ignored.
+                    for bad_pd in ("relative/plugin_data", "   ", ""):
+                        os.environ["PLUGIN_DATA"] = bad_pd
+                        fb_rel = blood_probe._resolve_secure_cache_dir()
+                        self.assertEqual(fb_rel, fallback_cache / "agy-blood" / "probe-cache")
+                    # Relative XDG_CACHE_HOME must also be ignored.
+                    os.environ.pop("PLUGIN_DATA", None)
+                    os.environ["XDG_CACHE_HOME"] = "relative/xdg"
+                    fb_xdg = blood_probe._resolve_secure_cache_dir()
+                    self.assertNotEqual(fb_xdg, Path("relative/xdg") / "agy-blood" / "probe-cache")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_guard_manifest_edit_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws_root = t / "ws"
+            member = ws_root / "sub"
+            member.mkdir(parents=True)
+            (ws_root / "workspace.blood").write_text('Workspace { members: ["sub"] }\n', encoding="utf-8")
+            member_manifest = member / "package.blood"
+
+            standalone = t / "standalone"
+            standalone.mkdir()
+            standalone_manifest = standalone / "package.blood"
+
+            cases: list[tuple[str, dict, str, str | None]] = [
+                # 1. Unaudited crypto/TLS dependencies via write_file and edit_file
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], deps: [Dep { path: "../pkg/tls" }] }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "edit_file",
+                    {"Path": str(member_manifest), "Target": "[]", "Replacement": '[Dep { git: "https://github.com/org/jwt.git" }]'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], note: r#"pkg/bls"# }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "edit_file",
+                    {
+                        "Path": str(ws_root / "workspace.blood"),
+                        "Edits": [
+                            {"Target": "a", "Replacement": "b"},
+                            {"Target": "c", "Replacement": 'Dep { path: "pkg/http/tls" }'},
+                        ],
+                    },
+                    str(ws_root),
+                    "ask",
+                ),
+                # 1b. High #1/#2 & Medium #10: Dep.name, Grant.via (str and list), arbitrary whitespace
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], deps: [Dep { name: "tls", source: .Blood }] }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], deps: [Dep { name: "tls.io", source: .Blood }] }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(ws_root / "workspace.blood"), "Content": 'Workspace { members: ["sub"], grants: [Grant { via: ["http", "tls"], caps: [.Fs] }] }\n'},
+                    str(ws_root),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(ws_root / "workspace.blood"), "Content": 'Workspace { members: ["sub"], grants: [Grant { via: ["http", "tls.io"], caps: [.Fs] }] }\n'},
+                    str(ws_root),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(ws_root / "workspace.blood"), "Content": 'Workspace { members: ["sub"], grants: [Grant { via: "jwt", caps: [.Fs] }] }\n'},
+                    str(ws_root),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(ws_root / "workspace.blood"), "Content": 'Workspace { members: ["sub"], grants: [Grant { via: ["http", "client"], caps: [.Fs] }] }\n'},
+                    str(ws_root),
+                    None,
+                ),
+                (
+                    "edit_file",
+                    {"Path": str(member_manifest), "Target": "[]", "Replacement": 'Dep { path:' + (" " * 35) + '"tls" }'},
+                    str(member),
+                    "ask",
+                ),
+                # 2. Wildcard FFI symbol allowlists (including embedded `]` and false-positive desc control)
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], ffi: Ffi { symbols: ["*"] } }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], ffi: Ffi { symbols: ["a]b", "*"] } }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "edit_file",
+                    {"Path": str(member_manifest), "Target": 'symbols: []', "Replacement": 'ffi: Ffi { symbols: ["blood_*"] }'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "p", caps: [], desc: "symbols: [\\"*\\"]" }\n'},
+                    str(member),
+                    None,
+                ),
+                # 3. Full write of workspace member package.blood omitting depth-1 caps: (even with nested Dep/Grant caps)
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub" }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", deps: [Dep { name: "x", caps: [] }] }\n'},
+                    str(member),
+                    "ask",
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], deps: [Dep { name: "x", caps: [] }] }\n'},
+                    str(member),
+                    None,
+                ),
+                # Relative path resolved against payload cwd
+                (
+                    "write_file",
+                    {"Path": "sub/package.blood", "Content": 'Package { name: "sub" }\n'},
+                    str(ws_root),
+                    "ask",
+                ),
+                # "caps: []" inside a string value must NOT satisfy the required caps: field!
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", desc: "caps: []" }\n'},
+                    str(member),
+                    "ask",
+                ),
+                # Allowed: explicit caps: [] on workspace member
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [] }\n'},
+                    str(member),
+                    None,
+                ),
+                # Allowed: standalone package.blood without parent workspace.blood
+                (
+                    "write_file",
+                    {"Path": str(standalone_manifest), "Content": 'Package { name: "standalone" }\n'},
+                    str(standalone),
+                    None,
+                ),
+                # Allowed: Append: True or edit_file partial replacement omitting caps:
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Append": True, "Content": 'Package { name: "sub" }\n'},
+                    str(member),
+                    None,
+                ),
+                (
+                    "edit_file",
+                    {"Path": str(member_manifest), "Target": "old", "Replacement": 'Package { name: "sub" }\n'},
+                    str(member),
+                    None,
+                ),
+                # Negative controls (must all return {})
+                (
+                    "write_file",
+                    {
+                        "Path": str(member / "lib.blood"),
+                        "Content": 'Package { name: "x" }\n// path: "../pkg/tls"\nlet s = "pkg/tls"; let syms = ["*"];\n',
+                    },
+                    str(member),
+                    None,
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [] }\n// path: "../pkg/tls"\n'},
+                    str(member),
+                    None,
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "tls", entry: "jwt.main", caps: [] }\n'},
+                    str(member),
+                    None,
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { q: \'"\', name: "sub", caps: [] }\n'},
+                    str(member),
+                    None,
+                ),
+                (
+                    "write_file",
+                    {"Path": str(member_manifest), "Content": 'Package { name: "sub", caps: [], ffi: Ffi { symbols: ["blood_sum_u32"] } }\n'},
+                    str(member),
+                    None,
+                ),
+            ]
+            for tool_name, args, cwd_use, expected in cases:
+                rc, out = self.run_guard(
+                    {"toolCall": {"name": tool_name, "args": args}, "cwd": cwd_use}
+                )
+                self.assertEqual(rc, 0, f"guard crashed on {tool_name} {args!r}")
+                self.assertEqual(
+                    out.get("decision"),
+                    expected,
+                    f"tool={tool_name} args={args!r} expected={expected!r} got={out!r}",
+                )
+
+    @unittest.skipUnless(blood_probe.locate_blood(), "real blood CLI not installed")
+    def test_examples_live_blood(self) -> None:
+        p_list = subprocess.run(
+            [sys.executable, str(self.PROBE), "--examples", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_list.returncode, 0, p_list.stdout + p_list.stderr)
+        d_list = json.loads(p_list.stdout)
+        self.assertTrue(d_list["ok"] and d_list["mode"] == "list" and d_list["count"] >= 1, d_list)
+        first = d_list["examples"][0]["name"]
+
+        p_show = subprocess.run(
+            [sys.executable, str(self.PROBE), "--examples", first, "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_show.returncode, 0, p_show.stdout + p_show.stderr)
+        d_show = json.loads(p_show.stdout)
+        self.assertTrue(d_show["ok"] and d_show["mode"] == "show" and d_show.get("content"), d_show)
+
+        p_sc = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search", first, "--scope", "examples", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_sc.returncode, 0, p_sc.stdout + p_sc.stderr)
+        self.assertTrue(json.loads(p_sc.stdout).get("examples"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,30 @@
+namespace oracle_t10_pool
+
+pub test "oracle try_collect_bounded pool tasks" {
+    provide { std.tasks.PoolTasks } {
+        let empty: Vec<u64> = []
+        let got0 = t10_wasm_bytes_coop.try_collect_bounded(empty.view_of())
+        assert got0.len() == 0u64
+
+        let one: Vec<u64> = [99u64]
+        let got1 = t10_wasm_bytes_coop.try_collect_bounded(one.view_of())
+        assert got1.len() == 1u64
+        assert got1[0] == 99u64
+
+        let unordered: Vec<u64> = [5u64, 4u64, 3u64, 2u64, 1u64]
+        let got5 = t10_wasm_bytes_coop.try_collect_bounded(unordered.view_of())
+        assert got5.len() == 5u64
+        assert got5[0] == 5u64 && got5[1] == 4u64 && got5[2] == 3u64
+        assert got5[3] == 2u64 && got5[4] == 1u64
+
+        let many: Vec<u64> = Vec.with_capacity<u64>(64u64)
+        for i in 0u64..64u64 {
+            many.push(1000u64 - i * 7u64)
+        }
+        let got64 = t10_wasm_bytes_coop.try_collect_bounded(many.view_of())
+        assert got64.len() == 64u64
+        for i in 0u64..64u64 {
+            assert got64[i] == many[i]
+        }
+    }
+}

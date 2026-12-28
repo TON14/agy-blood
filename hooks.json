@@ -11,7 +11,7 @@
   "blood-guard": {
     "PreToolUse": [
       {
-        "matcher": "run_command|search_web",
+        "matcher": "run_command|search_web|write_file|edit_file",
         "hooks": [
           {
             "type": "command",

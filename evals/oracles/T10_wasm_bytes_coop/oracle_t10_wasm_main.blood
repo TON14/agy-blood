@@ -1,0 +1,99 @@
+namespace t10_wasm_bytes_coop
+
+priv fn oracle_t10_wasm_check_encode() {
+    let empty_val: [u8; 0] = []
+    let rec0 = encode_kv_record("", empty_val)
+    let v0 = rec0.view_of()
+    assert v0.len() == 6u64
+    assert v0[0] == 0x00u8 && v0[1] == 0x00u8
+    assert v0[2] == 0x00u8 && v0[3] == 0x00u8 && v0[4] == 0x00u8 && v0[5] == 0x00u8
+
+    let bin_val: [u8; 4] = [0xFFu8, 0xFEu8, 0x00u8, 0x80u8]
+    let rec1 = encode_kv_record("hi", bin_val)
+    let v1 = rec1.view_of()
+    assert v1.len() == 12u64
+    assert v1[0] == 0x02u8 && v1[1] == 0x00u8
+    assert v1[2] == 0x68u8 && v1[3] == 0x69u8
+    assert v1[4] == 0x04u8 && v1[5] == 0x00u8 && v1[6] == 0x00u8 && v1[7] == 0x00u8
+    assert v1[8] == 0xFFu8 && v1[9] == 0xFEu8 && v1[10] == 0x00u8 && v1[11] == 0x80u8
+
+    // Multi-byte UTF-8 key ("café" = 5 bytes: 63 61 66 C3 A9) and 258-byte value (0x00000102 LE).
+    let big_val: Vec<u8> = Vec.with_capacity<u8>(258u64)
+    for i in 0u64..258u64 {
+        big_val.push((i & 0xFFu64).to_u8())
+    }
+    let rec2 = encode_kv_record("café", big_val.view_of())
+    let v2 = rec2.view_of()
+    assert v2.len() == 2u64 + 5u64 + 4u64 + 258u64
+    assert v2[0] == 0x05u8 && v2[1] == 0x00u8
+    assert v2[2] == 0x63u8 && v2[3] == 0x61u8 && v2[4] == 0x66u8
+    assert v2[5] == 0xC3u8 && v2[6] == 0xA9u8
+    assert v2[7] == 0x02u8 && v2[8] == 0x01u8 && v2[9] == 0x00u8 && v2[10] == 0x00u8
+    assert v2[11] == 0x00u8 && v2[268] == 0x01u8
+}
+
+priv fn oracle_t10_wasm_check_decode() {
+    let empty_val: [u8; 0] = []
+    let enc0 = encode_kv_record("", empty_val)
+    match decode_kv_key(enc0.view_of()) {
+        .Some(k) => assert k == "",
+        .None => assert false,
+    }
+
+    let bin_val: [u8; 4] = [0xFFu8, 0xFEu8, 0x00u8, 0x80u8]
+    let enc_bin = encode_kv_record("café", bin_val)
+    match decode_kv_key(enc_bin.view_of()) {
+        .Some(k) => assert k == "café",
+        .None => assert false,
+    }
+
+    // Truncated headers, keys, and values.
+    let empty_raw: [u8; 0] = []
+    assert decode_kv_key(empty_raw) is .None
+    let trunc_hdr: [u8; 1] = [0x01u8]
+    assert decode_kv_key(trunc_hdr) is .None
+    let trunc_key: [u8; 4] = [0x04u8, 0x00u8, 0x61u8, 0x62u8]
+    assert decode_kv_key(trunc_key) is .None
+    let trunc_val_hdr: [u8; 5] = [0x01u8, 0x00u8, 0x61u8, 0x00u8, 0x00u8]
+    assert decode_kv_key(trunc_val_hdr) is .None
+    let trunc_val: [u8; 9] = [0x01u8, 0x00u8, 0x61u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0xBBu8]
+    assert decode_kv_key(trunc_val) is .None
+
+    // Overflowing declared lengths.
+    let huge_key_len: [u8; 6] = [0xFFu8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert decode_kv_key(huge_key_len) is .None
+    let huge_val_len: [u8; 6] = [0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert decode_kv_key(huge_val_len) is .None
+
+    // Trailing extra bytes.
+    let trailing: [u8; 10] = [0x02u8, 0x00u8, 0x68u8, 0x69u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x55u8, 0xEEu8]
+    assert decode_kv_key(trailing) is .None
+
+    // Invalid UTF-8 keys must return .None.
+    let bad_utf8: [u8; 8] = [0x02u8, 0x00u8, 0xFFu8, 0xFEu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert decode_kv_key(bad_utf8) is .None
+}
+
+priv fn oracle_t10_wasm_check_collect() {
+    provide { std.tasks.Tasks.Deterministic } {
+        let empty: Vec<u64> = []
+        let got0 = try_collect_bounded(empty.view_of())
+        assert got0.len() == 0u64
+
+        let items: Vec<u64> = [
+            120u64, 15u64, 99u64, 7u64, 42u64, 1u64,
+            88u64, 55u64, 33u64, 200u64, 13u64, 6u64,
+        ]
+        let got = try_collect_bounded(items.view_of())
+        assert got.len() == 12u64
+        for i in 0u64..12u64 {
+            assert got[i] == items[i]
+        }
+    }
+}
+
+pub fn oracle_t10_wasm_main() {
+    oracle_t10_wasm_check_encode()
+    oracle_t10_wasm_check_decode()
+    oracle_t10_wasm_check_collect()
+}

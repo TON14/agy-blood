@@ -1,0 +1,216 @@
+namespace t9_effects_layers_views
+
+// Independent second layer proving `lookup_port` dispatches through `ConfigStore`
+// rather than hardcoding `StaticConfig` or key names.
+priv layer OracleT9AltConfig: ConfigStore {
+    fn get(key: str) -> str fails { ConfigError } {
+        if key == "http" {
+            "9001"
+        } else if key == "https" {
+            "443"
+        } else if key == "min" {
+            "1"
+        } else if key == "max" {
+            "65535"
+        } else if key == "zero" {
+            "0"
+        } else if key == "over" {
+            "65536"
+        } else if key == "empty" {
+            ""
+        } else if key == "alpha" {
+            "80a"
+        } else if key == "lead_space" {
+            " 80"
+        } else if key == "trail_space" {
+            "80 "
+        } else if key == "plus" {
+            "+80"
+        } else if key == "minus" {
+            "-1"
+        } else if key == "huge" {
+            "99999999999999999999999999999"
+        } else {
+            fail ConfigError.Missing { key: key.clone() }
+        }
+    }
+}
+
+priv fn oracle_t9_expect_missing(target: str) -> bool needs { ConfigStore } {
+    try {
+        let _ = lookup_port(target)?
+        false
+    } catch {
+        ConfigError.Missing { key } => key == target,
+        ConfigError.Malformed { .. } => false,
+    }
+}
+
+priv fn oracle_t9_expect_malformed(target: str) -> bool needs { ConfigStore } {
+    try {
+        let _ = lookup_port(target)?
+        false
+    } catch {
+        ConfigError.Malformed { key } => key == target,
+        ConfigError.Missing { .. } => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oracle_t9_extract_matches(line: str, sep: u8, expected: str) -> bool {
+    match extract_value_view(line, sep) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oracle_t9_extract_absent(line: str, sep: u8) -> bool {
+    match extract_value_view(line, sep) {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+test "oracle StaticConfig lookup and first-match semantics" {
+    let entries: Vec<(str, str)> = [
+        ("http", "8080"),
+        ("min", "1"),
+        ("max", "65535"),
+        ("padded", "0080"),
+        ("dup", "8081"),
+        ("dup", "9090"),
+        ("bad_first", "notaport"),
+        ("bad_first", "80"),
+        ("empty_val", ""),
+        ("text_val", "hello"),
+    ]
+    provide { StaticConfig(entries.view_of()) } {
+        assert ConfigStore.get("text_val")? == "hello"
+        assert ConfigStore.get("empty_val")? == ""
+        let direct_missing = try {
+            let _ = ConfigStore.get("absent_direct")?
+            false
+        } catch {
+            ConfigError.Missing { key } => key == "absent_direct",
+            ConfigError.Malformed { .. } => false,
+        }
+        assert direct_missing
+
+        assert lookup_port("http")? == 8080u16
+        assert lookup_port("min")? == 1u16
+        assert lookup_port("max")? == 65535u16
+        assert lookup_port("padded")? == 80u16
+        assert lookup_port("dup")? == 8081u16
+        assert oracle_t9_expect_malformed("bad_first")
+        assert oracle_t9_expect_missing("no_such_key")
+    }
+
+    let empty_entries: Vec<(str, str)> = []
+    provide { StaticConfig(empty_entries.view_of()) } {
+        assert oracle_t9_expect_missing("http")
+    }
+}
+
+test "oracle lookup_port dispatches through custom layer" {
+    provide { OracleT9AltConfig } {
+        assert lookup_port("http")? == 9001u16
+        assert lookup_port("https")? == 443u16
+        assert lookup_port("min")? == 1u16
+        assert lookup_port("max")? == 65535u16
+        assert oracle_t9_expect_missing("unknown_alt")
+    }
+}
+
+test "oracle lookup_port rejects malformed ports with exact key" {
+    let entries: Vec<(str, str)> = [
+        ("empty", ""),
+        ("zero", "0"),
+        ("zeros", "0000"),
+        ("over", "65536"),
+        ("alpha", "80a"),
+        ("lead_space", " 80"),
+        ("trail_space", "80 "),
+        ("plus", "+80"),
+        ("minus", "-1"),
+        ("huge", "99999999999999999999999999999"),
+    ]
+    provide { StaticConfig(entries.view_of()) } {
+        assert oracle_t9_expect_malformed("empty")
+        assert oracle_t9_expect_malformed("zero")
+        assert oracle_t9_expect_malformed("zeros")
+        assert oracle_t9_expect_malformed("over")
+        assert oracle_t9_expect_malformed("alpha")
+        assert oracle_t9_expect_malformed("lead_space")
+        assert oracle_t9_expect_malformed("trail_space")
+        assert oracle_t9_expect_malformed("plus")
+        assert oracle_t9_expect_malformed("minus")
+        assert oracle_t9_expect_malformed("huge")
+    }
+    provide { OracleT9AltConfig } {
+        assert oracle_t9_expect_malformed("empty")
+        assert oracle_t9_expect_malformed("zero")
+        assert oracle_t9_expect_malformed("over")
+        assert oracle_t9_expect_malformed("alpha")
+        assert oracle_t9_expect_malformed("lead_space")
+        assert oracle_t9_expect_malformed("trail_space")
+        assert oracle_t9_expect_malformed("plus")
+        assert oracle_t9_expect_malformed("minus")
+        assert oracle_t9_expect_malformed("huge")
+    }
+}
+
+test "oracle extract_value_view edge cases and UTF-8 safety" {
+    assert oracle_t9_extract_absent("", 61u8)
+    assert oracle_t9_extract_absent("no-separator-here", 61u8)
+    assert oracle_t9_extract_matches("key=", 61u8, "")
+    assert oracle_t9_extract_matches("=value", 61u8, "value")
+    assert oracle_t9_extract_matches("a=b=c=d", 61u8, "b=c=d")
+    assert oracle_t9_extract_matches("path:/var/log:extra", 58u8, "/var/log:extra")
+    assert oracle_t9_extract_matches("café=héllo 🌍 world", 61u8, "héllo 🌍 world")
+    assert oracle_t9_extract_matches("αβ:γδ", 58u8, "γδ")
+    assert oracle_t9_extract_absent("café", 0xC3u8)
+    assert oracle_t9_extract_absent("café", 0x80u8)
+    assert oracle_t9_extract_absent("café", 0xFFu8)
+
+    // Exact ASCII boundary: 127 (DEL) is valid ASCII separator; 128 (first non-ASCII byte) must return .None.
+    let del_buf = std.bytes.Bytes.with_capacity(5u64)
+    del_buf.push_byte(0x6Bu8)
+    del_buf.push_byte(127u8)
+    del_buf.push_byte(0x76u8)
+    del_buf.push_byte(0x61u8)
+    del_buf.push_byte(0x6Cu8)
+    let del_line = del_buf.to_str() catch {
+        std.Malformed { .. } => { assert false; "" },
+    }
+    assert oracle_t9_extract_matches(del_line, 127u8, "val")
+
+    // UTF-8 U+0080 encodes as [0xC2, 0x80], so byte 128u8 is actually present in the line.
+    let non_ascii_buf = std.bytes.Bytes.with_capacity(4u64)
+    non_ascii_buf.push_byte(0x61u8)
+    non_ascii_buf.push_byte(0xC2u8)
+    non_ascii_buf.push_byte(128u8)
+    non_ascii_buf.push_byte(0x62u8)
+    let non_ascii_line = non_ascii_buf.to_str() catch {
+        std.Malformed { .. } => { assert false; "" },
+    }
+    assert oracle_t9_extract_absent(non_ascii_line, 128u8)
+}
+
+test "oracle extract_value_view zero heap allocations on long string" {
+    let expected = ""
+    for _ in 0u64..300 {
+        expected.push("v")
+    }
+    let long = "x-long-header:"
+    long.push(expected)
+    let _warm_hit = oracle_t9_extract_matches(long, 58u8, expected)
+    let _warm_miss = oracle_t9_extract_absent(long, 124u8)
+    let a0 = std.perf.heap_allocs()
+    let hit = oracle_t9_extract_matches(long, 58u8, expected)
+    let miss = oracle_t9_extract_absent(long, 124u8)
+    let a1 = std.perf.heap_allocs()
+    assert hit
+    assert miss
+    assert a1 == a0
+}

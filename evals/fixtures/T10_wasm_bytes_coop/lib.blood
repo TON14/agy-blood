@@ -1,0 +1,77 @@
+namespace t10_wasm_bytes_coop
+
+// BUG 1: encodes length prefixes in big-endian instead of little-endian.
+pub fn encode_kv_record(key: str, val: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(6u64 + key.len() + val.len())
+    out.push_u16_be(key.len().to_u16())
+    out.push_str(key)
+    out.push_u32_be(val.len().to_u32())
+    out.push_bytes(val)
+    out
+}
+
+// BUG 2: accepts trailing garbage bytes and lossily decodes invalid UTF-8 keys instead of returning .None.
+pub fn decode_kv_key(raw: [u8]) -> Option<str> {
+    let r = std.bytes.Reader.new(raw)
+    let key_len = match r.u16_le() {
+        .Some(n) => n.to_u64(),
+        .None => { return .None },
+    }
+    let key_start = r.pos()
+    if r.skip(key_len) is .None {
+        return .None
+    }
+    let val_len = match r.u32_le() {
+        .Some(n) => n.to_u64(),
+        .None => { return .None },
+    }
+    if r.skip(val_len) is .None {
+        return .None
+    }
+    let key_bytes = raw[key_start..(key_start + key_len)]
+    .Some(std.text.from_utf8_lossy(key_bytes))
+}
+
+// BUG 3: fixed small bounded capacity drops items via try_send and drains with blocking Channel.recv.
+pub fn try_collect_bounded(items: [u64]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<u64>(3u64)
+    let sink = ch.sink()
+    let out: Vec<u64> = Vec.new<u64>()
+    scope {
+        let producer = fork {
+            let s = std.sync.Sink.share(sink)
+            defer {
+                std.sync.Sink.close(s)
+                std.sync.Sink.release(move s)
+            }
+            for item in items {
+                let _ = s.try_send(item)
+            }
+        }
+        while true {
+            let next = ch.recv() catch {
+                std.sync.ChannelClosed => break,
+            }
+            out.push(next)
+        }
+        std.tasks.Task.join_ok(move producer)
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+    out
+}
+
+pub fn main() {
+    let val: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+    let rec = encode_kv_record("wasm-ok", val)
+    let decoded = decode_kv_key(rec)
+    match decoded {
+        .Some(k) => assert k == "wasm-ok",
+        .None => assert false,
+    }
+    let sample: Vec<u64> = [10u64, 20u64, 30u64, 40u64, 50u64, 60u64, 70u64, 80u64]
+    let collected = provide { std.tasks.Tasks.Deterministic } {
+        try_collect_bounded(sample.view_of())
+    }
+    assert collected.len() == 8u64
+}

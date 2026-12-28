@@ -1,0 +1,58 @@
+namespace t9_effects_layers_views
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Missing { key: str },
+    Malformed { key: str },
+}
+
+pub service ConfigStore {
+    fn get(key: str) -> str fails { ConfigError };
+}
+
+pub layer StaticConfig(entries: [(str, str)]): ConfigStore {
+    fn get(key: str) -> str fails { ConfigError } {
+        for (k, v) in entries {
+            if k == key {
+                return v.clone()
+            }
+        }
+        fail ConfigError.Missing { key: key.clone() }
+    }
+}
+
+pub fn lookup_port(key: str) -> u16 needs { ConfigStore } fails { ConfigError } {
+    let raw = ConfigStore.get(key)?
+    let bytes: [u8] = raw
+    if bytes.len() == 0 {
+        fail ConfigError.Malformed { key: key.clone() }
+    }
+    let acc: u64 = 0
+    for b in bytes {
+        if b < 48 || b > 57 {
+            fail ConfigError.Malformed { key: key.clone() }
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        if acc > 65535 {
+            fail ConfigError.Malformed { key: key.clone() }
+        }
+    }
+    if acc == 0 {
+        fail ConfigError.Malformed { key: key.clone() }
+    }
+    acc.to_u16()
+}
+
+pub fn extract_value_view(line: str, sep: u8) -> Option<view str> from { line } {
+    if sep >= 128 {
+        return .None
+    }
+    let bytes: [u8] = line
+    for i in 0u64..bytes.len() {
+        if bytes[i] == sep {
+            let tail: view str = line[i + 1..bytes.len()]
+            return .Some(tail)
+        }
+    }
+    .None
+}

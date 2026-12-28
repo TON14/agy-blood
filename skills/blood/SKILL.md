@@ -10,7 +10,7 @@ Ground syntax, flags, and APIs in the installed pre-alpha `0.x` toolchain.
 ## Live Discovery (On Demand)
 
 Use `blood_probe.py` (path injected at session start):
-- `--env` (incl. `blood-dev`), `--catalog`, `--search <terms>` (multi-token ranked; `--scope all|cli|guide|std|pkg|refs`, `--deep-guides`), `--explain <code|diag>` (decodes live `errors.md`/`traps.md`), `--doctor`, `--gate` (auto-attaches live `--explain` hints on failure), `--health` (`map --hotspots --smells --deps` + `lint --dead`), `--lsp hover|def|doc-symbols|ws-symbols`, `--review-pack [--base REF]`, `--json`.
+- `--env` (incl. `blood-dev`), `--catalog`, `--search <terms>` (multi-token ranked; `--scope all|cli|guide|std|pkg|refs|examples`, `--deep-guides`), `--examples [Q]` (list/read live compiling `share/skill/examples/*.blood`), `--explain <code|diag>` (decodes live `errors.md`/`traps.md`/lint rules), `--doctor`, `--gate` (auto-attaches live `--explain` hints on failure), `--health` (`map --hotspots --smells --deps` + `lint --dead`), `--lsp hover|def|doc-symbols|ws-symbols`, `--review-pack [--base REF]`, `--json`.
 - Batch CLI calls (each reopens the store): `blood map --sig` / `blood show --docs|--callers SYM1 SYM2`; check `blood <verb> -h` or `--catalog` for flags.
 - Guides: `blood guide list` — core topics: `overview`, `language`, `ownership`, `effects`, `traps`, `std`, `style`, `naming`; open only the topic you touch.
 
@@ -40,7 +40,7 @@ Use `blood_probe.py` (path injected at session start):
 - **`str.clear()`** taints `Pure` tests to uncacheable `HostEffectful` — use `let s = ""` or `Bytes.clear()`.
 - `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>` (`if x is .Some(v)` borrows local unless `move x`).
 - Plain `<T>` on `fn`/`impl`/`trait` requires `Discard` (`<T: ?Discard>` for linear); `struct`/`enum` headers omit implicit `Discard`.
-- `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `\|x\|`, or capturing stored `fn(...)`).
+- `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `\|x\|`, or capturing stored `fn(...)`). Tests use **quoted names** (`test "case" { assert cond }`; use `assert false, "msg"`, not `panic`/`fail_test`/`std.trap`).
 
 ## Common `std` & Review
 
