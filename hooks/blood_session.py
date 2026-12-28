@@ -178,16 +178,22 @@ def build_message(payload: dict) -> str | None:
 
     skill_path = probe.find_share_file(blood_bin, active_ver, "skill/SKILL.md")
     upgrade_path = probe.find_share_file(blood_bin, active_ver, "migrations/UPGRADE.md")
+    std_sig = probe.find_share_file(blood_bin, active_ver, "skill/std.sig")
+    pkg_sig = probe.find_share_file(blood_bin, active_ver, "skill/pkg.sig")
     if skill_path:
         lines.append(f"- Live upstream skill: `{skill_path}`")
     if upgrade_path:
         lines.append(f"- Live upgrade notes: `{upgrade_path}`")
+    missing_sigs = [name for name, path in (("std.sig", std_sig), ("pkg.sig", pkg_sig)) if not path]
+    if missing_sigs:
+        lines.append(f"- Skill index missing: {', '.join(missing_sigs)} not found under toolchain share/skill/")
 
-    if os.environ.get("BLOOD_DAEMON") == "1":
+    daemon_val = os.environ.get("BLOOD_DAEMON")
+    if daemon_val == "1":
         lines.append("- Daemon: BLOOD_DAEMON=1 enabled (check/build use resident daemon)")
 
     lint_cfgs: list[str] = []
-    for root, _ in roots:
+    for root, _manifest in roots:
         if probe.safe_is_file(root / "blood-lint.json"):
             lint_cfgs.append(root.name)
     if lint_cfgs:

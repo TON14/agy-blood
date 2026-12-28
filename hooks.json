@@ -8,6 +8,20 @@
       }
     ]
   },
+  "blood-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|search_web",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/blood_guard.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  },
   "blood-finish-check": {
     "enabled": false,
     "Stop": [

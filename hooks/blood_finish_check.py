@@ -4,14 +4,16 @@
 Runs `blood --json check` once on normal turn completion (NO_TOOL_CALL) when
 `continuationActive` is false and at least one `.blood` file is modified,
 deleted, renamed, or untracked according to git (including inside untracked
-directories). Fails open ({"decision": "allow"}) on any missing tool or error
-so it never traps the agent loop.
+directories). When `BLOOD_FINISH_LINT=1` is set and `check` passes, also runs
+`blood --json lint` within the remaining hook time budget. Fails open
+({"decision": "allow"}) on any missing tool or error so it never traps the agent loop.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -74,7 +76,8 @@ def find_manifest_roots(candidates: list[Path], probe) -> list[Path]:
                 continue
             if probe.safe_is_file(child / "workspace.blood") or probe.safe_is_file(child / "package.blood"):
                 add(child)
-    return roots
+    workspace_roots = {r for r in roots if probe.safe_is_file(r / "workspace.blood")}
+    return [r for r in roots if not any(anc in workspace_roots for anc in r.parents)]
 
 
 def dirty_blood_files(root: Path, timeout: float) -> bool:
@@ -117,31 +120,42 @@ def dirty_blood_files(root: Path, timeout: float) -> bool:
     return False
 
 
-def format_diagnostics(raw_stdout: str, raw_stderr: str) -> str:
+def format_diagnostics(
+    raw_stdout: str,
+    raw_stderr: str,
+    list_keys: tuple[str, ...] = ("diagnostics", "errors"),
+    label: str = "blood check",
+) -> str:
     try:
         data = json.loads(raw_stdout)
     except json.JSONDecodeError:
         snippet = (raw_stderr or raw_stdout).strip().splitlines()
-        return "\n".join(snippet[:MAX_DIAGS]) or "blood check failed (unparseable output)"
+        return "\n".join(snippet[:MAX_DIAGS]) or f"{label} failed (unparseable output)"
 
     if not isinstance(data, dict):
-        return (raw_stderr or raw_stdout).strip()[:600] or "blood check reported ok=false"
+        return (raw_stderr or raw_stdout).strip()[:600] or f"{label} reported ok=false"
 
-    diags = data.get("diagnostics") or data.get("errors") or []
-    if not isinstance(diags, list) or not diags:
+    diags: list = []
+    for key in list_keys:
+        cand = data.get(key)
+        if isinstance(cand, list) and cand:
+            diags = cand
+            break
+    if not diags:
         if isinstance(data.get("error"), str) or isinstance(data.get("message"), str):
             err = data.get("error") or "error"
-            msg = data.get("message") or "blood check reported ok=false"
+            msg = data.get("message") or f"{label} reported ok=false"
             return f"- [{err}] {msg}"
-        return (raw_stderr or raw_stdout).strip()[:600] or "blood check reported ok=false"
+        return (raw_stderr or raw_stdout).strip()[:600] or f"{label} reported ok=false"
 
     lines: list[str] = []
     for d in diags[:MAX_DIAGS]:
         if isinstance(d, dict):
-            code = d.get("code") or d.get("kind") or "error"
+            code = d.get("code") or d.get("rule") or d.get("kind") or d.get("severity") or "error"
             msg = d.get("message") or d.get("summary") or json.dumps(d)
-            loc = d.get("file") or d.get("path") or ""
-            line_no = d.get("line")
+            span = d.get("span") if isinstance(d.get("span"), dict) else {}
+            loc = d.get("file") or d.get("path") or span.get("file") or ""
+            line_no = d.get("line") if d.get("line") is not None else span.get("line")
             where = (
                 f"{loc}:{line_no}: "
                 if (loc and line_no is not None)
@@ -175,8 +189,11 @@ def check_workspace(payload: dict) -> dict:
         if isinstance(p, str):
             candidates.append(Path(p))
 
+    run_lint = os.environ.get("BLOOD_FINISH_LINT") == "1"
     deadline = time.monotonic() + HOOK_BUDGET_SECS
     failures: list[str] = []
+    check_failed = False
+    lint_failed = False
     for root in find_manifest_roots(candidates, probe):
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
@@ -208,17 +225,59 @@ def check_workspace(payload: dict) -> dict:
             except json.JSONDecodeError:
                 pass
         if not ok:
+            check_failed = True
             summary = format_diagnostics(proc.stdout, proc.stderr)
             failures.append(f"{root.name}:\n{summary}")
+            continue
+
+        if run_lint:
+            remaining = deadline - time.monotonic()
+            if remaining < 1.0:
+                break
+            try:
+                lproc = subprocess.run(
+                    [str(blood_bin), "--json", "lint"],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=remaining,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            lint_ok = lproc.returncode == 0
+            if lint_ok:
+                try:
+                    lparsed = json.loads(lproc.stdout)
+                    if isinstance(lparsed, dict) and (lparsed.get("errors", 0) or lparsed.get("warnings", 0)):
+                        lint_ok = False
+                except json.JSONDecodeError:
+                    pass
+            if not lint_ok:
+                lint_failed = True
+                lsummary = format_diagnostics(
+                    lproc.stdout,
+                    lproc.stderr,
+                    list_keys=("findings", "diagnostics", "errors"),
+                    label="blood lint",
+                )
+                failures.append(f"{root.name} (lint):\n{lsummary}")
 
     if not failures:
         return ALLOW_OUT
 
-    reason = (
-        "Blood files changed and `blood --json check` failed:\n"
-        + "\n\n".join(failures)
-        + "\nFix these diagnostics and re-run `blood check` (and `blood lint` if finishing)."
-    )
+    if check_failed and lint_failed:
+        heading = "Blood files changed and `blood --json check` / `blood --json lint` failed:\n"
+        rerun_hint = "re-run `blood check` and `blood lint`"
+    elif lint_failed:
+        heading = "Blood files changed and `blood --json lint` failed:\n"
+        rerun_hint = "re-run `blood lint`"
+    else:
+        heading = "Blood files changed and `blood --json check` failed:\n"
+        rerun_hint = "re-run `blood check` (and `blood lint` if finishing)"
+    reason = heading + "\n\n".join(failures) + f"\nFix these diagnostics and {rerun_hint}."
     return {"decision": "continue", "reason": reason}
 
 

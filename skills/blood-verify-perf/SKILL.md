@@ -1,74 +1,42 @@
 ---
 name: blood-verify-perf
-description: Verification, property testing, fuzzing, model checking (pkg/verify), profiling, benchmarking (blood bench/profile, std.perf, std.perf.stats, PairedRun), @budget, and @overflow workflows in Blood. Use when writing seeded/tape tests, diagnosing fuzz failures, running model/mutation checks, investigating allocations/clones/slowdowns, designing cross-language benchmarks, or tuning release builds.
+description: Testing, fuzzing, pkg/verify, std.sim fault injection, blood bench/profile, std.perf/stats, PairedRun, @budget, and @overflow in Blood.
 ---
 
 # Blood Verification & Performance
 
-Read `blood guide testing` and `blood guide perf` first, run `python3 scripts/blood_probe.py --env` to see actual host tools (`perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `heaptrack`, `taskset`, `cpupower`, `perf_event_paranoid`, `scaling_governor`), and check exact live APIs with `blood map --sig 'std.perf.*'` and `blood map --sig 'std.perf.stats.*'` before writing custom harnesses.
+On demand: `blood guide testing`, `blood guide perf`, `blood map --sig 'std.perf.*'` / `'verify.*'`, or `<blood_probe.py> --search --deep-guides <term>` (path from `blood-session`). Run `--env` before custom harnesses.
 
-## 1. Testing, Fuzzing & Determinism
+## 1. Test Narrowing, Fuzzing & Fault Injection
 
-- Seeded/tape tests:
-  - `(seed: u64)` runs seeds `0..8` by default.
-  - `(seed: u64, mut t: std.Tape)` runs on the VM engine (`--engine vm`), shrinks failed `assert`s, and prints a `--replay bt1_...` token.
-  - Encode invariants as `property` / `std.Tape` (random generation + shrinking + edge-case strings) rather than relying only on LLM-invented example tests.
-- Test layers (swap real capabilities without mocks): `provide { std.sys.MemFs }`, `std.r#test.TempDir`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`.
-- Deterministic concurrency: `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock` on `blood test --engine vm` (virtual-time fibers).
-- Key flags & test attributes (`@tag("slow")`, `@skip("why")`, `@timeout(ms: 500)`, `@target(os: "linux")`):
-  - `blood test -k SUB`, `--exact`, `--tag A,B`, `--skip-tag A`, `--fail-fast` (`-x`), `--timeout SEC|TEST=SEC`, `--list`, `--last`, `--failed`, `--show-output`, `--slowest N`, `--update`
-  - `--seeds START:COUNT` / `--seed S`, `--trials N`, `--shrink-probes N`
-  - `--fuzz N|Ns` (VM only; rejects `--guard`)
-  - `--replay bt1_...`, `--trace TEST|TOKEN` (verdict, frames, last 256 events)
-  - `--dev` (`-O0`) / `--release` (`-O3`), `--guard[=underflow]`, `--asan`, `--tsan`, `--ubsan` (`--ubsan` checks C/Obj-C only; Blood checks its own arithmetic/bounds)
-  - Exit `2` means zero matching tests.
+Order: `blood test --list SYM` → `-k`/`--exact`/`--tag`/`--skip-tag`/`--failed`/`--last`/`-x` (`--fail-fast`) → `blood test --trace --seed S TEST` → `blood test --replay bt1_...`.
+
+- `(seed: u64)` runs `0..8`; `(seed: u64, mut t: std.Tape)` runs on `--engine vm`, shrinks asserts, emits `--replay bt1_...`.
+- **`--trace` is a switch** (not `--trace=VAL`): `--trace TEST`, `--trace --seed S TEST`, or `--trace --replay TOKEN`.
+- Attrs: `@tag`, `@skip`, `@timeout`, `@target`. Flags: `--all-reaching` (widens beyond sibling `*_tests.blood` + 1-hop callers), `--seeds START:COUNT`, `--seed`, `--trials`, `--shrink-probes`, `--fuzz N|Ns` (VM only; rejects `--guard`), `--engine vm|native`, `--timeout SEC|TEST=SEC`, `--show-output`, `--slowest`, `--update`. `--dev` (`-O0`, default) / `--release` (`-O3`), `--guard[=underflow]`, `--asan`, `--tsan`, `--ubsan` (C/Obj-C only). Exit `2` = zero matches.
+- Env: `BLOOD_TEST_TIMEOUT_MS`, `BLOOD_TEST_VM`, `BLOOD_TEST_CC`, `BLOOD_TEST_COHORT`, `BLOOD_TEST_ALL_REACHING`, `BLOOD_TEST_PROFILE`, `BLOOD_NO_VERDICT_CACHE` (plus `BLOOD_RELEASE_URL` for `blood update`).
+- Layers/fakes: `std.sys.MemFs()` (0-arg), `std.r#test.TempDir`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`, `std.tasks.Tasks.Deterministic` + `SimClock` (VM), `std.test.{verify_*_contract,expect_trap_kind,assert_clang_c11}`.
+- Fault injection: `std.sim.{SimHost,SimFsFaults,sim_fs_cut_sweep,NetFaults}`, `bsqlite.TraceDisk`, `gpu.Gpu.Sim`, `sql.{ReadOnly,QueryBudget,SlowLog,Recorder,sqlite.Memory}`, `http.{Call.Loopback,Client.Stub}`, `ui.app.Runner.open_headless`.
 
 ## 2. `pkg/verify`
 
-Check `blood map --sig 'verify.*'` after adding `verify`.
+- `verify.property(seed:, trials:)`, `verify.check`, `verify.compare`; `Model<S, A>` via `verify.spec` → `explore` (small BFS only), `liveness`, `conform`, `linearizable`, `try_*`; `verify.simulate`/`simulate_with`, `verify.breaks(...).assert_caught()`, `verify.assert_all_break`.
+- **`try_*`, `simulate`, `verify.check`, and `verify.campaign` do NOT assert** (unlike `sp.campaign`) — call `.assert_ok()`/`.assert_proved()`. CLI `--replay` needs an exact test root taking `(seed: u64)`.
 
-- Property & differential testing: `verify.property(seed:, trials:) { mut t => ... }`, `verify.check`, `verify.compare`.
-- Finite-state model checking: `Model<S, A>` (`init`, `actions`, `step -> Option<S>`, `check`), bound via `verify.spec<M, S, A>(model)`, driven with `explore`, `liveness`, `conform` (`Sut<S, A>`), `linearizable` (and `try_*` non-asserting variants). Scope `explore` (BFS) to small critical state machines (payments, protocols, transitions); large modules hit state-space explosion.
-- Simulation & mutation testing: `verify.simulate` / `simulate_with`, `verify.breaks(mutant, proof, .{}).assert_caught()`, `verify.assert_all_break(checks)`.
-- Verify proof verdicts explicitly: `try_*`, `simulate`, and `verify.campaign` do not assert on their own.
+## 3. Deterministic-First Profiling Funnel
 
-## 3. Built-in `blood bench`, `blood profile` & `std.perf`
+1. Compiler: `--self-profile` (`--self-profile-json`, `--self-profile-trace FILE`).
+2. Static/heap: `blood profile ENTRY --prove`, `--static`, `--alloc`, `--heap-live`.
+3. Bench/hot spots: `blood bench [-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--save REF] [--compare REF] [--sums TSV] [--twin NAME]` (`--sums` is an *input* expected-checksums TSV; `--save` writes baseline JSON + sibling `.lock`); `blood profile ENTRY --lines`, `--callers SUBSTR`, `--folded PATH`, `--samply`, `--sample`, `--sampler MODE`, `--profdata PATH` (counts, not time).
+4. Codegen: `blood profile ENTRY --fn SUBSTR --asm`, `--diff-asm PATH[:SYM]`, `--mca`.
+5. Gate/compare: `blood profile ENTRY --save TAG` → `--compare TAG` (exit `2` on regression); `--against CMD --runs 6 [--warmup N] [--sums TSV]` (even >= 6). Also: `--threads`, `--bin`, `--cdylib`, `--no-checksum`, `--allow-exit`, `--bytes`, `--release`, `--target`.
 
-Do **not** hand-roll naive `warmup + iters` + bare `median`/`p95` harnesses in Python/shell before checking what Blood already ships (and probe which host tools exist: `perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `taskset`):
+- **`bench_*`:** `pub fn bench_x(mut b: std.perf.Bencher) -> u64`, no `needs`/`fails`/`requires`/type params. With `blood bench -k`, **any matched `bench_*` declaring `needs` exits `1` (`unsupported_service_needs`) before running any bench**.
+- **`std.perf` / `std.perf.stats`:** `build_abba_schedule`, `abba_order`, `analyze`, `VerdictConfig`, `PerfVerdict`, `is_bimodal`, `relative_iqr`/`mad`, `resample_median`; `PairedRun`, `PairedReport`, `ratio_ci_95` (`cur/prev`, opposite of `PairedReport.verdict` `base/cand`), `HwCounters` (needs `Process`), `HwExtended`, `PerfSampler`, `RusageDelta`, `wait4_rusage`, `mux_residency_pct`, `EpochLock`, `now_ns()`, cumulative `heap_allocs()`/`heap_bytes()`/`buffer_copies()`, `x.black_box()`.
+- **Tuning:** release keeps overflow checks (match rivals `-C overflow-checks=yes` + same CPU). `--opt 3`, `--lto thin` (Linux: `ld.lld`), `--pgo generate[=DIR]` → merge with **`llvm-profdata`** → `--pgo use=merged.profdata`. `BLOOD_CPU=native|generic|x86-64-v4|-mno-simd128|no-simd128` (`-mno-*` replaces `-march=x86-64-v3` on x86-64; cross-arch ignores `BLOOD_CPU` except `generic`/Wasm `no-simd128`); `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`. Mem debug: `BLOOD_RT_SCRUB=1`, `BLOOD_RT_NOCACHE=1`, `BLOOD_RT_GUARD=1`.
 
-| Goal | Command |
-|---|---|
-| Compiler stage cost | add `--self-profile` (`--self-profile-json`, `--self-profile-trace FILE`) |
-| Microbenchmarks | `blood bench [-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--save REF] [--compare REF] [--sums TSV] [--twin NAME]` |
-| Hot lines / callers / flamegraph | `blood profile ENTRY --lines`, `--callers SUBSTR`, `--folded PATH`, `--samply` |
-| Assembly / diff / pipeline | `blood profile ENTRY --fn SUBSTR --asm`, `--diff-asm PATH[:SYM]`, `--mca` |
-| Allocations & leaks at exit | `blood profile ENTRY --alloc`, `--heap-live` |
-| Remaining traps / proofs before LLVM | `blood profile ENTRY --static`, `--prove` |
-| PGO profile counts | `blood profile --profdata PATH` (counts, not time) |
-| Regression gate | `blood profile ENTRY --save TAG` then `--compare TAG` (exits `2` on regression) |
-| Paired rival comparison | `blood profile ENTRY --against CMD --runs 6 [--warmup N] [--sums TSV]` (even runs >= 6) |
-| Thread scaling | `blood profile ENTRY --threads LIST` (plus `--bin PATH`, `--cdylib`, `--no-checksum`) |
+## 4. Integrity, `@budget` & `@overflow`
 
-Built-in Blood statistics & PMU modules (verify exact signatures via `blood map --sig 'std.perf.*'` and `'std.perf.stats.*'`):
-- **`std.perf.stats`:** `build_abba_schedule`, `abba_order`, `analyze` / `analyze_ns`, `VerdictConfig`, `PerfVerdict` (`ci()`, `ratio()`, `reason()`), `InconclusiveReason`, `is_bimodal`, `summarize_spread_ns`, `relative_iqr`, `relative_mad`, `resample_median`.
-- **`std.perf` pairing & PMU:** `PairedRun`, `PairedReport`, `PairOrder`, `ratio_ci_95` (unpaired 95% Hodges-Lehmann `cur/prev` CI; `< 1.0` is faster, opposite of paired `PairedReport.verdict` `base/cand`), `Bencher.step_hw(mut b, hw)`, `HwCounters` (`open_profile_core`, `open_profile_aux`, `open_profile_mem` — `needs { std.sys.Process }`, `read_stlf`), `InstCounter`, `PerfSampler`, `RusageDelta`, `EpochLock`.
-- **In-code counters:** `std.perf.now_ns()`, `heap_allocs()`, `heap_bytes()`, `buffer_copies()`, `steps()`, `rss_bytes()`, `peak_rss_bytes()`, `x.black_box()` (numeric/`bool` primitives).
-
-- `bench_*` functions must be `pub fn bench_x(mut b: std.perf.Bencher) -> u64` with no `needs`, `fails`, `requires`, or type params.
-- Release builds keep overflow checks by default — compare against rivals compiled with overflow checks enabled and the same CPU target.
-- Tuning knobs: `--opt 3`, `--lto thin` (Linux requires `ld.lld`), `--pgo generate` -> `--pgo use=merged.profdata`, `BLOOD_CPU=native|generic|<cpu>` (default `x86-64-v3` / `apple-m1`), `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`.
-
-## 4. Benchmark Integrity Checklist
-
-- **Setup outside the timed loop:** build fixtures, scenes, and input buffers *before* `while b.step()`. Never allocate or construct synthetic test inputs inside the measured loop unless explicitly benchmarking construction.
-- **Anti-DCE & parity:** pass numeric/`bool` outputs or folded checksums through `.black_box()`, return them, and assert byte-exact output parity (`--sums`, SHA-256, or FNV-1a) across every rival and optimization pass.
-- **Honest throughput denominator:** measure MB/s against the bytes actually parsed/processed (e.g., JSON chunk bytes), never total container size when a large payload is only viewed zero-copy.
-- **Control noise:** separate **cold** vs **warm** runs; pin cores (`taskset -c 0`) for single-thread wall-clock runs; record CPU governor (`powersave` vs `performance`), `perf_event_paranoid`, compiler versions, and exact flags (`BLOOD_CPU`, `--lto`, `--pgo`, rival `-C overflow-checks=yes`) in the report.
-- **Interleave & test significance:** use `ABBA` scheduling and confidence intervals (`std.perf.stats` / `PairedRun` / `ratio_ci_95` or `blood profile --against`), plus deterministic hardware counters (`--hw` / `perf stat` / `callgrind`) on noisy hosts. Use external `valgrind --tool=dhat`/`heaptrack` when comparing heap profiles across C++/Rust/Blood, and `perf c2c` for false sharing.
-
-## 5. Budgets, Overflow & Zero-Clone Hot Paths
-
-- `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: compile-time error in `const`, runtime trap in `fn`. Budgets inhibit inlining — attach them to a private test wrapper, never a hot leaf.
-- `@overflow(wrap)`: wraps `+ - *` and unary `-`, masks shift counts; `/ 0`, `MIN / -1`, and `MIN % -1` still trap.
-- Placement & layout hints: `@inline` / `@inline(always)` / `@inline(never)` + `@cold` (split fast/slow paths, never both on one fn); `@align(128)` / `std.sync.CachePadded<T>` for cross-thread atomics.
-- Clone ladder: `get_view`/`get_view_str`/`view_of`/`view_of_mut`/`keys_view`/`values_view` -> `move` -> `.to_owned()`/`.to_vec()`/`.clone()`. Avoid `Vec.remove(0)` in loops (use `std.VecDeque` or a cursor). Take `let b: [u8] = s` once instead of repeated `s.byte(i)` on owned `str`.
+- Setup outside `while b.step()`; `.black_box()` + byte-exact parity (`--sums`/SHA-256/FNV-1a); throughput denominator = bytes actually processed; separate cold/warm; `taskset -c 0`; record governor, `perf_event_paranoid`, versions, flags; `ABBA` + CIs + `--hw`/`perf stat`/`callgrind` (`dhat`/`heaptrack`, `perf c2c`).
+- `@budget(max_steps:, max_heap_allocs:, max_buffer_copies:)`: comptime default `50M` steps / `1M` allocs (caps `500M`/`10M`); `Arena` uncounted; native `max_steps` skips `std` internals (VM counts them). Heap-clean single-unit leaves with clean callees emit no heap-deadline frame; cross-unit/dirty callees emit TLS frame and suppress auto-inlining (`max_steps` excludes cross-unit leaf eligibility) — put `@budget` on a private test wrapper.
+- `@overflow(wrap)`: wraps `+ - *`, unary `-`, masks shifts (`/ 0`, `MIN / -1`, `MIN % -1` trap). Split `@inline` fast path from `@cold` slow path; `@align(128)` / `std.sync.CachePadded<T>`. Clone ladder: `get_view`/`view_of` → `move` → `.to_owned()`/`.clone()`; avoid `Vec.remove(0)` (`std.VecDeque`); hoist `let b: [u8] = s`.

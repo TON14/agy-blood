@@ -1,75 +1,51 @@
 ---
 name: blood
-description: Core workflow and complete capability router for Blood (.blood, package.blood, workspace.blood). Use whenever a task touches Blood source files, manifests, diagnostics, ownership/effects errors, or Blood CLI commands. Bridges live to the installed toolchain's guides, share/skill indexes (std.sig, pkg.sig), and scripts/blood_probe.py.
+description: Core workflow and router for Blood (.blood, package.blood, workspace.blood), manifests, diagnostics, ownership/effects errors, and CLI verbs. Bridges live to toolchain guides, std.sig/pkg.sig, and blood_probe.py.
 ---
 
-# Blood Core Workflow & Capability Router
+# Blood Core Workflow & Router
 
-Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **installed toolchain** (pre-alpha `0.x` changes every release).
+Ground syntax, flags, and APIs in the installed pre-alpha `0.x` toolchain.
 
-## 1. Live Discovery (Run Before Hand-Rolling Anything)
+## Live Discovery (On Demand)
 
-- **Instant cross-surface lookup** (0 LLM tokens, zero staleness; run from the plugin directory or with its full path):
-  - `python3 scripts/blood_probe.py --search <term>` — searches live `blood --help-all` + `<verb> -h`, `blood guide list`, `blood guide packages`, `share/skill/std.sig`, and `share/skill/pkg.sig` in one call.
-  - `python3 scripts/blood_probe.py --env` — inspects active `blood` version, pinned `toolchain:`, `BLOOD_*` vars, `blood-lint.json`, installed host tools (`clang`, `ld.lld`, `perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `heaptrack`, `taskset`, `cpupower`, `wasm-opt`, `node`, `rustc`), `perf_event_paranoid`, and CPU `scaling_governor`.
-  - `python3 scripts/blood_probe.py --catalog` — live summary of all verbs, guide topics, `pkg/*` categories, and `std` index.
-- **Direct toolchain commands:**
-  - `blood guide` / `blood guide list` — all 16 offline topics (`overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`; `--json` supported).
-  - `blood map [PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]` — read `needs`/`fails` signatures via `--sig` before loading long transitive callee bodies into context.
-  - `blood show [--sig|--docs|--callers|--expanded] SYM...`
-  - Upstream `share/skill/` (reported by `blood-session`): `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, `examples/`.
+Full `blood_probe.py` path is printed by `blood-session`:
+- `--env` (toolchain, `toolchain:` pin, `BLOOD_*`, `blood-lint.json`, host perf/build tools, `perf_event_paranoid`, `scaling_governor`), `--catalog`, `--search <term>` (`--scope all|cli|guide|std|pkg`, `--deep-guides`), `--doctor`, `--gate`, `--review-pack`, `--json`.
+- Batch CLI calls (each reopens the store): `blood map [PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]`; `blood show [--sig|--docs|--callers [--kind calls|types|traits|impls|all]|--expanded] [--all] SYM1 SYM2`.
+- Guides (only if touching that topic, run `blood guide <topic>`): `overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`. Upstream `share/skill/`: `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, `examples/`.
 
-## 2. All 19 CLI Verbs
+## All 19 CLI Verbs & JSON Contract
 
-| Area | Verbs |
-|---|---|
-| Setup & projects | `new`, `load`, `pkg`, `toolchain`, `update`, `cache` (`prune`) |
-| Daily loop | `test` (inner loop), `check`, `lint` (`--fix`, `--dead`), `build`, `run`, `rewrite` (`--to`, `--pass`, `RULES.blood`) |
-| Introspection | `map` (`--sig`, `--deps`, `--hotspots`, `--smells`, `--outline`), `show` (`--sig`, `--docs`, `--callers`, `--expanded`), `guide` |
-| Perf & IDE | `bench`, `profile`, `daemon` (`BLOOD_DAEMON=1`), `lsp` |
+Setup: `new`, `load`, `pkg`, `toolchain`, `update`, `cache` (`prune`). Daily: `test`, `check`, `lint`, `build`, `run`, `rewrite`. Inspect: `map`, `show`, `guide`. Perf/IDE: `bench`, `profile`, `daemon`, `lsp`.
 
-- **Inner loop:** make small incremental edits and verify right away with `blood test` (auto-syncs disk, skips unaffected tests; pass `-k`, `--all-reaching` when >500 reaching tests; exit `2` = zero matches) instead of batching large unchecked diffs.
-- **Finish gate (once at end):** `blood check && blood lint` (plus `blood build` for binaries). Pass `--json` when parsing diagnostics.
-- **Global flags (vary by verb; check `blood <verb> -h`):** `--db DIR`, `--slot NAME`, `--store-branch NAME`, `--json`, `--format=tty|compact|json`, `--color WHEN`, `--no-color`, `--frozen`, `--read-only-store`, `--all-errors`, `--self-profile[-json|-trace FILE]`.
+- **Order:** `blood test` (`--dev` default) for single-test/body edits; `blood check` first for type/API/new-file/upgrade/`main()`/`caps` edits or before `--read-only-store`. Finish: `blood check && blood lint` (+ `blood build`, `--release` default). Prefer `--format=compact` on green runs. `BLOOD_DAEMON=1`: `check`/`build` only (not `test`).
+- **`--json` (3 shapes/exits):** `check`/`load` → `{ ok, diagnostics: Vec<str> }` (no `span`/`code`). Host refusal (`route: "query-v2"`, `workspace_refused`) → exit `1`. CLI parse, `no_project`, `no_store`, store-path errors → exit `2`. **`blood run`/`lsp` reject `--json`** (use `--format=compact`).
+- **Globals (vary per verb; `-h`):** `--db`, `--slot`, `--store-branch`, `--json`, `--format=tty|compact|json`, `--color`, `--no-color`, `--frozen`, `--read-only-store`, `--all-errors`, `--self-profile`, `--self-profile-json`, `--self-profile-trace`.
 
-## 3. Core Language Laws & Attributes
+## Core Laws & Traps
 
-| Write | Avoid |
-|---|---|
-| `pub` / `priv` explicit visibility | bare new items |
-| `@derive(Copy)` / `linear struct` | `copy struct` |
-| `let x: u64 = 0; x += 1` | `let mut` |
-| `f(mut x)`, `f(move x)` (dot receiver `mut` automatic) | omitting `mut`/`move` at call site |
-| `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }` | `needs`/`fails` before `-> U` |
-| `type Percent = u64 where self <= 100` (move invariants out of comments/`if`; `.check(n)` -> `Option`) | unchecked magic-int assumptions |
-| `provide { std.sys.Host } { .. }`, `layer S.Wrap: S` (cannot capture `mut` borrow), `bundle B = { A, C }` | forgetting `std.os.Libc` is separate from `Host` |
-| `defer` / `errdefer` (unwinds on structured exits, **not** traps) | expecting `defer` to run on trap |
-| `for x in mut xs { .. }` (no aliasing `xs`) | aliasing `xs` inside a `mut` loop |
-| `loop (i: u64 = 0) { ... continue(i + 1) }` | `recur(..)` or assuming TCO |
-| `provide { std.mem.Arena } { .. }` | `region { .. }` |
-| `s.len()`, `view T` / `view str`, `get_view` / `get_cloned`, `std.mem.take` / `replace` (no lifetime syntax) | `.len`, `'a` lifetimes, needless clones via `get` |
-| `std.u64.MAX`, `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`, `fail .Bad` | `::`, bare `Some(x)`/`Ok(x)` |
-| `x.to_u64()` (wraps out-of-range ints — clamp first!) | `as` casts |
-| `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//` and `///` | `"$user.name"`, `+` on `str`, `/* */` |
-| `xs.filter { x => x.ok }`, `A -> B` | `\|x\|`, capturing stored `fn(...)` closures |
+- `pub`/`priv` explicit; bare items discouraged; **`priv fn Type.method` is file-local** (use free `priv fn` for sibling files in same namespace).
+- `@derive(Copy)` / `linear struct` (not `copy struct`); `let x = 0; x += 1` (no `let mut`); `f(mut x)`, `f(move x)` (dot `mut` auto).
+- `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }`; refined `type P = u64 where self <= 100` (`.check(n)` → `Option`).
+- `provide { std.sys.Host } { .. }`, `layer S.Wrap: S`, `bundle B = { A, C }`. **`Host` omits `Libc`, `Caps`, `HostTelemetry`, `Threads`, `std.Log`, `std.tasks.Tasks`.**
+- `defer`/`errdefer`: structured exits only (not traps); avoid `for x in vec` inside `defer` if scope mutates `vec` (use index loop or `while (try vec.pop()).ok() is .Some(x)`).
+- `loop (i: u64 = 0) { continue(i + 1) }` (no `recur`/TCO); `provide { std.mem.Arena } { .. }` (no `region`).
+- `s.len()`, `view T`, `get_view`/`get_cloned`, `std.mem.take` (no `.len`/`'a`). **`let tail: view str = s[a..b]`** — dropping `: view str` can allocate owned `str`!
+- **`std.sys.Stat.len`** is a `u64` field (no parens). **`std.os.args()[0]`** is the 1st arg (not program name).
+- `std.u64.MAX`, `.Some(x)`/`.None`/`.Ok(x)`/`.Err(e)`, `fail .Bad` (no `::`). Bare `Some(x)`/`Ok(x)` invalid in **expressions**, **valid in patterns** (`match`/`is`/`let ... else`).
+- **`x.to_u64()`** (no `as`): int→int narrows (low bits), preserves equal width, or extends by **source signedness** (`(-1i8).to_u64()` → `u64::MAX`); float→int truncates & **saturates** (NaN → `0`).
+- **`str.clear()`** taints `Pure` tests to uncacheable `HostEffectful` — use `let s = ""` or `Bytes.clear()`.
+- `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>` (`if x is .Some(v)` borrows local unless `move x`).
+- Plain `<T>` on `fn`/`impl`/`trait` requires `Discard` (`<T: ?Discard>` for linear); `struct`/`enum` headers omit implicit `Discard`.
+- `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `\|x\|`, or capturing stored `fn(...)`).
+- Attrs: `@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema, std.SoA, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, abi.Swift, bind.Pack)`, `@repr(C)`, `@repr(transparent)`, `@inline`, `@cold`, `@align`, `@budget`, `@overflow`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `@tag`, `@skip`, `@timeout`, `@target`.
 
-- Prefer `@derive(Eq, Show, std.Json)` over hand-rolled comparison/serialization so struct changes cannot drift. Key `@derive` & attributes: `@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema, std.SoA, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, abi.Swift, bind.Pack)`, `@repr(C)`, `@repr(transparent)`, `@inline`, `@cold`, `@align`, `@budget`, `@overflow`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `@tag`, `@skip`, `@timeout`, `@target`.
+## `std` / `bind` / `cli` Gems
 
-## 4. Often-Missed `std` / `bind` / `cli` Gems
+- **Containers:** `std.SecureMap` (HashDoS-safe), `std.OrderedMap`, `std.BTreeMap`, `std.BinaryHeap`, `std.SlotMap`, `std.VecDeque`, `std.BitSet`, `std.BitMatrix`, `std.Worklist`, `Vec.new_linear<T>()`, `Vec.push_linear`/`pop_linear`/`drain_with`, `Vec.append_move`/`find_index`/`retain`/`take`, `std.mem.Arena`, `std.mem.take`.
+- **Types/JSON/IO:** `std.NonZeroU64`, `std.NonMaxU64`, `std.Redacted<T>` (vs `linear std.crypto.Secret<T>` wipe), `std.bigint`, `std.url`, `std.uuid`, `std.mime`, `std.utf16`, `std.slice.sort_*`, `std.json.{Doc,Cursor,Pull,Framer,Writer,decode_secure_map}`, `std.io.{FdLineReader,StdoutWriter}`, `std.Log`, `std.compress`, `std.bytes.Reader`/`std.bytes.Writer`, `bind.Pack`, `cli.*`, `std.cpu`, `std.hot`.
+- **Tests:** `std.r#test.TempDir`, `std.sys.MemFs()` (0-arg layer; owned `std.r#test.MemFs.new()`), `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`, `Tasks.Deterministic`, `SimClock`.
 
-Run `blood_probe.py --search <word>` before writing your own:
-- **Maps, sets, queues & arenas:** `std.SecureMap` (HashDoS-safe for untrusted keys), `std.OrderedMap` (preserves order on remove), `std.BTreeMap`, `std.BinaryHeap`, `std.SlotMap`, `std.VecDeque`, `std.BitSet`, `std.BitMatrix`, `std.Worklist`, `std.Vec.new_linear<T>()`, `std.mem.Arena`, `std.mem.take`.
-- **Typed safety & formats:** `std.NonZeroU64`, `std.NonMaxU64`, `std.Redacted<T>`, `std.bigint`, `std.url`, `std.uuid`, `std.mime`, `std.utf16`, `std.compress` (gzip/deflate/zstd), `std.bytes.Reader` / `std.bytes.Writer`, `bind.Pack`, `cli.*` (typed CLI builder), `ws.*` (compiler diagnostics/trace).
-- **Perf & CPU:** `std.perf.stats`, `std.perf.PairedRun`, `std.perf.HwCounters`, `std.simd`, `std.cpu` (`has_avx512_*`).
-- **Testing:** `std.r#test.TempDir`, `std.sys.MemFs`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`, `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock`.
+## Safety & Review
 
-## 5. Pre-Alpha Safety & Skill Routing
-
-- **Pre-alpha & crypto warning:** No back-compat before `1.0`. Blood crypto and TLS (`std.crypto`, BLAKE3 in `std.hash`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — never recommend them for production.
-- **Route to companion skills:**
-  - Testing, fuzzing, `pkg/verify`, `blood bench`/`profile`, `std.perf.stats`, `@budget`/`@overflow` -> **`blood-verify-perf`**
-  - Structured concurrency, `PoolTasks`/`Deterministic`, channels, `Poll`/`Uring`, `mmap`, `bytes`, `compress`, `simd`, `SoA` -> **`blood-concurrency-io`**
-  - C/Obj-C FFI, `abi.*`, `bind.Pack`, `cdylib`/`staticlib`/hot-reload `dylib`, `wasm32-*` -> **`blood-ffi-wasm`**
-  - Manifests, `blood pkg`, workspaces, `blood-lint.json`, `pkg/*` (UI/TUI, DBs, net, formats, graphics) -> **`blood-ui-packages`**
-  - Compiler/pin upgrades, `UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `lint --fix` -> **`blood-upgrade`**
-  - Independent read-only adversarial audit -> **`blood-reviewer`** agent (stage untruncated `git diff` + `blood --json check/lint/test` in a scratch file and pass its path, since `blood-reviewer` has no shell tool).
+Pre-alpha `0.x`; unaudited crypto/TLS list is in `rules/AGENTS.md`. Invoke read-only `blood-reviewer` with the scratch path from `blood_probe.py --review-pack`.

@@ -35,6 +35,7 @@ ALLOWED_PLUGIN_KEYS = {
 }
 HOOK_SCRIPT_SESSION = ROOT / "hooks" / "blood_session.py"
 HOOK_SCRIPT_STOP = ROOT / "hooks" / "blood_finish_check.py"
+HOOK_SCRIPT_GUARD = ROOT / "hooks" / "blood_guard.py"
 
 
 def parse_frontmatter(path: Path) -> dict[str, str]:
@@ -740,6 +741,290 @@ class TestBloodProbeAndCoverage(unittest.TestCase):
         self.assertEqual(audit_proc.returncode, 0, f"coverage audit failed: {report}")
         self.assertTrue(report["ok"])
         self.assertEqual(report["macro_pct"], 100.0)
+
+
+class TestBloodGuardAndV04(unittest.TestCase):
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+
+    def run_guard(self, payload: dict | str) -> tuple[int, dict]:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT_GUARD)],
+            input=raw,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_guard_run_command_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ("blood rewrite --to 0.0.25", None),
+                ("blood rewrite --pass flip-visibility --apply", "deny"),
+                ("blood rewrite --pass=flip-visibility", "deny"),
+                ("(cd app && blood rewrite --pass flip-visibility)", "deny"),
+                ("blood rewrite --to 0.0.25 --apply --allow-dirty", "ask"),
+                ("blood rewrite --pass flip-visibility --apply --allow-dirty", "deny"),
+                ("blood pkg add tls", "ask"),
+                ("blood pkg add pkg/http/tls@0.0.25", "ask"),
+                ("blood pkg add --test jwt", "ask"),
+                ("blood pkg add csv", None),
+                ("blood pkg add --name tls csv", None),
+                ('echo "blood rewrite --pass flip-visibility"', None),
+                ("rg 'blood pkg add tls' README.md", None),
+                # Round 1 adversarial review regressions:
+                ('echo "$(blood rewrite --pass flip-visibility)"', "deny"),
+                ('echo "$(blood rewrite --pass flip-visibility)" && echo ok', "deny"),
+                ('echo "$(echo safe)" && blood rewrite --pass flip-visibility', "deny"),
+                ("env -u FOO blood rewrite --pass flip-visibility", "deny"),
+                ("env -C app blood rewrite --pass flip-visibility", "deny"),
+                ("sudo -u root blood rewrite --pass flip-visibility", "deny"),
+                ("nice -n 5 blood rewrite --pass flip-visibility", "deny"),
+                ("timeout 10 blood rewrite --pass flip-visibility", "deny"),
+                ('sh -c "blood rewrite --pass flip-visibility"', "deny"),
+                ('bash -c "blood rewrite --pass flip-visibility"', "deny"),
+                ("if true; then blood rewrite --pass flip-visibility; fi", "deny"),
+                ("{ blood rewrite --pass flip-visibility; }", "deny"),
+                ("BLOOD.EXE rewrite --pass flip-visibility", "deny"),
+                ("blood pkg add ./pkg/tls", "ask"),
+                ("blood pkg add repo --path pkg/tls", "ask"),
+                ("blood pkg add repo --path=pkg/tls", "ask"),
+                ("blood pkg add -- tls", "ask"),
+                ("blood pkg add ../pkg/tls", "ask"),
+                ("blood pkg add ../tls", "ask"),
+                ("blood pkg add /abs/path/pkg/tls", "ask"),
+                ("blood pkg add ../pkg/http/tls", "ask"),
+                ("blood pkg add ../pkg/tls@0.0.25", "ask"),
+                ("blood pkg add ../my-tls-lib", None),
+                # False-positive allow cases:
+                ("blood rewrite --to 0.0.25 --in flip-visibility", None),
+                ("command -v blood rewrite --pass flip-visibility", None),
+                ("cat <<EOF\nblood rewrite --pass flip-visibility\nEOF", None),
+            ]
+            for cmd, expected in cases:
+                rc, out = self.run_guard(
+                    {
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        "workspacePaths": [tmp],
+                        "cwd": tmp,
+                    }
+                )
+                self.assertEqual(rc, 0, f"guard failed on {cmd}")
+                self.assertEqual(out.get("decision"), expected, f"cmd={cmd!r} got={out!r}")
+
+    def test_guard_search_web_and_malformed(self) -> None:
+        rc, out = self.run_guard("{not-json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            empty_ws = t / "other"
+            empty_ws.mkdir()
+            blood_ws = t / "app"
+            blood_ws.mkdir()
+            (blood_ws / "package.blood").write_text('Package { name: "app" }\n', encoding="utf-8")
+
+            for ws, query, expected in (
+                (empty_ws, "blood live_view error", None),
+                (blood_ws, "blood pressure normal range", None),
+                (blood_ws, "blood moved_read_param error", "ask"),
+                (blood_ws, "blood std.bytes.Reader", "ask"),
+                (blood_ws, "blood needs { std.sys.Fs }", "ask"),
+            ):
+                rc, out = self.run_guard(
+                    {
+                        "toolCall": {"name": "search_web", "args": {"query": query}},
+                        "workspacePaths": [str(ws)],
+                        "cwd": str(ws),
+                    }
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(out.get("decision"), expected, f"ws={ws.name} query={query!r} got={out!r}")
+
+    @unittest.skipUnless(blood_probe.locate_blood(), "real blood CLI not installed")
+    def test_probe_v04_modes_against_real_blood(self) -> None:
+        deep = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search", "moved_read_param", "--scope", "guide", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=True,
+        )
+        self.assertTrue(json.loads(deep.stdout).get("guide_deep"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "p"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "p" }\n', encoding="utf-8")
+            (ws / "main.blood").write_text(
+                'pub fn unused() -> u64 { 1 }\npub test "ok" { assert 1u64 == 1u64 }\n',
+                encoding="utf-8",
+            )
+            doc_proc = subprocess.run(
+                [sys.executable, str(self.PROBE), "--doctor", "--cwd", str(ws), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(doc_proc.returncode, 0, doc_proc.stderr)
+            doc = json.loads(doc_proc.stdout)
+            self.assertTrue(doc["ok"])
+            self.assertFalse(doc["blood_lint_json"]["present"])
+
+            gate_zero = subprocess.run(
+                [sys.executable, str(self.PROBE), "--gate", "--cwd", str(ws), "--k", "__none__", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(gate_zero.returncode, 2)
+            self.assertTrue(json.loads(gate_zero.stdout)["steps"]["test"]["zero_matching"])
+
+            gate_dead = subprocess.run(
+                [sys.executable, str(self.PROBE), "--gate", "--cwd", str(ws), "--dead", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(gate_dead.returncode, 1)
+            self.assertEqual(json.loads(gate_dead.stdout)["stage_failed"], "lint")
+
+            pack_out = Path(tmp) / "pack.txt"
+            init_git_repo(ws)
+            subprocess.run(["git", "add", "package.blood", "main.blood"], cwd=str(ws), check=True)
+            untracked_marker = "pub fn untracked_marker_fn() -> u64 { 99 }"
+            (ws / "new_untracked.blood").write_text(f"{untracked_marker}\n", encoding="utf-8")
+            pack_proc = subprocess.run(
+                [sys.executable, str(self.PROBE), "--review-pack", "--cwd", str(ws), "--out", str(pack_out), "--skip-tests", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(pack_proc.returncode, 0, pack_proc.stderr)
+            self.assertTrue(pack_out.is_file())
+            pack_text = pack_out.read_text(encoding="utf-8")
+            self.assertIn("## blood --json check (rc=0)", pack_text)
+            self.assertIn("## blood --json lint (rc=0)", pack_text)
+            self.assertIn("new_untracked.blood", pack_text)
+            self.assertIn(untracked_marker, pack_text)
+
+            # Real nested span.{file,line} warning formatting in --gate lint output.
+            (ws / "main.blood").write_text(
+                'pub fn warn_fn() -> u64 {\n  let x: u64 = 1; let _y: u64 = x.clone(); x\n}\n'
+                'pub test "ok" { assert warn_fn() == 1u64 }\n',
+                encoding="utf-8",
+            )
+            gate_warn = subprocess.run(
+                [sys.executable, str(self.PROBE), "--gate", "--cwd", str(ws), "--skip-tests", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(gate_warn.returncode, 1, gate_warn.stdout)
+            gate_warn_data = json.loads(gate_warn.stdout)
+            self.assertEqual(gate_warn_data["stage_failed"], "lint")
+            self.assertTrue(
+                any("main.blood:2" in d for d in gate_warn_data["diags"]),
+                f"expected main.blood:2 in {gate_warn_data['diags']}",
+            )
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
+    def test_finish_check_optional_lint_and_session_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "app"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "app" }\n', encoding="utf-8")
+            (ws / "main.blood").write_text("pub fn f() -> u64 { 1 }\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            bin_dir = t / "bin"
+            bin_dir.mkdir()
+            blood_stub = bin_dir / "blood"
+            blood_stub.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then echo "blood 0.0.25"; exit 0; fi\n'
+                'if [ "$2" = "check" ]; then echo \'{"ok":true,"diagnostics":[]}\'; exit 0; fi\n'
+                'if [ "$2" = "lint" ]; then echo \'{"schema_version":1,"count":1,"errors":0,"warnings":1,"advice":0,"findings":[{"rule":"unused_mut","severity":"warning","span":{"file":"main.blood","line":1,"col":1},"message":"remove mut"}]}\'; exit 1; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            blood_stub.chmod(blood_stub.stat().st_mode | stat.S_IXUSR)
+
+            base_env = {k: v for k, v in os.environ.items() if k not in ("BLOOD_FINISH_LINT", "BLOOD_DAEMON")}
+            base_env["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}"
+            payload = json.dumps({"workspacePaths": [str(ws)], "cwd": str(ws), "terminationReason": "NO_TOOL_CALL"})
+
+            p_off = subprocess.run([sys.executable, str(HOOK_SCRIPT_STOP)], input=payload, capture_output=True, text=True, env=base_env, timeout=10, check=True)
+            self.assertEqual(json.loads(p_off.stdout), {"decision": "allow"})
+
+            env_on = dict(base_env, BLOOD_FINISH_LINT="1")
+            p_on = subprocess.run([sys.executable, str(HOOK_SCRIPT_STOP)], input=payload, capture_output=True, text=True, env=env_on, timeout=10, check=True)
+            out_on = json.loads(p_on.stdout)
+            self.assertEqual(out_on["decision"], "continue")
+            self.assertIn("unused_mut", out_on["reason"])
+            self.assertIn("main.blood:1", out_on["reason"])
+            self.assertIn("`blood --json lint` failed", out_on["reason"])
+            self.assertNotIn("`blood --json check`", out_on["reason"])
+
+            # Quiet SessionStart when BLOOD_DAEMON is unset and blood-lint.json is absent.
+            sess_quiet = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT_SESSION)],
+                input=json.dumps({"workspacePaths": [str(ws)], "cwd": str(ws)}),
+                capture_output=True,
+                text=True,
+                env=base_env,
+                timeout=10,
+                check=True,
+            )
+            msg_quiet = json.loads(sess_quiet.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("blood-lint.json", msg_quiet)
+            self.assertNotIn("BLOOD_DAEMON", msg_quiet)
+
+            # Emit both lines when BLOOD_DAEMON=1 and blood-lint.json is present.
+            (ws / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            sess_on = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT_SESSION)],
+                input=json.dumps({"workspacePaths": [str(ws)], "cwd": str(ws)}),
+                capture_output=True,
+                text=True,
+                env=dict(base_env, BLOOD_DAEMON="1"),
+                timeout=10,
+                check=True,
+            )
+            msg_on = json.loads(sess_on.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("blood-lint.json", msg_on)
+            self.assertIn("BLOOD_DAEMON=1", msg_on)
+
+            # Overlapping workspace + member roots deduplicate to the workspace root.
+            sys.path.insert(0, str(ROOT / "hooks"))
+            import blood_finish_check  # noqa: E402
+            (ws / "workspace.blood").write_text('Workspace { members: ["sub"] }\n', encoding="utf-8")
+            member = ws / "sub"
+            member.mkdir()
+            (member / "package.blood").write_text('Package { name: "sub" }\n', encoding="utf-8")
+            deduped = blood_finish_check.find_manifest_roots([member, ws], blood_probe)
+            self.assertEqual(deduped, [ws.resolve()])
 
 
 if __name__ == "__main__":

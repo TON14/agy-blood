@@ -1,8 +1,8 @@
 {
   "name": "agy-blood",
   "displayName": "Blood Language",
-  "description": "Antigravity plugin for the Blood programming language: live toolchain-synced guidance with zero-daemon capability probe (blood_probe.py over std.sig, pkg.sig, CLI help, and host perf/build tools), 6 focused skills covering the full Blood surface, an adversarial reviewer agent, and a Blood workspace SessionStart hook.",
-  "version": "0.3.2",
+  "description": "Antigravity plugin for the Blood programming language: live toolchain-synced guidance, blood_probe.py (--env, --catalog, --search --deep-guides, --doctor, --gate, --review-pack), 6 lean skills, adversarial reviewer, and Blood lifecycle hooks (blood_session, blood_guard, opt-in blood_finish_check).",
+  "version": "0.4.0",
   "author": {
     "name": "TON14",
     "url": "https://github.com/TON14"
@@ -15,7 +15,7 @@
   "logo": "assets/logo.svg",
   "disabled": true,
   "suggestedPrompts": [
-    "Review this Blood package for ownership, hidden clone, linear leak, and capability traps",
+    "Review this Blood package for ownership, hidden clone, linear/manual-release leak, and capability traps",
     "Check my Blood workspace toolchain, run tests, and explain any diagnostics",
     "Add property tests with pkg/verify or profile hot-path allocations in this Blood target"
   ]
