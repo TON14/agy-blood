@@ -31,12 +31,13 @@ Read `blood guide ffi` and `blood guide packages` first to confirm exact current
 - Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap — always check `blood_last_trap_code()` immediately on the same thread (`0` = ok).
 - Return buffers via `Ptr<u8>` + `mut u32` (or packed `u64`), not slices.
 
-## 4. `abi.C` & Native Builds
+## 4. `abi.*`, `bind.Pack` & Native Builds
 
-- `@repr(C)` structs/unions and `@repr(C, uN|iN)` payload enums support `@derive(abi.C, Copy)`; `abi.c_header("TYPES_H", [...])` emits C11 declarations.
+- `@repr(C)` structs/unions and `@repr(C, uN|iN)` payload enums support `@derive(abi.C, Copy)`; interop structs also support `abi.Metal`, `abi.Wgsl`, `abi.Hlsl`, and `abi.Swift` (`abi.c_header("TYPES_H", [...])` emits C11 declarations).
+- `@derive(bind.Pack)` gives canonical unsigned varints and ZigZag signed varints (for LEB128 use `binfmt`).
 - Shared library + header: `blood build PKG --emit cdylib --emit-header out.h -o libfoo.so`
 - Static library (e.g. Apple/Linux): `blood build PKG --emit staticlib --target ios-arm64 -o libfoo.a` (use unique `--rt-prefix NAME` when linking 2+ Blood staticlibs).
-- Hot-reload dylib: `blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib`
+- Hot-reload dylib: `blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib` (see `std.hot` lease ABI in `blood_probe.py --search std.hot`).
 - Check `--emit-header` exports: `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`.
 
 ## 5. WebAssembly

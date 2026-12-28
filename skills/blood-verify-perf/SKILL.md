@@ -5,7 +5,7 @@ description: Verification, property testing, fuzzing, model checking (pkg/verify
 
 # Blood Verification & Performance
 
-Read `blood guide testing` and `blood guide perf` first, and check exact live APIs with `blood map --sig 'std.perf.*'` and `blood map --sig 'std.perf.stats.*'` before writing custom harnesses.
+Read `blood guide testing` and `blood guide perf` first, run `python3 scripts/blood_probe.py --env` to see actual host tools (`perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `heaptrack`, `taskset`, `cpupower`, `perf_event_paranoid`, `scaling_governor`), and check exact live APIs with `blood map --sig 'std.perf.*'` and `blood map --sig 'std.perf.stats.*'` before writing custom harnesses.
 
 ## 1. Testing, Fuzzing & Determinism
 
@@ -14,9 +14,9 @@ Read `blood guide testing` and `blood guide perf` first, and check exact live AP
   - `(seed: u64, mut t: std.Tape)` runs on the VM engine (`--engine vm`), shrinks failed `assert`s, and prints a `--replay bt1_...` token.
 - Test layers (swap real capabilities without mocks): `provide { std.sys.MemFs }`, `std.r#test.TempDir`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`.
 - Deterministic concurrency: `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock` on `blood test --engine vm` (virtual-time fibers).
-- Key flags:
-  - `blood test -k SUB`, `--tag A,B`, `--skip-tag A`, `--list`, `--last`, `--failed`
-  - `--seeds START:COUNT` / `--seed S`
+- Key flags & test attributes (`@tag("slow")`, `@skip("why")`, `@timeout(ms: 500)`, `@target(os: "linux")`):
+  - `blood test -k SUB`, `--exact`, `--tag A,B`, `--skip-tag A`, `--fail-fast` (`-x`), `--timeout SEC|TEST=SEC`, `--list`, `--last`, `--failed`, `--show-output`, `--slowest N`, `--update`
+  - `--seeds START:COUNT` / `--seed S`, `--trials N`, `--shrink-probes N`
   - `--fuzz N|Ns` (VM only; rejects `--guard`)
   - `--replay bt1_...`, `--trace TEST|TOKEN` (verdict, frames, last 256 events)
   - `--dev` (`-O0`) / `--release` (`-O3`), `--guard[=underflow]`, `--asan`, `--tsan`, `--ubsan` (`--ubsan` checks C/Obj-C only; Blood checks its own arithmetic/bounds)
@@ -69,4 +69,5 @@ Built-in Blood statistics & PMU modules (verify exact signatures via `blood map 
 
 - `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)`: compile-time error in `const`, runtime trap in `fn`. Budgets inhibit inlining — attach them to a private test wrapper, never a hot leaf.
 - `@overflow(wrap)`: wraps `+ - *` and unary `-`, masks shift counts; `/ 0`, `MIN / -1`, and `MIN % -1` still trap.
+- Placement & layout hints: `@inline` / `@inline(always)` / `@inline(never)` + `@cold` (split fast/slow paths, never both on one fn); `@align(128)` / `std.sync.CachePadded<T>` for cross-thread atomics.
 - Clone ladder: `get_view`/`get_view_str`/`view_of`/`view_of_mut`/`keys_view`/`values_view` -> `move` -> `.to_owned()`/`.to_vec()`/`.clone()`. Avoid `Vec.remove(0)` in loops (use `std.VecDeque` or a cursor). Take `let b: [u8] = s` once instead of repeated `s.byte(i)` on owned `str`.

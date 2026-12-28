@@ -8,12 +8,15 @@ Instead of vendoring thousands of lines of `std.sig` / `pkg.sig` snapshots that 
 
 | Component | Purpose |
 |---|---|
-| `rules/AGENTS.md` | Tiny (< 1.5 KB) always-on rule scoped strictly to Blood workspaces: live toolchain truth, `blood test` inner loop vs `blood check && blood lint` finish gate, first-party package reuse, and pre-alpha crypto warning. |
-| `skills/blood` | Core Blood workflow, quick laws table, zero-RC ownership reminders, and live pointers to `blood guide` and `share/skill/`. |
-| `skills/blood-verify-perf` | Seeded/tape tests, `--fuzz` / `--replay` / `--trace`, `pkg/verify`, full `blood bench`/`profile` flags (`--hw`, `--diff-asm`, `--mca`, `--prove`, `--against`, `--samply`), built-in `std.perf` / `std.perf.stats` / `PairedRun` (ABBA + bootstrap CI), benchmark hygiene checklist, `@budget`, `@overflow`. |
-| `skills/blood-ffi-wasm` | `extern service`, `@export`, `@c_fn`, `abi.C`, `cdylib` / `staticlib` / hot-reload `dylib`, `wasm32-wasip1` / `wasm32-unknown-unknown`, and `Ffi` capability allowlists. |
+| `rules/AGENTS.md` | Tiny (< 1.8 KB) always-on rule scoped strictly to Blood workspaces: live toolchain truth, `blood_probe.py`, matching skill routing, `blood test` inner loop vs `blood check && blood lint` finish gate, first-party package reuse, and pre-alpha crypto warning. |
+| `scripts/blood_probe.py` | Zero-daemon live capability probe & search (`--env`, `--catalog`, `--search TERM --scope all\|cli\|guide\|std\|pkg`, `--json`) over `blood --help-all`, `<verb> -h`, `blood guide`, `share/skill/{std.sig,pkg.sig}`, `BLOOD_*` env vars, manifest pin, `blood-lint.json`, and host perf/build tools (`clang`, `ld.lld`, `perf`, `samply`, `llvm-mca`, `valgrind`, `hyperfine`, `heaptrack`, `taskset`, `cpupower`, `wasm-opt`). |
+| `skills/blood` | Core workflow, all 19 CLI verbs, core laws/attributes, hidden `std`/`bind`/`cli`/`ws` gems, and complete skill router. |
+| `skills/blood-verify-perf` | Seeded/tape tests, `@tag`/`@skip`/`@timeout`/`@target`, `--fuzz` / `--replay` / `--trace`, `pkg/verify`, full `blood bench`/`profile` flags (`--hw`, `--twin`, `--sums`, `--diff-asm`, `--mca`, `--prove`, `--against`, `--samply`, `--folded`, `--profdata`, `--threads`), built-in `std.perf` / `std.perf.stats` / `PairedRun`, benchmark integrity checklist, `@budget`, `@overflow`, `@inline`/`@cold`/`@align`. |
+| `skills/blood-concurrency-io` | Structured concurrency (`scope`, `fork`, `all`, `race_ok`, `with_timeout`, `CancelToken`), `PoolTasks` vs `Tasks.Deterministic` + `SimClock`, `par_map_dynamic`/`par_for_chunks_mut`, `Atomic`/`Mutex`/`Shared`/`Channel`/`Sink`/`WaitFlag`/`CachePadded`, `Poll`/`Uring`/`caps_snapshot`/`mmap`/`MmapTable`/`SharedReadWriteMap`, `bytes.Reader`/`Writer`, `std.compress`, `std.simd`/`std.cpu`, `@derive(std.SoA)`. |
+| `skills/blood-ffi-wasm` | `extern service`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `abi.{C,Metal,Wgsl,Hlsl}`, `bind.Pack`, `cdylib` / `staticlib` / hot-reload `dylib` (`std.hot`), `wasm32-wasip1` / `wasm32-unknown-unknown`, and `Ffi` capability allowlists. |
+| `skills/blood-ui-packages` | `package.blood` / `workspace.blood` / `batches`, `blood pkg`, `blood-lint.json`, `blood map --hotspots/--smells/--deps`, `blood lint --dead`, `blood cache prune`, `blood lsp`, all 10 `pkg/*` categories, and `pkg/ui`/`pkg/tui` essentials. |
 | `skills/blood-upgrade` | `blood update`, `blood toolchain use`, live `share/migrations/{UPGRADE.md,api-diff.txt}`, `blood pkg update`, `blood rewrite`, and `blood lint --fix`. |
-| `agents/blood-reviewer.md` | Read-only adversarial reviewer checking hidden clones, `live_view` traps, linear leaks, `defer` vs traps, wrapping integer conversions, UTF-8 slicing, HashDoS (`Map` vs `SecureMap`), `SilentCatch`, capability/`Ffi` creep, unaudited crypto/TLS, test integrity, and benchmark hygiene. |
+| `agents/blood-reviewer.md` | Read-only adversarial reviewer checking hidden clones, `live_view` traps, linear leaks, `defer` vs traps, wrapping integer conversions, UTF-8 slicing, HashDoS (`Map` vs `SecureMap`), `SilentCatch`, capability/`Ffi` creep, unaudited crypto/TLS, test integrity, benchmark hygiene, and reinvention of `std`/`pkg`. |
 | `hooks/blood_session.py` | Enabled `SessionStart` hook: **silent `{}` outside Blood workspaces**; inside reports active `blood` version, manifest `toolchain:` pin match/mismatch, Clang 16+ check, `BLOOD_DAEMON=1`, `blood-lint.json` presence, and exact paths to live `share/skill/SKILL.md` and `share/migrations/UPGRADE.md`. |
 | `hooks/blood_finish_check.py` | Opt-in `Stop` hook (`"enabled": false` in `hooks.json`): runs `blood --json check` on turn completion only when `.blood` files are dirty in git and `continuationActive` is false. |
 
@@ -50,6 +53,7 @@ To enable the optional `Stop` finish-check hook, flip `"enabled": true` on `"blo
 
 ```sh
 python3 -m unittest discover -s tests -v
+python3 tests/audit_coverage.py   # verifies 100% coverage of live Blood CLI, guides, std gems & pkg categories
 agy plugin validate --strict .
 ```
 

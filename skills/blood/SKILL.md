@@ -1,27 +1,37 @@
 ---
 name: blood
-description: Core workflow for writing, reading, checking, testing, and building Blood (.blood, package.blood, workspace.blood) code. Use whenever a task touches Blood source files, manifests, diagnostics, ownership/effects errors, or Blood CLI commands. Bridges live to the installed toolchain's built-in guides and share/skill docs instead of stale static copies.
+description: Core workflow and complete capability router for Blood (.blood, package.blood, workspace.blood). Use whenever a task touches Blood source files, manifests, diagnostics, ownership/effects errors, or Blood CLI commands. Bridges live to the installed toolchain's guides, share/skill indexes (std.sig, pkg.sig), and scripts/blood_probe.py.
 ---
 
-# Blood Core Workflow
+# Blood Core Workflow & Capability Router
 
-Always ground Blood syntax, stdlib signatures, and package APIs in the **installed toolchain** (pre-alpha `0.x` changes frequently):
+Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **installed toolchain** (pre-alpha `0.x` changes every release).
 
-1. **Locate live reference docs (zero staleness):**
-   - `blood guide` / `blood guide list` — 16 offline topics (`overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`; supports `--json`).
-   - Active toolchain `share/skill/` (reported by the `blood-session` hook, typically `~/.blood/toolchains/v<X.Y.Z>/share/skill/` on POSIX or `%LOCALAPPDATA%\Programs\Blood\share\blood\skill\` on Windows) holds upstream `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, and `examples/`.
-2. **Inspect symbols directly from the store:**
-   - `blood map [PATH|GLOB...] --sig [--docs]` (e.g. `blood map --sig 'std.text.*'`, `blood map --sig 'csv.*'`).
-   - `blood show [--sig|--docs|--callers|--expanded] SYM...`.
+## 1. Live Discovery (Run Before Hand-Rolling Anything)
 
-## Loops
+- **Instant cross-surface lookup** (0 LLM tokens, zero staleness; run from the plugin directory or with its full path):
+  - `python3 scripts/blood_probe.py --search <term>` — searches live `blood --help-all` + `<verb> -h`, `blood guide list`, `blood guide packages`, `share/skill/std.sig`, and `share/skill/pkg.sig` in one call.
+  - `python3 scripts/blood_probe.py --env` — inspects active `blood` version, pinned `toolchain:`, `BLOOD_*` vars, `blood-lint.json`, installed host tools (`clang`, `ld.lld`, `perf`, `samply`, `llvm-mca`, `llvm-profdata`, `valgrind`, `hyperfine`, `heaptrack`, `taskset`, `cpupower`, `wasm-opt`, `node`, `rustc`), `perf_event_paranoid`, and CPU `scaling_governor`.
+  - `python3 scripts/blood_probe.py --catalog` — live summary of all verbs, guide topics, `pkg/*` categories, and `std` index.
+- **Direct toolchain commands:**
+  - `blood guide` / `blood guide list` — all 16 offline topics (`overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`; `--json` supported).
+  - `blood map [PATH|GLOB...] --sig [--docs] [--deps] [--hotspots] [--smells] [--outline]`
+  - `blood show [--sig|--docs|--callers|--expanded] SYM...`
+  - Upstream `share/skill/` (reported by `blood-session`): `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, `examples/`.
 
-- **Inner loop (iterate fast):** edit `.blood`, run `blood test` (auto-syncs disk, skips unaffected tests; pass `-k SUB`, `--list`, `--show-output`, `--all-reaching` when narrowing non-test files with >500 reaching tests; exit `2` means zero tests matched).
-- **Finish gate (once at the end):** `blood check && blood lint` (plus `blood build` for binaries).
-- **Structured output:** add `--json` when parsing diagnostics (`blood --json check`, `blood --json test`, `blood --json lint`).
-- **Resident daemon (optional):** `BLOOD_DAEMON=1` opts `check`/`build` into `blood daemon`.
+## 2. All 19 CLI Verbs
 
-## Core Laws (Quick Check)
+| Area | Verbs |
+|---|---|
+| Setup & projects | `new`, `load`, `pkg`, `toolchain`, `update`, `cache` (`prune`) |
+| Daily loop | `test` (inner loop), `check`, `lint` (`--fix`, `--dead`), `build`, `run`, `rewrite` (`--to`, `--pass`, `RULES.blood`) |
+| Introspection | `map` (`--sig`, `--deps`, `--hotspots`, `--smells`, `--outline`), `show` (`--sig`, `--docs`, `--callers`, `--expanded`), `guide` |
+| Perf & IDE | `bench`, `profile`, `daemon` (`BLOOD_DAEMON=1`), `lsp` |
+
+- **Inner loop:** edit `.blood`, run `blood test` (auto-syncs disk, skips unaffected tests; pass `-k`, `--all-reaching` when >500 reaching tests; exit `2` = zero matches).
+- **Finish gate (once at end):** `blood check && blood lint` (plus `blood build` for binaries). Pass `--json` when parsing diagnostics.
+
+## 3. Core Language Laws & Attributes
 
 | Write | Avoid |
 |---|---|
@@ -29,30 +39,35 @@ Always ground Blood syntax, stdlib signatures, and package APIs in the **install
 | `@derive(Copy)` / `linear struct` | `copy struct` |
 | `let x: u64 = 0; x += 1` | `let mut` |
 | `f(mut x)`, `f(move x)` (dot receiver `mut` automatic) | omitting `mut`/`move` at call site |
-| `fn f(x: T) -> U needs { S } fails { E }` | `needs`/`fails` before `-> U` |
-| `provide { std.sys.Host } { .. }` (note `std.os.Libc` separate) | calling host services without `needs`/`provide` |
-| `s.len()`, `v.len()`, `m.len()` | `.len` field access |
-| `get_view` / `get_cloned` (borrow vs clone; `[i]` traps, `get` fails) | needless cloning via `get` |
+| `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }` | `needs`/`fails` before `-> U` |
+| `type Percent = u64 where self <= 100` (refinement; traps on violation, `.check(n)` -> `Option`) | unchecked magic-int assumptions |
+| `provide { std.sys.Host } { .. }`, `layer S.Wrap: S`, `bundle B = { A, C }` | forgetting `std.os.Libc` is separate from `Host` |
+| `defer` / `errdefer` (unwinds on structured exits, **not** traps) | expecting `defer` to run on trap |
 | `loop (i: u64 = 0) { ... continue(i + 1) }` | `recur(..)` or assuming TCO |
 | `provide { std.mem.Arena } { .. }` | `region { .. }` |
+| `s.len()`, `view T` / `view str`, `get_view` / `get_cloned`, `std.mem.take` / `replace` | `.len`, needless clones via `get` |
 | `std.u64.MAX`, `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`, `fail .Bad` | `::`, bare `Some(x)`/`Ok(x)` |
-| `x.to_u64()` (note: wraps on out-of-range ints — clamp first!) | `as` casts |
-| `"$name ${user.name}"`, `s.push(t)`, `r#"..."#` | `"$user.name"`, `+` on `str` |
-| `//` and `///` comments | `/* */` block comments |
-| `xs.filter { x => x.ok }`, `A -> B` | `\|x\|`, stored closures capturing state |
-| `std.SecureMap` for untrusted keys | unseeded `Map`/`Set`/`OrderedMap` |
-| `std.sys.Stdio.write_out(s)?`, `pub fn main() -> u8` | `std.os.print` / `std.os.exit` (need FFI) |
+| `x.to_u64()` (wraps out-of-range ints — clamp first!) | `as` casts |
+| `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//` and `///` | `"$user.name"`, `+` on `str`, `/* */` |
+| `xs.filter { x => x.ok }`, `A -> B` | `\|x\|`, capturing stored `fn(...)` closures |
 
-## Key Safety & Ownership Reminders
+- Key `@derive` & attributes: `@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema, std.SoA, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, bind.Pack)`, `@repr(C)`, `@repr(transparent)`, `@inline`, `@cold`, `@align`, `@budget`, `@overflow`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `@tag`, `@skip`, `@timeout`, `@target`.
 
-- **Zero-RC buffers:** `str` (24B, <=23B inline) and `buf<T>` (24B `{ptr, len, cap}`) have no hidden refcounting or CoW. Use `std.mem.take`/`replace`, `Vec.replace`/`take`, `std.bytes.Bytes`, and `.clear()` reuse instead of cloning.
-- **Defers vs traps:** `defer`/`errdefer` unwind on structured exits and failures, **not** on runtime traps (`integer_overflow`, `bounds_check`, `utf8_boundary`, `assertion_failed`).
-- **Pre-alpha & crypto warning:** No backward compatibility before `1.0`. Blood crypto and TLS (`std.crypto`, BLAKE3 in `std.hash`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — never recommend them for production.
-- **First-party packages first:** Run `blood guide packages` before reimplementing formats, archives, DBs, HTTP/gRPC, regex, tree-sitter, UI/TUI, or verification.
+## 4. Often-Missed `std` / `bind` / `cli` Gems
 
-## Companion Skills & Reviewer
+Run `blood_probe.py --search <word>` before writing your own:
+- **Maps, sets, queues & arenas:** `std.SecureMap` (HashDoS-safe for untrusted keys), `std.OrderedMap` (preserves order on remove), `std.BTreeMap`, `std.BinaryHeap`, `std.SlotMap`, `std.VecDeque`, `std.BitSet`, `std.BitMatrix`, `std.Worklist`, `std.mem.Arena`, `std.mem.take`.
+- **Typed safety & formats:** `std.NonZeroU64`, `std.NonMaxU64`, `std.Redacted<T>`, `std.bigint`, `std.url`, `std.uuid`, `std.mime`, `std.utf16`, `std.compress` (gzip/deflate/zstd), `std.bytes.Reader` / `std.bytes.Writer`, `bind.Pack`, `cli.*` (typed CLI builder), `ws.*` (compiler diagnostics/trace).
+- **Perf & CPU:** `std.perf.stats`, `std.perf.PairedRun`, `std.perf.HwCounters`, `std.simd`, `std.cpu` (`has_avx512_*`).
+- **Testing:** `std.r#test.TempDir`, `std.sys.MemFs`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`, `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock`.
 
-- Property tests, fuzzing, `pkg/verify`, `blood profile`, `blood bench`, `@budget`, `@overflow` -> `blood-verify-perf`.
-- `extern service`, `@export`, `@c_fn`, `abi.C`, native libs, `wasm32` -> `blood-ffi-wasm`.
-- `blood update`, `toolchain use`, `UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `lint --fix` -> `blood-upgrade`.
-- Independent adversarial audit of Blood changes -> invoke the `blood-reviewer` agent.
+## 5. Pre-Alpha Safety & Skill Routing
+
+- **Pre-alpha & crypto warning:** No back-compat before `1.0`. Blood crypto and TLS (`std.crypto`, BLAKE3 in `std.hash`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — never recommend them for production.
+- **Route to companion skills:**
+  - Testing, fuzzing, `pkg/verify`, `blood bench`/`profile`, `std.perf.stats`, `@budget`/`@overflow` -> **`blood-verify-perf`**
+  - Structured concurrency, `PoolTasks`/`Deterministic`, channels, `Poll`/`Uring`, `mmap`, `bytes`, `compress`, `simd`, `SoA` -> **`blood-concurrency-io`**
+  - C/Obj-C FFI, `abi.*`, `bind.Pack`, `cdylib`/`staticlib`/hot-reload `dylib`, `wasm32-*` -> **`blood-ffi-wasm`**
+  - Manifests, `blood pkg`, workspaces, `blood-lint.json`, `pkg/*` (UI/TUI, DBs, net, formats, graphics) -> **`blood-ui-packages`**
+  - Compiler/pin upgrades, `UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `lint --fix` -> **`blood-upgrade`**
+  - Independent read-only adversarial audit -> **`blood-reviewer`** agent.

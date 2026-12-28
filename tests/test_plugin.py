@@ -16,6 +16,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import blood_probe  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+import audit_coverage  # noqa: E402
+
 ALLOWED_PLUGIN_KEYS = {
     "name",
     "description",
@@ -125,7 +130,7 @@ class TestManifestAndDocs(unittest.TestCase):
 
     def test_skills_and_agent_frontmatter(self) -> None:
         skill_files = sorted((ROOT / "skills").glob("*/SKILL.md"))
-        self.assertGreaterEqual(len(skill_files), 4)
+        self.assertGreaterEqual(len(skill_files), 6)
         for sf in skill_files:
             meta = parse_frontmatter(sf)
             self.assertEqual(meta["name"], sf.parent.name)
@@ -293,12 +298,24 @@ class TestSessionHook(unittest.TestCase):
             (ws / "package.blood").write_text(
                 'Package { name: "sub", desc: r#"toolchain: "9.9.9""# }\n', encoding="utf-8"
             )
-            out = run_hook(
-                HOOK_SCRIPT_SESSION,
-                {"workspacePaths": [str(t)], "cwd": str(t)},
-                env_extra={"HOME": str(t / "nohome"), "PATH": "/nonexistent"},
+            env_missing = {
+                k: v for k, v in os.environ.items() if k != "LOCALAPPDATA"
+            }
+            env_missing["HOME"] = str(t / "nohome")
+            env_missing["USERPROFILE"] = str(t / "nohome")
+            env_missing["PATH"] = "/nonexistent"
+            proc_missing = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT_SESSION)],
+                input=json.dumps({"workspacePaths": [str(t)], "cwd": str(t)}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env_missing,
+                timeout=10,
+                check=True,
             )
-            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            msg = json.loads(proc_missing.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("not found", msg)
             self.assertNotIn("9.9.9", msg)
 
@@ -317,14 +334,22 @@ class TestStopHook(unittest.TestCase):
             self.assertEqual(run_hook(HOOK_SCRIPT_STOP, "{broken"), {"decision": "allow"})
             t = Path(tmp)
             (t / "package.blood").write_text('Package { name: "x" }\n', encoding="utf-8")
-            self.assertEqual(
-                run_hook(
-                    HOOK_SCRIPT_STOP,
-                    {"cwd": tmp, "terminationReason": "NO_TOOL_CALL", "continuationActive": False},
-                    env_extra={"HOME": str(t / "nohome"), "PATH": "/nonexistent"},
-                ),
-                {"decision": "allow"},
+            env_miss = {k: v for k, v in os.environ.items() if k != "LOCALAPPDATA"}
+            env_miss["HOME"] = str(t / "nohome")
+            env_miss["USERPROFILE"] = str(t / "nohome")
+            env_miss["PATH"] = "/nonexistent"
+            proc_miss = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT_STOP)],
+                input=json.dumps({"cwd": tmp, "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env_miss,
+                timeout=10,
+                check=True,
             )
+            self.assertEqual(json.loads(proc_miss.stdout), {"decision": "allow"})
 
     @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
     def test_dirty_detection_and_real_json_shapes(self) -> None:
@@ -405,7 +430,7 @@ class TestStopHook(unittest.TestCase):
             make_fake_bin(bindir, "blood", 'echo \'{"ok":true,"diagnostics":[]}\'; exit 0')
             self.assertEqual(run_hook(HOOK_SCRIPT_STOP, payload, env_extra=env), {"decision": "allow"})
 
-    @unittest.skipUnless(shutil.which("blood"), "real blood CLI not on PATH")
+    @unittest.skipUnless(blood_probe.locate_blood(), "real blood CLI not installed")
     def test_stop_hook_against_real_blood_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "realpkg"
@@ -437,6 +462,193 @@ class TestStopHook(unittest.TestCase):
             self.assertEqual(out["decision"], "continue")
             self.assertIn("syntax_error", out["reason"])
             self.assertIn("main.blood:2:14", out["reason"])
+
+
+class TestBloodProbeAndCoverage(unittest.TestCase):
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+    AUDIT = ROOT / "tests" / "audit_coverage.py"
+
+    def test_probe_env_json_without_blood(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "package.blood").write_text('Package { name: "p", toolchain: "0.0.25" }\n', encoding="utf-8")
+            (t / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k not in ("LOCALAPPDATA", "BLOOD_CC")}
+            env["HOME"] = str(t / "nohome")
+            env["USERPROFILE"] = str(t / "nohome")
+            env["PATH"] = "/nonexistent"
+            proc = subprocess.run(
+                [sys.executable, str(self.PROBE), "--env", "--cwd", str(t), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertIsNone(data["blood"]["path"])
+            self.assertEqual(data["manifest"]["toolchain_pin"], "0.0.25")
+            self.assertTrue(data["manifest"]["has_blood_lint"])
+            self.assertIn("perf", data["host_tools"])
+
+    def test_probe_handles_char_literal_raw_pin_and_bad_blood_cc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "sub"
+            ws.mkdir()
+            (t / "workspace.blood").write_text(
+                'Workspace { quote: \'"\', toolchain: r#"0.0.25"# }\n', encoding="utf-8"
+            )
+            (t / "blood-lint.json").write_text('{"lexicon": true}\n', encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k not in ("LOCALAPPDATA",)}
+            env["HOME"] = str(t / "nohome")
+            env["USERPROFILE"] = str(t / "nohome")
+            env["PATH"] = "/nonexistent"
+            env["BLOOD_CC"] = "/nonexistent/clang"
+            proc = subprocess.run(
+                [sys.executable, str(self.PROBE), "--env", "--cwd", str(ws), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            self.assertEqual(data["manifest"]["toolchain_pin"], "0.0.25")
+            self.assertTrue(data["manifest"]["has_blood_lint"])
+            self.assertIsNone(data["host_tools"]["clang"])
+            self.assertIn("BLOOD_CC", data["clang"]["error"])
+
+    def test_audit_coverage_fails_loudly_on_zero_items(self) -> None:
+        res = audit_coverage.score_regex("cli_verbs", "anything", [])
+        self.assertEqual(res["pct"], 0.0)
+        self.assertTrue(res["missing"])
+
+    def test_session_hook_handles_raw_pin_and_char_literal(self) -> None:
+        sys.path.insert(0, str(ROOT / "hooks"))
+        import blood_session  # noqa: E402
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "app"
+            ws.mkdir()
+            (ws / "package.blood").write_text(
+                'Package { q: \'"\', name: "app", toolchain: r#"0.0.25"# }\n', encoding="utf-8"
+            )
+            self.assertEqual(blood_session.read_toolchain_pin(ws / "package.blood"), "0.0.25")
+            env = {k: v for k, v in os.environ.items() if k != "LOCALAPPDATA"}
+            env["HOME"] = str(t / "nohome")
+            env["USERPROFILE"] = str(t / "nohome")
+            env["PATH"] = "/nonexistent"
+            proc = subprocess.run(
+                [sys.executable, str(HOOK_SCRIPT_SESSION)],
+                input=json.dumps({"workspacePaths": [str(ws)], "cwd": str(ws)}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            msg = json.loads(proc.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("not found", msg)
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX sh stub binaries")
+    def test_probe_cwd_version_and_nonzero_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "pinned"
+            ws.mkdir()
+            bindir = t / "bin"
+            make_fake_bin(bindir, "blood", 'if [ "$PWD" = "' + str(ws.resolve()) + '" ]; then echo "blood 0.0.25"; else echo "blood 0.0.24"; fi')
+            env = os.environ.copy()
+            env["PATH"] = f"{bindir}:/usr/bin:/bin"
+            proc = subprocess.run(
+                [sys.executable, str(self.PROBE), "--env", "--cwd", str(ws), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=10,
+                check=True,
+            )
+            self.assertEqual(json.loads(proc.stdout)["blood"]["version"], "0.0.25")
+
+            # Failing blood CLI must cause --catalog and --search to exit non-zero.
+            make_fake_bin(bindir, "blood", "exit 2")
+            for args in (["--catalog", "--json"], ["--search", "foo", "--json"]):
+                fail_proc = subprocess.run(
+                    [sys.executable, str(self.PROBE), *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(fail_proc.returncode, 1)
+
+    @unittest.skipUnless(blood_probe.locate_blood(), "real blood CLI not installed")
+    def test_probe_live_catalog_search_and_coverage_oracle(self) -> None:
+        cat_proc = subprocess.run(
+            [sys.executable, str(self.PROBE), "--catalog", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=True,
+        )
+        cat = json.loads(cat_proc.stdout)
+        self.assertGreaterEqual(len(cat["verbs"]), 19)
+        self.assertGreaterEqual(len(cat["flags_by_verb"].get("test", [])), 15)
+        self.assertGreaterEqual(len(cat["topics"]), 16)
+        self.assertEqual(len(cat["pkg_categories"]), 10)
+        self.assertGreaterEqual(len(cat["pkg_namespaces"]), 50)
+
+        # Regex metacharacters must be treated as literal substrings.
+        srch_proc = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search", "[u8]", "--scope", "std", "--limit", "3", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=True,
+        )
+        self.assertTrue(json.loads(srch_proc.stdout)["std"])
+
+        # Leading-dash flag search via --search=--flag.
+        flag_proc = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search=--diff-asm", "--scope", "cli", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=True,
+        )
+        self.assertTrue(json.loads(flag_proc.stdout)["cli"])
+
+        audit_proc = subprocess.run(
+            [sys.executable, str(self.AUDIT), "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+            check=False,
+        )
+        report = json.loads(audit_proc.stdout)
+        self.assertEqual(audit_proc.returncode, 0, f"coverage audit failed: {report}")
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["macro_pct"], 100.0)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,17 @@ def strip_comments_keep_manifest_strings(text: str) -> str:
             while i < n and text[i] != "\n":
                 i += 1
             continue
+        # Char literal '...' (handles '\'' and '\"' without desyncing string state).
+        if ch == "'":
+            j = i + 1
+            if j < n and text[j] == "\\":
+                j += 2
+            elif j < n:
+                j += 1
+            if j < n and text[j] == "'":
+                out.append("''")
+                i = j + 1
+                continue
         # Raw string r#*"..."#*
         if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             j = i + 1
@@ -71,8 +83,12 @@ def strip_comments_keep_manifest_strings(text: str) -> str:
                     raw_end = n
                 else:
                     raw_end = end + len(closing)
-                # Preserve newlines; blank interior so PIN_RE never sees it.
-                out.append('"' + "".join("\n" if c == "\n" else " " for c in text[j + 1 : end]) + '"')
+                interior = text[j + 1 : end]
+                prefix = "".join(out[-64:])
+                if re.search(r"(?:^|[{,\s])toolchain\s*:\s*$", prefix) and "\n" not in interior:
+                    out.append('"' + interior + '"')
+                else:
+                    out.append('"' + "".join("\n" if c == "\n" else " " for c in interior) + '"')
                 i = raw_end
                 continue
         # Normal string "..."
@@ -308,7 +324,13 @@ def build_message(payload: dict) -> str | None:
             shown.append(f"+{len(lint_cfgs) - 5} more")
         lines.append(f"- Lint config: blood-lint.json in {', '.join(shown)}")
 
-    lines.append("- Docs: `blood guide [topic]`, `blood map --sig`, `blood show --docs`. Inner loop: `blood test`; finish gate: `blood check && blood lint`.")
+    probe_script = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+    if probe_script.is_file():
+        quoted = subprocess.list2cmdline([str(probe_script)]) if os.name == "nt" else shlex.quote(str(probe_script))
+        probe_hint = f", `python3 {quoted} --search TERM|--env`"
+    else:
+        probe_hint = ""
+    lines.append(f"- Docs & probe: `blood guide [topic]`, `blood map --sig`, `blood show --docs`{probe_hint}. Inner loop: `blood test`; finish gate: `blood check && blood lint`.")
     return "\n".join(lines)
 
 

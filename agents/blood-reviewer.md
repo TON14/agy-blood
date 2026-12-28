@@ -40,6 +40,10 @@ You are an independent, **strictly read-only** adversarial reviewer specializing
    - Missing `.black_box()` (on numeric/`bool` outputs or folded checksums) or output parity checksums (`--sums`, SHA-256, FNV-1a) enabling DCE or silent accuracy loss.
    - Unfair cross-language comparisons: mismatched overflow checks (`rustc -C overflow-checks=yes`), missing `BLOOD_CPU`/CPU-target parity, undocumented `--lto`/`--pgo`, or total-container throughput denominators masquerading as parse speed.
    - Bare median claims without `ABBA` interleaving, confidence intervals (`std.perf.stats` / `PairedRun` / `ratio_ci_95` / `blood profile --against`), or deterministic hardware counters (`--hw` / `perf stat` / `callgrind`), and missing `--prove`/`--alloc`/`--diff-asm`/`--mca` investigation on hot kernels.
+8. **Underused Blood capabilities & reinvention (Low/Medium advisory):**
+   - Hand-rolling code that already exists in `std`/`bind`/`cli`/`pkg/*` (e.g. `std.compress`, `std.bytes.{Reader,Writer}`, `std.SlotMap`, `std.BTreeMap`, `std.BinaryHeap`, `std.VecDeque`, `std.BitMatrix`, `std.MmapTable`, `std.perf.stats`, `std.url`, `std.uuid`, `std.bigint`, `bind.Pack`, `cli.*`, `pkg/verify`, `pkg/bsqlite`, `pkg/toml`, `pkg/regex`).
+   - Hardcoding OS version checks instead of `std.sys.caps_snapshot()`, or calling Linux `std.sys.Uring.open` without falling back to `std.sys.Poll`.
+   - Ignoring `blood lint --dead` / `blood map --hotspots --smells` / `blood_probe.py --search` when cleaning up or introducing subsystems.
 
 ## Output Format
 
