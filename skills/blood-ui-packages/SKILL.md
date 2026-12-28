@@ -12,7 +12,7 @@ Read `blood guide packages`, `blood guide ui`, `blood guide style`, and `blood g
 - Minimal manifest: `Package { name: "app" }`; multi-member: `Workspace { members: ["app", "pkg/*"] }` (supports `grants`, `toolchain`).
 - Explicit `batches`: `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }`.
 - Least privilege: keep `caps`, `grants`, `test_caps`, and `ffi.symbols` tight — never widen production caps just for tests.
-- `blood pkg` commands: `add` (`--test`, `--path`, `--caps`, `--allow-ffi`, `--allow-callback`, `--branch`, `--rev`, `--hash`, `--dry-run`, `--offline`), `remove`, `update`, `lock`, `fetch`, `why`, `info`. No central registry: official packages lock to `refs/tags/v<X.Y.Z>`; publish libraries via Git tags.
+- `blood pkg` commands: `add` (`--test`, `--path`, `--caps`, `--allow-ffi`, `--allow-callback`, `--tag`, `--branch`, `--rev`, `--hash`, `--dry-run`, `--offline`), `remove`, `update`, `lock`, `fetch`, `why`, `info`. No central registry: official packages lock to `refs/tags/v<X.Y.Z>`; publish libraries via Git tags.
 - `blood new`: `--lib`, `--workspace`; `blood cache prune --max-gb N --dry-run`; `blood daemon start|stop|status|serve [--stdio]`.
 - Environment variables: `BLOOD_TOOLCHAIN`, `BLOOD_TOOLCHAIN_AUTO`, `BLOOD_OFFLINE`, `BLOOD_PKG_CACHE`, `BLOOD_STD_STORE`, `BLOOD_DAEMON`, `BLOOD_CC`, `BLOOD_CPU`, `BLOOD_JOBS`, `BLOOD_THREADS`, `BLOOD_OBJ_CACHE`.
 
@@ -35,7 +35,7 @@ Run `blood guide packages` for the exact current list (some packages are marked 
 | Text and search | `ansi`, `diff`, `fuzzy`, `grammar`, `regex`, `syntax`, `tree_sitter` |
 | Collections and numbers | `bitmap`, `blas`, `cache`, `decimal`, `graph`, `kmeans`, `math`, `math.tex`, `pool`, `ratelimit`, `rational`, `schedule`, `sketch`, `trie`, `uint` |
 | Cryptography *(unaudited!)* | `bls`, `kzg`, `merkle`, `secp256k1` — **not for production** |
-| Interfaces | `ui` (macOS/Linux/Windows/iOS/Android/web), `ui.app`, `ui.desktop`, `ui.terminal`, `ui.android`, `ui.web`, `ui.{inbox,authority,doc,handoff,render_plan,tokens}`, `tui`, `terminal`, `vt`, `pty` |
+| Interfaces | `ui` (macOS/Linux/Windows/iOS/Android/web), `ui.app`, `ui.desktop`, `ui.terminal`, `ui.android`, `ui.web`, `ui.{inbox,inbox.darwin,authority,doc,handoff,render_plan,tokens}`, `tui`, `terminal`, `vt`, `pty` |
 | Graphics, audio and time | `audio` (`sfx`), `color`, `ffv1`, `flac`, `gpu`, `image` (`cabi`), `materials`, `motion`, `noise`, `shader` (WGSL), `svg`, `time`, `timeline` |
 | Systems and testing | `abi`, `binfmt`, `blood_core`, `git`, `jni`, `log`, `log.otlp`, `lua`, `metrics`, `objc`, `otel`, `verify`, `walk`, `watch` (`cabi`) |
 

@@ -15,7 +15,7 @@ Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **
   - `python3 scripts/blood_probe.py --catalog` — live summary of all verbs, guide topics, `pkg/*` categories, and `std` index.
 - **Direct toolchain commands:**
   - `blood guide` / `blood guide list` — all 16 offline topics (`overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`; `--json` supported).
-  - `blood map [PATH|GLOB...] --sig [--docs] [--deps] [--hotspots] [--smells] [--outline]`
+  - `blood map [PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]`
   - `blood show [--sig|--docs|--callers|--expanded] SYM...`
   - Upstream `share/skill/` (reported by `blood-session`): `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, `examples/`.
 
@@ -70,4 +70,4 @@ Run `blood_probe.py --search <word>` before writing your own:
   - C/Obj-C FFI, `abi.*`, `bind.Pack`, `cdylib`/`staticlib`/hot-reload `dylib`, `wasm32-*` -> **`blood-ffi-wasm`**
   - Manifests, `blood pkg`, workspaces, `blood-lint.json`, `pkg/*` (UI/TUI, DBs, net, formats, graphics) -> **`blood-ui-packages`**
   - Compiler/pin upgrades, `UPGRADE.md`, `api-diff.txt`, `blood rewrite`, `lint --fix` -> **`blood-upgrade`**
-  - Independent read-only adversarial audit -> **`blood-reviewer`** agent.
+  - Independent read-only adversarial audit -> **`blood-reviewer`** agent (stage untruncated `git diff` + `blood --json check/lint/test` in a scratch file and pass its path, since `blood-reviewer` has no shell tool).
