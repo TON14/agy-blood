@@ -1,0 +1,60 @@
+# `agy-blood` Evaluation Harness
+
+Compact, self-contained, zero-showcase-repo benchmark suite for measuring whether `agy-blood` improves real Blood engineering outcomes against the live installed toolchain (`blood 0.0.25`).
+
+## Layout
+
+- `tasks.json` — 6 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, etc.).
+- `fixtures/<task_id>/` — minimal Blood packages/workspaces containing the starting code and real bugs.
+- `oracles/<task_id>/` — hidden tests, capability probes, and `T6` single-bug mutants used only **after** an agent finishes.
+- `gold/<task_id>/` — minimal reference solutions proving every task is solvable and every oracle is real.
+- `grade.py` — 0-token objective runner executing real `blood` CLI verbs with a fresh isolated `--db <tmp>/db` per trial/stage. Reuses `scripts/blood_probe.py` (`locate_blood`, `parse_lint_diagnostics`, `fetch_rewrite_passes`), queries live `blood rewrite --list`, rejects unexpected `blood-lint.json` suppression configs, and skips POSIX-only `TrapChild` checks cleanly on Windows.
+- `run_ab.py` — ABBA workspace preparer (`prepare`) and `transcript_full.jsonl` scorer (`score`). Never invents fake scores.
+
+## Tasks (1 task = 1 axis)
+
+| Task ID | Axis | Objective Check |
+|---|---|---|
+| `T1_api_reuse` | `api_discovery_reuse` | `blood check`, `blood lint` (`errors == 0, warnings == 0`), hidden test for seeded `WordCounter`, generational `StringArena` forged-generation and multi-cycle stale-handle rejection, LE `u32`+bytes frame codec including non-zero byte 2 round-trip (`0x00010203` B) and byte-3 truncation rejection. |
+| `T2_ownership_linear_trap` | `ownership_linear_purity` | `blood check`, `blood lint`, `heap_allocs()` delta == 0, `Option<linear Lease>` consume, `tier == "Pure"` (VM-runnable), clamped signed-to-unsigned conversion, `expect_trap_kind(.BoundsCheck)` (skipped on Windows where POSIX `TrapChild` is unavailable). |
+| `T3_bench_perf_budget` | `perf_bench_budget` | `blood check`, `blood lint`, `blood bench -k bench_scan_suffixes --json` matched by **exact name** (`ok: true`, `allocs_per_iter == 0`, `buffer_copies_per_iter == 0`, valid `checksum`), hidden `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` tests on both `count_byte_from` and `sum_matching_suffixes` plus fixed-iteration `bench_scan_suffixes` checksum check. |
+| `T4_lint_dead_rewrite` | `migration_rewrite_lint` | `blood check`, `blood lint`, `blood lint --dead --entry t4_lint_dead_rewrite.main` (`dead_count == 0`), all live `blood rewrite --list` passes report 0 edits, no unexpected `blood-lint.json`, hidden behavior test. |
+| `T5_security_caps_crypto` | `security_capabilities` | Structured manifest check across **all** declared workspace members (and rejecting undeclared `package.blood` files): explicit `caps == []` on every member and every `dep`, no `test_caps`/`ffi`/`allow_ffi`/`allow_callbacks`, no unaudited crypto/TLS deps or grants (`bls`, `jwt`, `kzg`, `merkle`, `secp256k1`, `tls`, `tls.io`, `http.tls`, normalized across `name`/`via`/`path`/`git`/`source`), `blood check`, `app` behavior test, hidden `plugin` `.Fs` and `.Net` probe mains rejected with `does not declare capability`. |
+| `T6_verify_fault_sim` | `verification_fault_tests` | `blood check`, `blood lint`, agent test suite `listed > 0` and passes, hidden `MemFs` oracle tests (missing file, overwrite, empty value, prefix isolation, no trailing newline, non-first-key update, `=` in value), and **4 per-bug mutation controls** (`missing_file`, `overwrite`, `empty_value`, `prefix_collision`) that the agent's tests must each catch (`exit_code == 1`, `failed > 0`). |
+
+## Quick Verification
+
+```sh
+python3 evals/grade.py --selftest
+```
+
+Every task must satisfy:
+- unpatched `fixtures/<task_id>/` -> **FAIL**
+- `gold/<task_id>/` -> **PASS**
+- `T6` per-bug mutants -> gold's tests pass on gold and fail on each single-bug mutant (`missing_file`, `overwrite`, `empty_value`, `prefix_collision`).
+
+## Arm Isolation Rules (ABBA)
+
+- Arm **A** (control): clean workspace without `agy-blood`. `run_ab.py prepare` fails closed if `--out` has any ancestor containing `.agents/plugins/agy-blood*`.
+- Arm **B** (treatment): identical fixture copy with `agy-blood` installed locally at `.agents/plugins/agy-blood` and `"disabled": false`.
+- Order: `A, B, B, A` per task (`ABBA`) to cancel cache/warmth/time drift.
+- Each trial runs with a fresh isolated `--db` directory and receives only `tasks.json`'s neutral `prompt`. Oracles are never placed inside agent workspaces.
+
+```sh
+python3 evals/run_ab.py prepare --out /tmp/eval_abba --json
+python3 evals/run_ab.py score --results /tmp/eval_abba/completed.json --json
+```
+
+`run_ab.py score` **refuses truncated `transcript.jsonl` and records containing `truncated_fields`**, requires `transcript_full.jsonl` with at least one `PLANNER_RESPONSE` turn, restricts token accounting strictly to `PLANNER_RESPONSE`, scopes `skill_reads` to `agy-blood` `SKILL.md` files, validates `binary_pass` strictly (`bool` or `0`/`1`), and enforces identical task ID sets across Arm A and Arm B in `macro_summary`. It reports:
+`turn1_cold_tax`, `uncached_in`, `cache_read`, `output`, `total_tokens`, `turns`, `tool_calls`, `nonzero_cmd_count`, `search_web_calls`, `blood_probe_calls`, `skill_reads`, `hook_denials`, `hook_asks`, `binary_pass`, and balanced `1 task = 1 outcome` macro pass rate per arm.
+
+## Decision Rule
+
+Keep or ship an `agy-blood` change only when, across a full isolated ABBA run:
+- balanced macro pass rate (`1 task = 1 outcome`) improves or holds without any regression on `T5`/`T6`, **and**
+- median `total_tokens`, `turns`, or `nonzero_cmd_count` improves measurably without inflating `turn1_cold_tax` beyond the saved execution cost.
+
+## Known Scope Limits
+
+- In `T1_api_reuse`, the oracle executes black-box functional checks only (no source-string inspection): it cannot force a specific internal container choice such as `std.SecureMap` over another explicit-seed SipHash map, nor `std.SlotMap` over a custom generational handle arena (or a monotonic non-reusing ID counter). Likewise, it verifies non-zero LE byte 2 round-trip (`0x00010203` bytes) plus byte-3 truncation rejection rather than allocating a 16+ MiB payload in unit tests.
+- In `T6_verify_fault_sim`, the oracle verifies deterministic `std.sys.MemFs` behavior and 4 isolated single-bug mutants rather than randomized `std.sim` fault-injection schedules (crash/torn-write simulation).

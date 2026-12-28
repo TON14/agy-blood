@@ -1,0 +1,9 @@
+namespace app
+
+pub fn format_badge(name: str) -> str {
+    "[$name]"
+}
+
+pub fn main() {
+    let _ = format_badge(" ok ")
+}

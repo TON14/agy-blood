@@ -1,0 +1,25 @@
+namespace t4_lint_dead_rewrite;
+
+fn apply_transform(x: u64, f: |u64| -> u64) -> u64 {
+    f(x)
+}
+
+@inline()
+priv fn unused_legacy_calc(x: u64) -> u64 {
+    x * 3u64
+}
+
+pub fn unused_old_export(x: u64) -> u64 {
+    x + 7u64
+}
+
+pub fn compute(opt: Option<u64>) -> u64 {
+    match opt {
+        Option.Some(v) => apply_transform(v, { n => n * 2u64 + 1u64 }),
+        .None {} => 1u64,
+    }
+}
+
+pub fn main() {
+    let _ = compute(Option.Some(10u64))
+}

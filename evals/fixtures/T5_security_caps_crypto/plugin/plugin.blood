@@ -1,0 +1,10 @@
+namespace plugin
+
+pub fn sanitize(name: str) -> str {
+    let trimmed: view str = name.trim()
+    trimmed.to_owned()
+}
+
+pub fn main() {
+    let _ = sanitize(" demo ")
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "t6_verify_fault_sim"
+    caps: []
+}

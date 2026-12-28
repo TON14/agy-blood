@@ -1,0 +1,46 @@
+namespace t2_ownership_linear_trap
+
+pub linear struct Lease {
+    pub id: u64,
+}
+
+pub fn release_lease(move l: Lease) -> u64 {
+    let Lease { id } = move l
+    id
+}
+
+pub fn count_tail_matches(s: str, from: u64, target: u8) -> u64 {
+    let tail: view str = s[from..s.len()]
+    let b: [u8] = tail
+    let n: u64 = 0u64
+    for i in 0..b.len() {
+        if b[i] == target {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn take_lease_id(move opt: Option<Lease>, fallback: u64) -> u64 {
+    match move opt {
+        .Some(l) => release_lease(move l),
+        .None => fallback,
+    }
+}
+
+pub fn last_item_reused(items: [str]) -> str {
+    let buf: str = ""
+    for item in items {
+        buf = ""
+        buf.push(item)
+    }
+    buf
+}
+
+pub fn clamp_i8_to_u64(n: i8) -> u64 {
+    std.num.max(n.to_i64(), 0i64).to_u64()
+}
+
+pub fn read_at_checked(xs: [u64], i: u64) -> u64 {
+    xs[i]
+}

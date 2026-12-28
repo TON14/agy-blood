@@ -1,0 +1,7 @@
+namespace app
+
+test "format badge trims via plugin" {
+    assert format_badge("  alpha  ") == "badge:alpha"
+    assert format_badge("ok") == "badge:ok"
+    assert format_badge("   ") == "badge:"
+}

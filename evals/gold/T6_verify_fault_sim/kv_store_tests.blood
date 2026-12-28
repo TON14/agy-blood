@@ -1,0 +1,32 @@
+namespace t6_verify_fault_sim
+
+test "kv store handles missing file, overwrites, empty values, and prefixes" {
+    provide { std.sys.MemFs } {
+        let path = "/store.kv"
+        assert kv_get(path, "a")? is .None
+
+        kv_put(path, "a", "one")?
+        kv_put(path, "ab", "prefix-other")?
+        match kv_get(path, "a")? {
+            .Some(v) => assert v == "one",
+            .None => assert false,
+        }
+        match kv_get(path, "ab")? {
+            .Some(v) => assert v == "prefix-other",
+            .None => assert false,
+        }
+
+        kv_put(path, "a", "two")?
+        match kv_get(path, "a")? {
+            .Some(v) => assert v == "two",
+            .None => assert false,
+        }
+
+        kv_put(path, "a", "")?
+        match kv_get(path, "a")? {
+            .Some(v) => assert v == "",
+            .None => assert false,
+        }
+        assert kv_get(path, "missing")? is .None
+    }
+}

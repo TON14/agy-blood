@@ -1,0 +1,7 @@
+namespace t4_lint_dead_rewrite
+
+test "compute preserves behavior" {
+    assert compute(.Some(10u64)) == 21u64
+    assert compute(.Some(0u64)) == 1u64
+    assert compute(.None) == 1u64
+}

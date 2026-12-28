@@ -13,11 +13,12 @@ import importlib.util
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
+HOOK_DEADLINE_SECS = 3.5
 _PROBE_CACHE: object | None = None
 _PROBE_FAILED = False
 
@@ -48,79 +49,31 @@ def read_toolchain_pin(manifest: Path) -> str | None:
     probe = _load_blood_probe()
     if probe is None:
         return None
-    try:
-        raw = manifest.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    cleaned = probe.strip_comments_basic(raw)
-    m = probe.PIN_RE.search(cleaned)
-    return m.group(1) if m else None
+    return probe.read_toolchain_pin(manifest)
 
 
 def find_blood_roots(paths: list[Path], probe) -> list[tuple[Path, Path | None]]:
     """Return (root_dir, manifest_path_or_none) for Blood workspaces."""
-    found: list[tuple[Path, Path | None]] = []
-    seen: set[Path] = set()
-
-    def add(root: Path, manifest: Path | None) -> None:
-        try:
-            resolved = root.resolve()
-        except OSError:
-            return
-        if resolved not in seen:
-            seen.add(resolved)
-            found.append((resolved, manifest))
-
-    for base in paths:
-        if not probe.safe_is_dir(base):
-            continue
-        for name in ("workspace.blood", "package.blood"):
-            cand = base / name
-            if probe.safe_is_file(cand):
-                add(base, cand)
-                break
-        else:
-            try:
-                children = sorted(base.iterdir())
-            except OSError:
-                continue
-            if any(probe.safe_is_file(p) and p.suffix == ".blood" for p in children):
-                add(base, None)
-                continue
-            # Shallow scan (depth 1) for monorepos containing Blood subpackages.
-            for child in children:
-                if not probe.safe_is_dir(child) or child.name in probe.SKIP_DIRS or child.name.startswith("."):
-                    continue
-                for name in ("workspace.blood", "package.blood"):
-                    cand = child / name
-                    if probe.safe_is_file(cand):
-                        add(child, cand)
-                        break
-    return found
+    return probe.find_manifest_roots(paths, include_loose_blood=True, dedupe_workspaces=False)
 
 
-def detect_clang(probe) -> tuple[str | None, int | None, bool, int]:
-    """Return (cc, major, is_apple_clang, returncode)."""
-    env_cc = os.environ.get("BLOOD_CC")
-    cc = env_cc or shutil.which("clang")
-    if not cc:
-        return None, None, False, 127
-    rc, out = probe.run_short([cc, "--version"], timeout=2.0)
-    if rc != 0:
-        return cc, None, False, rc
-    is_apple = "apple clang" in out.lower()
-    m = probe.CLANG_RE.search(out)
-    return cc, (int(m.group(1)) if m else None), is_apple, 0
+def detect_clang(probe, timeout: float = 1.5) -> dict:
+    """Return detect_clang() result dict from blood_probe."""
+    return probe.detect_clang(timeout=timeout)
+
+
+def _remaining(deadline: float, cap: float = 1.5) -> float:
+    return max(0.2, min(cap, deadline - time.monotonic()))
 
 
 def build_message(payload: dict) -> str | None:
     probe = _load_blood_probe()
     if probe is None:
         return None
-    raw_paths = payload.get("workspacePaths") or []
-    paths = [Path(p) for p in raw_paths if isinstance(p, str)]
-    if not paths and isinstance(payload.get("cwd"), str):
-        paths = [Path(payload["cwd"])]
+    deadline = time.monotonic() + HOOK_DEADLINE_SECS
+    paths = probe.ordered_payload_candidates(payload)
+    if not paths:
+        return None
 
     roots = find_blood_roots(paths, probe)
     if not roots:
@@ -141,7 +94,8 @@ def build_message(payload: dict) -> str | None:
         lines.append("- Install: https://github.com/anomalyco/blood/releases (install.sh on POSIX, install.ps1 on Windows).")
         return "\n".join(lines)
 
-    rc, ver_out = probe.run_short([str(blood_bin), "--version"], timeout=2.0)
+    first_cwd = paths[0]
+    rc, ver_out = probe.run_short([str(blood_bin), "--version"], cwd=first_cwd, timeout=_remaining(deadline, 1.5))
     first_ver_line = ver_out.splitlines()[0] if ver_out else "unknown"
     m_ver = probe.VER_RE.search(first_ver_line) if rc == 0 else None
     active_ver = m_ver.group(1) if m_ver else None
@@ -156,7 +110,7 @@ def build_message(payload: dict) -> str | None:
     for root, manifest in roots:
         if manifest is None:
             continue
-        pin = read_toolchain_pin(manifest)
+        pin = probe.read_toolchain_pin(manifest)
         if pin:
             if active_ver is None:
                 status = "unknown"
@@ -168,22 +122,40 @@ def build_message(payload: dict) -> str | None:
     if pins:
         lines.append(f"- Pinned toolchain: {', '.join(pins)}")
 
-    cc, major, is_apple, cc_rc = detect_clang(probe)
-    if cc is None:
-        lines.append("- Clang: not found (native builds need Clang 16+; set BLOOD_CC if installed elsewhere)")
-    elif cc_rc != 0 and os.environ.get("BLOOD_CC"):
-        lines.append(f"- Clang: BLOOD_CC `{cc}` failed to run (rc={cc_rc})")
-    elif not is_apple and major is not None and major < 16:
-        lines.append(f"- Clang: {major} via `{cc}` (too old — native builds need Clang 16+)")
+    if time.monotonic() < deadline - 0.15:
+        clang_info = detect_clang(probe, timeout=_remaining(deadline, 1.5))
+        cc = clang_info.get("path")
+        cc_rc = clang_info.get("rc")
+        major = clang_info.get("major")
+        is_apple = bool(clang_info.get("apple_clang"))
+        if cc is None:
+            if clang_info.get("error"):
+                lines.append(f"- Clang: {clang_info['error']}")
+            else:
+                lines.append("- Clang: not found (native builds need Clang 16+; set BLOOD_CC if installed elsewhere)")
+        elif cc_rc is not None and cc_rc != 0:
+            if os.environ.get("BLOOD_CC"):
+                lines.append(f"- Clang: BLOOD_CC `{cc}` failed to run (rc={cc_rc})")
+            else:
+                lines.append(f"- Clang: `{cc} --version` failed to run (rc={cc_rc})")
+        elif not is_apple and major is None:
+            lines.append(f"- Clang: unrecognized version from `{cc} --version` (native builds need Clang 16+ or Apple Clang)")
+        elif not is_apple and major is not None and major < 16:
+            lines.append(f"- Clang: {major} via `{cc}` (too old — native builds need Clang 16+)")
 
-    skill_path = probe.find_share_file(blood_bin, active_ver, "skill/SKILL.md")
-    upgrade_path = probe.find_share_file(blood_bin, active_ver, "migrations/UPGRADE.md")
-    std_sig = probe.find_share_file(blood_bin, active_ver, "skill/std.sig")
-    pkg_sig = probe.find_share_file(blood_bin, active_ver, "skill/pkg.sig")
+    bundle = probe.resolve_share_bundle(blood_bin, active_ver, cwd=first_cwd)
+    skill_path = bundle.get("skill_md")
+    upgrade_path = bundle.get("upgrade_md")
+    std_sig = bundle.get("std_sig")
+    pkg_sig = bundle.get("pkg_sig")
     if skill_path:
         lines.append(f"- Live upstream skill: `{skill_path}`")
     if upgrade_path:
         lines.append(f"- Live upgrade notes: `{upgrade_path}`")
+    if bundle.get("share_version_skew"):
+        lines.append(
+            f"- Share skew: skill/.version `{bundle['share_skill_version']}` != active CLI `{active_ver}`"
+        )
     missing_sigs = [name for name, path in (("std.sig", std_sig), ("pkg.sig", pkg_sig)) if not path]
     if missing_sigs:
         lines.append(f"- Skill index missing: {', '.join(missing_sigs)} not found under toolchain share/skill/")

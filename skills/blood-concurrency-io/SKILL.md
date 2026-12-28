@@ -1,11 +1,11 @@
 ---
 name: blood-concurrency-io
-description: Concurrency, parallel loops, atomics/mutex/channels, Poll/Uring/mmap/caps_snapshot, bytes/Reader/Writer, std.compress, SIMD, and SoA in Blood.
+description: Blood concurrency, async tasks, sync primitives, Poll/Uring/mmap, non-blocking sockets, compression, SIMD, and SoA. Use when writing parallel code, networking/OS I/O, or SIMD kernels.
 ---
 
 # Blood Concurrency, I/O, Bytes & SIMD
 
-On demand: `blood guide concurrency`, `blood guide bytes`, `blood guide perf`, or `<blood_probe.py> --search --deep-guides <term>` (path from `blood-session`).
+On demand: `blood guide concurrency`, `blood guide bytes`, `blood guide perf`, or `blood_probe.py --search --deep-guides <term>`.
 
 ## Concurrency & Sync
 

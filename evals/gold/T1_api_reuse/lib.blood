@@ -1,0 +1,67 @@
+namespace t1_api_reuse
+
+pub struct WordCounter {
+    priv counts: std.SecureMap<str, u64>,
+}
+
+pub fn WordCounter.new_seeded(seed: [u8; 16]) -> WordCounter {
+    let key = std.crypto.SipKey.from_bytes(seed)
+    WordCounter { counts: std.SecureMap.with_key<str, u64>(key) }
+}
+
+pub fn WordCounter.add(mut c: WordCounter, word: str) {
+    let prev = c.counts.get_cloned_str(word) ?? 0u64
+    c.counts.insert(move word.clone(), move (prev + 1u64))
+}
+
+pub fn WordCounter.get(c: WordCounter, word: str) -> u64 {
+    c.counts.get_cloned_str(word) ?? 0u64
+}
+
+pub fn WordCounter.distinct(c: WordCounter) -> u64 {
+    c.counts.len()
+}
+
+pub struct StringArena {
+    priv map: std.SlotMap<str>,
+}
+
+pub fn StringArena.new() -> StringArena {
+    StringArena { map: std.SlotMap.new<str>() }
+}
+
+pub fn StringArena.insert(mut a: StringArena, move value: str) -> u64 {
+    let k = a.map.insert(move value)
+    k.raw()
+}
+
+pub fn StringArena.get_view(a: StringArena, handle: u64) -> Option<view str> {
+    let .Some(k) = std.SlotMap.Key.from_raw<str>(handle) else { return .None }
+    a.map.get_view(k)
+}
+
+pub fn StringArena.remove(mut a: StringArena, handle: u64) -> Option<str> {
+    let .Some(k) = std.SlotMap.Key.from_raw<str>(handle) else { return .None }
+    a.map.remove(k)
+}
+
+pub fn StringArena.len(a: StringArena) -> u64 {
+    a.map.len()
+}
+
+pub fn encode_frame(payload: [u8]) -> Option<Vec<u8>> {
+    if payload.len() > 0xFFFFFFFFu64 { return .None }
+    let w = std.bytes.Writer.with_capacity(4u64 + payload.len())
+    w.push_u32_le(payload.len().to_u32())
+    w.push_bytes(payload)
+    .Some(move w.into_vec())
+}
+
+pub fn decode_frame(frame: [u8]) -> Option<Vec<u8>> {
+    let r = std.bytes.Reader.new(frame)
+    let .Some(n) = r.u32_le() else { return .None }
+    let want = n.to_u64()
+    if r.remaining() != want { return .None }
+    let .Some(body) = r.take(want) else { return .None }
+    .Some(move body.to_vec())
+}

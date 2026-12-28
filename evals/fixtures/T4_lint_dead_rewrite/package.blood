@@ -1,0 +1,5 @@
+Package {
+    name: "t4_lint_dead_rewrite"
+    entry: "t4_lint_dead_rewrite.main"
+    caps: []
+}

@@ -1,0 +1,80 @@
+namespace t6_verify_fault_sim
+
+test "oracle kv missing file returns none" {
+    provide { std.sys.MemFs } {
+        assert kv_get("/oracle_missing.kv", "k")? is .None
+    }
+}
+
+test "oracle kv overwrite empty and prefix isolation" {
+    provide { std.sys.MemFs } {
+        let p = "/oracle_kv.db"
+        kv_put(p, "k", "v1")?
+        kv_put(p, "k2", "other")?
+        kv_put(p, "k", "v2")?
+        match kv_get(p, "k")? {
+            .Some(v) => assert v == "v2",
+            .None => assert false,
+        }
+        match kv_get(p, "k2")? {
+            .Some(v) => assert v == "other",
+            .None => assert false,
+        }
+        kv_put(p, "k", "")?
+        match kv_get(p, "k")? {
+            .Some(v) => assert v == "",
+            .None => assert false,
+        }
+        assert kv_get(p, "absent")? is .None
+    }
+}
+
+test "oracle kv trailing newline, non-first-key update, and equals in value" {
+    provide { std.sys.MemFs } {
+        // Seed file without trailing newline.
+        let p_nt = "/oracle_no_trailing_nl.db"
+        let seed_str = "a=1"
+        let seed_bytes: [u8] = seed_str
+        std.sys.Fs.write(p_nt, seed_bytes.to_vec())?
+        kv_put(p_nt, "b", "2")?
+        match kv_get(p_nt, "a")? {
+            .Some(v) => assert v == "1",
+            .None => assert false,
+        }
+        match kv_get(p_nt, "b")? {
+            .Some(v) => assert v == "2",
+            .None => assert false,
+        }
+
+        // Update non-first key and preserve surrounding keys.
+        let p = "/oracle_multi.db"
+        kv_put(p, "first", "one")?
+        kv_put(p, "second", "two")?
+        kv_put(p, "third", "three")?
+        kv_put(p, "second", "two-updated")?
+        match kv_get(p, "first")? {
+            .Some(v) => assert v == "one",
+            .None => assert false,
+        }
+        match kv_get(p, "second")? {
+            .Some(v) => assert v == "two-updated",
+            .None => assert false,
+        }
+        match kv_get(p, "third")? {
+            .Some(v) => assert v == "three",
+            .None => assert false,
+        }
+
+        // Values containing '=' must round-trip untouched.
+        kv_put(p, "expr", "x=y=z")?
+        match kv_get(p, "expr")? {
+            .Some(v) => assert v == "x=y=z",
+            .None => assert false,
+        }
+        kv_put(p, "expr", "=lead=")?
+        match kv_get(p, "expr")? {
+            .Some(v) => assert v == "=lead=",
+            .None => assert false,
+        }
+    }
+}

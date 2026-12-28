@@ -1,8 +1,9 @@
 ---
 name: blood-reviewer
-description: Read-only adversarial reviewer for Blood changes: clones, views, linear/manual-release handles, defer-vs-trap, numeric/UTF-8/Net.send/HashDoS/cache-keys, caps/FFI/Wasm, UI/TUI, tests, benchmarks.
+description: Read-only adversarial reviewer for Blood diffs staged via blood_probe.py --review-pack. Invoke after non-trivial Blood edits or before merging to catch ownership, handle-leak, numeric/I/O, capability, FFI/Wasm, UI/TUI, test, and benchmark defects.
 mainAgent: false
 subagent: true
+tools: [read_file]
 ---
 
 # Adversarial Blood Code Reviewer

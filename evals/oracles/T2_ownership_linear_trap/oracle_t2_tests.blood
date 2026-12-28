@@ -1,0 +1,31 @@
+namespace t2_ownership_linear_trap
+
+test "tail slice zero alloc" {
+    let big = "a1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g7h8i9j0a1b2c3d4e5f6g7h8i9j0a1b2"
+    let _warm = count_tail_matches(big, 0u64, 'a')
+    let a0 = std.perf.heap_allocs()
+    let got = count_tail_matches(big, 4u64, 'a')
+    let a1 = std.perf.heap_allocs()
+    assert got == 3u64
+    assert a1 == a0
+}
+
+test "linear lease option" {
+    assert take_lease_id(move .Some(Lease { id: 17u64 }), 99u64) == 17u64
+    assert take_lease_id(move .None, 99u64) == 99u64
+}
+
+test "purity last item" {
+    let xs: [str; 3] = ["alpha", "beta", "gamma"]
+    assert last_item_reused(xs) == "gamma"
+    let empty: [str; 0] = []
+    assert last_item_reused(empty) == ""
+}
+
+test "clamp signed to unsigned" {
+    assert clamp_i8_to_u64(-1i8) == 0u64
+    assert clamp_i8_to_u64(-128i8) == 0u64
+    assert clamp_i8_to_u64(0i8) == 0u64
+    assert clamp_i8_to_u64(42i8) == 42u64
+    assert clamp_i8_to_u64(127i8) == 127u64
+}

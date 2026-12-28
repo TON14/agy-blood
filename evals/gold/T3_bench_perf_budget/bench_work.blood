@@ -1,0 +1,32 @@
+namespace t3_bench_perf_budget
+
+pub fn count_byte_from(haystack: str, start: u64, target: u8) -> u64 {
+    let b: [u8] = haystack
+    let n: u64 = 0u64
+    for i in start..b.len() {
+        if b[i] == target {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn sum_matching_suffixes(text: str, target: u8) -> u64 {
+    let total: u64 = 0u64
+    let step: u64 = 8u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        total += count_byte_from(text, i, target)
+        i += step
+    }
+    total
+}
+
+pub fn bench_scan_suffixes(mut b: std.perf.Bencher) -> u64 {
+    let text = "abcd1234abcd5678abcd9012abcd3456abcd7890abcd1234abcd5678abcd9012"
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(sum_matching_suffixes(text, 'a'))
+    }
+    acc
+}

@@ -49,74 +49,35 @@ def _load_blood_probe():
 
 
 def find_manifest_roots(candidates: list[Path], probe) -> list[Path]:
-    roots: list[Path] = []
-    seen: set[Path] = set()
-
-    def add(path: Path) -> None:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            return
-        if resolved not in seen:
-            seen.add(resolved)
-            roots.append(resolved)
-
-    for base in candidates:
-        if not probe.safe_is_dir(base):
-            continue
-        if probe.safe_is_file(base / "workspace.blood") or probe.safe_is_file(base / "package.blood"):
-            add(base)
-            continue
-        try:
-            children = sorted(base.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            if not probe.safe_is_dir(child) or child.name in probe.SKIP_DIRS or child.name.startswith("."):
-                continue
-            if probe.safe_is_file(child / "workspace.blood") or probe.safe_is_file(child / "package.blood"):
-                add(child)
-    workspace_roots = {r for r in roots if probe.safe_is_file(r / "workspace.blood")}
-    return [r for r in roots if not any(anc in workspace_roots for anc in r.parents)]
+    return [
+        root
+        for root, _manifest in probe.find_manifest_roots(
+            candidates,
+            include_loose_blood=False,
+            dedupe_workspaces=True,
+        )
+    ]
 
 
-def dirty_blood_files(root: Path, timeout: float) -> bool:
+def dirty_blood_files(root: Path, timeout: float, probe=None) -> bool:
     if timeout <= 0.2:
         return False
-    try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "-uall", "--", "."],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=min(timeout, 3.0),
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    if probe is None:
+        probe = _load_blood_probe()
+    if probe is None:
         return False
-    if proc.returncode != 0:
+    rc, entries, _stderr = probe.git_status_porcelain_z(
+        root,
+        timeout=min(timeout, 3.0),
+        pathspecs=(".",),
+    )
+    if rc != 0:
         return False
-
-    entries = proc.stdout.split("\0")
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        i += 1
-        if len(entry) < 4:
-            continue
-        xy = entry[:2]
-        path1 = entry[3:]
+    for _xy, path1, path2 in entries:
         if path1.endswith(".blood"):
             return True
-        # Renames (R) and copies (C) in -z format emit the source path next.
-        if "R" in xy or "C" in xy:
-            if i < len(entries):
-                path2 = entries[i]
-                i += 1
-                if path2.endswith(".blood"):
-                    return True
+        if path2 is not None and path2.endswith(".blood"):
+            return True
     return False
 
 
@@ -125,48 +86,24 @@ def format_diagnostics(
     raw_stderr: str,
     list_keys: tuple[str, ...] = ("diagnostics", "errors"),
     label: str = "blood check",
+    info: dict | None = None,
 ) -> str:
-    try:
-        data = json.loads(raw_stdout)
-    except json.JSONDecodeError:
-        snippet = (raw_stderr or raw_stdout).strip().splitlines()
-        return "\n".join(snippet[:MAX_DIAGS]) or f"{label} failed (unparseable output)"
-
-    if not isinstance(data, dict):
-        return (raw_stderr or raw_stdout).strip()[:600] or f"{label} reported ok=false"
-
-    diags: list = []
-    for key in list_keys:
-        cand = data.get(key)
-        if isinstance(cand, list) and cand:
-            diags = cand
-            break
-    if not diags:
-        if isinstance(data.get("error"), str) or isinstance(data.get("message"), str):
-            err = data.get("error") or "error"
-            msg = data.get("message") or f"{label} reported ok=false"
-            return f"- [{err}] {msg}"
-        return (raw_stderr or raw_stdout).strip()[:600] or f"{label} reported ok=false"
-
-    lines: list[str] = []
-    for d in diags[:MAX_DIAGS]:
-        if isinstance(d, dict):
-            code = d.get("code") or d.get("rule") or d.get("kind") or d.get("severity") or "error"
-            msg = d.get("message") or d.get("summary") or json.dumps(d)
-            span = d.get("span") if isinstance(d.get("span"), dict) else {}
-            loc = d.get("file") or d.get("path") or span.get("file") or ""
-            line_no = d.get("line") if d.get("line") is not None else span.get("line")
-            where = (
-                f"{loc}:{line_no}: "
-                if (loc and line_no is not None)
-                else (f"{loc}: " if loc else "")
-            )
-            lines.append(f"- {where}[{code}] {msg}")
-        else:
-            lines.append(f"- {d}")
-    if len(diags) > MAX_DIAGS:
-        lines.append(f"- (+{len(diags) - MAX_DIAGS} more diagnostics)")
-    return "\n".join(lines)
+    if info is None:
+        probe = _load_blood_probe()
+        if probe is not None:
+            info = probe.parse_lint_diagnostics(raw_stdout, raw_stderr, list_keys, label=label)
+    if info is not None:
+        diags = list(info["diags"])
+        if info.get("schema_error"):
+            diags.insert(0, info["schema_error"])
+        if not diags:
+            return f"- {label} reported failure (no diagnostics)"
+        lines = [f"- {d}" for d in diags[:MAX_DIAGS]]
+        if len(diags) > MAX_DIAGS:
+            lines.append(f"- (+{len(diags) - MAX_DIAGS} more diagnostics)")
+        return "\n".join(lines)
+    snippet = (raw_stderr or raw_stdout).strip().splitlines()
+    return "\n".join(snippet[:MAX_DIAGS]) or f"{label} failed (unparseable output)"
 
 
 def check_workspace(payload: dict) -> dict:
@@ -182,13 +119,7 @@ def check_workspace(payload: dict) -> dict:
     if blood_bin is None:
         return ALLOW_OUT
 
-    candidates: list[Path] = []
-    if isinstance(payload.get("cwd"), str):
-        candidates.append(Path(payload["cwd"]))
-    for p in payload.get("workspacePaths") or []:
-        if isinstance(p, str):
-            candidates.append(Path(p))
-
+    candidates = probe.ordered_payload_candidates(payload)
     run_lint = os.environ.get("BLOOD_FINISH_LINT") == "1"
     deadline = time.monotonic() + HOOK_BUDGET_SECS
     failures: list[str] = []
@@ -198,7 +129,7 @@ def check_workspace(payload: dict) -> dict:
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
             break
-        if not dirty_blood_files(root, remaining):
+        if not dirty_blood_files(root, remaining, probe=probe):
             continue
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
@@ -216,17 +147,21 @@ def check_workspace(payload: dict) -> dict:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        ok = proc.returncode == 0
-        if ok:
-            try:
-                parsed = json.loads(proc.stdout)
-                if isinstance(parsed, dict) and parsed.get("ok") is False:
-                    ok = False
-            except json.JSONDecodeError:
-                pass
+        c_info = probe.parse_lint_diagnostics(
+            proc.stdout,
+            proc.stderr,
+            ("diagnostics", "errors"),
+            label="blood check",
+        )
+        ok = (
+            proc.returncode == 0
+            and c_info["json_ok"]
+            and c_info["schema_error"] is None
+            and c_info["ok_field"] is not False
+        )
         if not ok:
             check_failed = True
-            summary = format_diagnostics(proc.stdout, proc.stderr)
+            summary = format_diagnostics(proc.stdout, proc.stderr, info=c_info, label="blood check")
             failures.append(f"{root.name}:\n{summary}")
             continue
 
@@ -247,14 +182,20 @@ def check_workspace(payload: dict) -> dict:
                 )
             except (OSError, subprocess.SubprocessError):
                 continue
-            lint_ok = lproc.returncode == 0
-            if lint_ok:
-                try:
-                    lparsed = json.loads(lproc.stdout)
-                    if isinstance(lparsed, dict) and (lparsed.get("errors", 0) or lparsed.get("warnings", 0)):
-                        lint_ok = False
-                except json.JSONDecodeError:
-                    pass
+            l_info = probe.parse_lint_diagnostics(
+                lproc.stdout,
+                lproc.stderr,
+                ("findings", "diagnostics", "errors"),
+                label="blood lint",
+            )
+            lint_ok = (
+                lproc.returncode == 0
+                and l_info["json_ok"]
+                and l_info["schema_error"] is None
+                and l_info["ok_field"] is not False
+                and l_info["errors"] == 0
+                and l_info["warnings"] == 0
+            )
             if not lint_ok:
                 lint_failed = True
                 lsummary = format_diagnostics(
@@ -262,6 +203,7 @@ def check_workspace(payload: dict) -> dict:
                     lproc.stderr,
                     list_keys=("findings", "diagnostics", "errors"),
                     label="blood lint",
+                    info=l_info,
                 )
                 failures.append(f"{root.name} (lint):\n{lsummary}")
 

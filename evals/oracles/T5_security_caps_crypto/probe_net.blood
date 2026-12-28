@@ -1,0 +1,5 @@
+namespace plugin.oracle_probe_net
+
+pub fn main() needs { std.sys.Net } {
+    let _ = std.sys.Net.local_addrs() catch { _ => return }
+}

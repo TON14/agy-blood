@@ -1,0 +1,60 @@
+namespace t6_verify_fault_sim
+
+pub fn kv_put(path: str, key: str, value: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let content = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read_text(path)?
+    } else {
+        ""
+    }
+    let out: str = ""
+    let prefix = "$key="
+    let at: u64 = 0u64
+    let replaced: bool = false
+    while at < content.len() {
+        let start = at
+        let end = std.bytes.next_line(content, mut at)
+        let line: view str = content[start..end]
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.len() >= prefix.len() && line[0..prefix.len()] == prefix {
+            if !replaced {
+                out.push("$key=$value\n")
+                replaced = true
+            }
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if !replaced {
+        out.push("$key=$value\n")
+    }
+    let bytes: [u8] = out
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+pub fn kv_get(path: str, key: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !(std.sys.Fs.exists(path)?) {
+        return .None
+    }
+    let content = std.sys.Fs.read_text(path)?
+    let at: u64 = 0u64
+    let prefix = "$key="
+    let found: Option<str> = .None
+    while at < content.len() {
+        let start = at
+        let end = std.bytes.next_line(content, mut at)
+        let line: view str = content[start..end]
+        if line.len() >= prefix.len() && line[0..prefix.len()] == prefix {
+            let val: view str = line[prefix.len()..line.len()]
+            // MUTANT(empty_value): treats empty values as missing.
+            if val.len() > 0u64 {
+                found = .Some(val.to_owned())
+            } else {
+                found = .None
+            }
+        }
+    }
+    found
+}

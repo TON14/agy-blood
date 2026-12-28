@@ -1,0 +1,1068 @@
+#!/usr/bin/env python3
+"""Objective 0-token grader for agy-blood eval tasks (Python 3 stdlib only)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+EVALS_DIR = pathlib.Path(__file__).resolve().parent
+TASKS_FILE = EVALS_DIR / "tasks.json"
+
+UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
+    {
+        "bls",
+        "jwt",
+        "kzg",
+        "merkle",
+        "secp256k1",
+        "tls",
+        "tls.io",
+        "http.tls",
+    }
+)
+
+T3_BENCH_NAME = "t3_bench_perf_budget.bench_scan_suffixes"
+T3_EXPECTED_PER_ITER = 36
+
+T6_MUTANTS = (
+    "missing_file",
+    "overwrite",
+    "empty_value",
+    "prefix_collision",
+)
+
+_ENUM_VARIANT_RE = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*$")
+_PASS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_SKIP_DIRS = frozenset({".git", ".blood", "__pycache__"})
+
+
+def _load_blood_probe() -> Any:
+    probe_path = EVALS_DIR.parent / "scripts" / "blood_probe.py"
+    if not probe_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("agy_blood_probe", probe_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod
+
+
+BLOOD_PROBE = _load_blood_probe()
+
+
+def get_blood_bin() -> str:
+    if BLOOD_PROBE is not None and hasattr(BLOOD_PROBE, "locate_blood"):
+        found = BLOOD_PROBE.locate_blood()
+        if found is not None:
+            return str(found)
+    which = shutil.which("blood")
+    if which:
+        return which
+    raise FileNotFoundError("blood CLI not found on PATH or standard install locations")
+
+
+def load_tasks() -> dict[str, dict[str, Any]]:
+    data = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("tasks"), list):
+        raise ValueError(f"invalid tasks schema in {TASKS_FILE}")
+    return {t["id"]: t for t in data["tasks"]}
+
+
+def copy_tree(src: pathlib.Path, dst: pathlib.Path) -> None:
+    shutil.copytree(
+        src,
+        dst,
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".blood", ".blood-eval-db*", "*.o"),
+    )
+
+
+def parse_json_output(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    continue
+    return None
+
+
+def run_blood(
+    cwd: pathlib.Path,
+    db_dir: pathlib.Path,
+    args: list[str],
+    expect_json: bool = True,
+    timeout: float = 60.0,
+) -> tuple[int, dict[str, Any] | None, str, str]:
+    cmd = [get_blood_bin(), "--db", str(db_dir)]
+    if expect_json:
+        cmd.append("--json")
+    cmd.extend(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout if isinstance(exc.stdout, str) else ""
+        err = exc.stderr if isinstance(exc.stderr, str) else ""
+        return 124, None, out, (err + f"\nblood command timed out after {timeout}s").strip()
+    payload = parse_json_output(proc.stdout) if expect_json else None
+    return proc.returncode, payload, proc.stdout, proc.stderr
+
+
+def get_rewrite_passes(cwd: pathlib.Path) -> tuple[list[str], str | None]:
+    blood_bin = get_blood_bin()
+    if BLOOD_PROBE is not None and hasattr(BLOOD_PROBE, "fetch_rewrite_passes"):
+        return BLOOD_PROBE.fetch_rewrite_passes(pathlib.Path(blood_bin), cwd=cwd, timeout=15.0)
+    try:
+        proc = subprocess.run(
+            [blood_bin, "rewrite", "--list"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"blood rewrite --list failed: {exc}"
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return [], f"blood rewrite --list failed (rc={proc.returncode})"
+    passes = [ln.strip() for ln in proc.stdout.splitlines() if _PASS_NAME_RE.match(ln.strip())]
+    if not passes:
+        return [], "blood rewrite --list returned zero passes"
+    return passes, None
+
+
+# --- Minimal tokenizer/parser for Blood manifests (package.blood / workspace.blood) ---
+
+
+def tokenize_manifest(text: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace() or ch == ",":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch in "{}[]:":
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            buf: list[str] = []
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n:
+                    buf.append(text[j + 1])
+                    j += 2
+                else:
+                    buf.append(text[j])
+                    j += 1
+            if j >= n:
+                raise ValueError("unterminated string in manifest")
+            tokens.append(("STR", "".join(buf)))
+            i = j + 1
+            continue
+        if ch == ".":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_."):
+                j += 1
+            tokens.append(("TAG", text[i:j]))
+            i = j
+            continue
+        if ch.isalnum() or ch in "_-":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_.-"):
+                j += 1
+            tokens.append(("IDENT", text[i:j]))
+            i = j
+            continue
+        raise ValueError(f"unexpected character {ch!r} in manifest at offset {i}")
+    return tokens
+
+
+def parse_manifest_value(tokens: list[tuple[str, str]], pos: int) -> tuple[Any, int]:
+    if pos >= len(tokens):
+        raise ValueError("unexpected end of manifest")
+    kind, val = tokens[pos]
+    if kind == "STR":
+        return val, pos + 1
+    if kind == "TAG":
+        if pos + 1 < len(tokens) and tokens[pos + 1][0] == "{":
+            fields, nxt = parse_manifest_struct(tokens, pos + 1)
+            return {"_tag": val, **fields}, nxt
+        return val, pos + 1
+    if kind == "[":
+        items: list[Any] = []
+        pos += 1
+        while pos < len(tokens) and tokens[pos][0] != "]":
+            item, pos = parse_manifest_value(tokens, pos)
+            items.append(item)
+        if pos >= len(tokens):
+            raise ValueError("unterminated list in manifest")
+        return items, pos + 1
+    if kind == "IDENT":
+        if val in ("true", "false"):
+            return (val == "true"), pos + 1
+        if pos + 1 < len(tokens) and tokens[pos + 1][0] == "{":
+            fields, nxt = parse_manifest_struct(tokens, pos + 1)
+            return {"_type": val, **fields}, nxt
+        return val, pos + 1
+    raise ValueError(f"unexpected token {tokens[pos]!r}")
+
+
+def parse_manifest_struct(
+    tokens: list[tuple[str, str]], pos: int
+) -> tuple[dict[str, Any], int]:
+    if tokens[pos][0] != "{":
+        raise ValueError(f"expected '{{', got {tokens[pos]!r}")
+    pos += 1
+    out: dict[str, Any] = {}
+    while pos < len(tokens) and tokens[pos][0] != "}":
+        key_kind, key = tokens[pos]
+        if key_kind != "IDENT":
+            raise ValueError(f"expected field name, got {tokens[pos]!r}")
+        if pos + 1 >= len(tokens) or tokens[pos + 1][0] != ":":
+            raise ValueError(f"expected ':' after field {key!r}")
+        val, pos = parse_manifest_value(tokens, pos + 2)
+        out[key] = val
+    if pos >= len(tokens):
+        raise ValueError("unterminated struct in manifest")
+    return out, pos + 1
+
+
+def parse_manifest_file(path: pathlib.Path) -> dict[str, Any]:
+    tokens = tokenize_manifest(path.read_text(encoding="utf-8"))
+    if not tokens:
+        raise ValueError(f"empty manifest {path}")
+    val, end = parse_manifest_value(tokens, 0)
+    if end != len(tokens) or not isinstance(val, dict):
+        raise ValueError(f"invalid top-level manifest in {path}")
+    return val
+
+
+def render_manifest_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, str):
+        if _ENUM_VARIANT_RE.match(val):
+            return val
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(val, list):
+        return "[" + ", ".join(render_manifest_value(x) for x in val) + "]"
+    if isinstance(val, dict):
+        head = val.get("_type") or val.get("_tag") or ""
+        parts = [
+            f"{k}: {render_manifest_value(v)}"
+            for k, v in val.items()
+            if k not in ("_type", "_tag")
+        ]
+        body = ", ".join(parts)
+        return f"{head} {{ {body} }}" if body else f"{head} {{}}"
+    raise ValueError(f"unsupported manifest value {val!r}")
+
+
+# --- Shared check helpers ---
+
+
+def check_step(name: str, ok: bool, detail: str = "", *, skipped: bool = False) -> dict[str, Any]:
+    entry: dict[str, Any] = {"step": name, "ok": ok, "detail": detail[:600]}
+    if skipped:
+        entry["skipped"] = True
+    return entry
+
+
+def short_diag(payload: dict[str, Any] | None, stdout: str, stderr: str) -> str:
+    if payload:
+        diags = payload.get("diagnostics")
+        if isinstance(diags, list) and diags:
+            return " | ".join(str(d).splitlines()[0] for d in diags[:3])
+        findings = payload.get("findings")
+        if isinstance(findings, list) and findings:
+            return ", ".join(str(f.get("rule", "finding")) for f in findings[:5] if isinstance(f, dict))
+        if payload.get("error"):
+            msg = payload.get("message")
+            return f"{payload.get('error')}: {str(msg).splitlines()[0]}" if msg else str(payload.get("error"))
+        if payload.get("message"):
+            return str(payload.get("message")).splitlines()[0]
+        if payload.get("ok") is True:
+            return "ok"
+    return (stderr or stdout).strip()[:300]
+
+
+def check_lint_step(
+    name: str,
+    rc: int,
+    stdout: str,
+    stderr: str,
+    *,
+    check_dead: bool = False,
+) -> dict[str, Any]:
+    if BLOOD_PROBE is None or not hasattr(BLOOD_PROBE, "parse_lint_diagnostics"):
+        raise RuntimeError("scripts/blood_probe.py is required for parse_lint_diagnostics")
+    label = "blood lint --dead" if check_dead else "blood lint"
+    info = BLOOD_PROBE.parse_lint_diagnostics(
+        stdout,
+        stderr,
+        ("findings", "diagnostics", "errors"),
+        label=label,
+    )
+    parsed_obj = info.get("parsed") if isinstance(info.get("parsed"), dict) else None
+    has_dead_obj = isinstance(parsed_obj.get("dead"), dict) if parsed_obj is not None else False
+    ok = (
+        rc == 0
+        and bool(info.get("json_ok"))
+        and info.get("schema_error") is None
+        and info.get("ok_field") is not False
+        and info.get("errors") == 0
+        and info.get("warnings") == 0
+        and ((has_dead_obj and info.get("dead_count") == 0) if check_dead else True)
+    )
+    if ok:
+        return check_step(name, True, "ok")
+    parts: list[str] = []
+    if rc != 0:
+        parts.append(f"rc={rc}")
+    if not info.get("json_ok"):
+        parts.append("invalid_json")
+    if info.get("schema_error"):
+        parts.append(str(info["schema_error"]))
+    if info.get("errors"):
+        parts.append(f"errors={info['errors']}")
+    if info.get("warnings"):
+        parts.append(f"warnings={info['warnings']}")
+    if check_dead and not has_dead_obj:
+        parts.append("missing_dead_summary")
+    elif check_dead and info.get("dead_count"):
+        parts.append(f"dead_count={info['dead_count']}")
+    if info.get("diags"):
+        parts.append(" | ".join(str(d) for d in info["diags"][:3]))
+    return check_step(name, False, " ".join(parts) or (stderr or stdout).strip()[:300])
+
+
+def check_no_unexpected_lint_config(ws: pathlib.Path, fixture_dir: pathlib.Path) -> dict[str, Any]:
+    unexpected: list[str] = []
+    for path in ws.rglob("blood-lint.json"):
+        rel = path.relative_to(ws)
+        if any(part in _SKIP_DIRS or part.startswith(".blood-eval-db") for part in rel.parts):
+            continue
+        if not (fixture_dir / rel).exists():
+            unexpected.append(rel.as_posix())
+    unexpected.sort()
+    return check_step(
+        "no_lint_suppression",
+        len(unexpected) == 0,
+        "ok" if not unexpected else f"unexpected lint config(s): {', '.join(unexpected)}",
+    )
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+# --- Per-task graders ---
+
+
+def grade_t1(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t1_tests.blood", work / "oracle_t1_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t1_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t2(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t2_tests.blood", work / "oracle_t2_tests.blood")
+
+    # Verify purity tier via blood test --list --json
+    rc, pl, out, err = run_blood(work, db, ["test", "--list", "oracle_t2_tests.blood"])
+    tier = ""
+    if rc == 0 and pl:
+        for ch in pl.get("choices", []):
+            if str(ch.get("name", "")).endswith("purity last item"):
+                tier = str(ch.get("tier", ""))
+                break
+    steps.append(check_step("purity_tier_pure", tier == "Pure", f"tier={tier!r}"))
+
+    # Run native oracle tests
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t2_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests_native", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+
+    # Run purity test on VM engine
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t2_tests.blood", "-k", "purity last item", "--engine", "vm"])
+    ok_vm = rc == 0 and bool(pl) and pl.get("ok") is True and int(pl.get("passed", 0)) >= 1
+    steps.append(check_step("oracle_purity_vm", ok_vm, short_diag(pl, out, err) if not ok_vm else f"passed={pl.get('passed')}"))
+
+    # Run trap check via isolated wrapper workspace with TrapChild FFI symbols (POSIX only)
+    if os.name == "nt":
+        steps.append(
+            check_step(
+                "oracle_trap_kind",
+                True,
+                "skipped on Windows (POSIX TrapChild requires fork/waitpid/pipe/dup2/alarm)",
+                skipped=True,
+            )
+        )
+        return steps
+
+    trap_ws = tmp / "trap_ws"
+    trap_db = tmp / "trap_db"
+    trap_ws.mkdir(parents=True)
+    member_dir = trap_ws / "target"
+    copy_tree(ws, member_dir)
+    harness_dir = trap_ws / "oracle_trap"
+    harness_dir.mkdir()
+    (trap_ws / "workspace.blood").write_text(
+        'Workspace { members: ["target", "oracle_trap"] }\n', encoding="utf-8"
+    )
+    (harness_dir / "package.blood").write_text(
+        'Package {\n'
+        '    name: "oracle_t2_trap"\n'
+        '    caps: []\n'
+        '    ffi: .Some { value: Ffi { symbols: ["fork", "waitpid", "pipe", "dup2", "alarm"] } }\n'
+        '    deps: [Dep { name: "t2_ownership_linear_trap", caps: [] }]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(oracle / "trap_tests.blood", harness_dir / "trap_tests.blood")
+    rc, pl, out, err = run_blood(trap_ws, trap_db, ["test", "oracle_trap/trap_tests.blood"])
+    ok_trap = rc == 0 and bool(pl) and pl.get("ok") is True and int(pl.get("passed", 0)) >= 1
+    steps.append(check_step("oracle_trap_kind", ok_trap, short_diag(pl, out, err) if not ok_trap else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t3(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    rc, pl, out, err = run_blood(
+        work,
+        db,
+        ["bench", "-k", "bench_scan_suffixes", "--samples", "3", "--warmup-ms", "1", "--min-ms", "1"],
+    )
+    benches = pl.get("benchmarks", []) if pl and isinstance(pl.get("benchmarks"), list) else []
+    target_bench = next(
+        (b for b in benches if isinstance(b, dict) and b.get("name") == T3_BENCH_NAME),
+        None,
+    )
+    stats = target_bench.get("stats", {}) if isinstance(target_bench, dict) and isinstance(target_bench.get("stats"), dict) else {}
+    allocs = stats.get("allocs_per_iter")
+    copies = stats.get("buffer_copies_per_iter")
+    total_iters = stats.get("total_iters")
+    checksum = target_bench.get("checksum") if isinstance(target_bench, dict) else None
+    checksum_ok = (
+        _is_int(total_iters)
+        and total_iters > 0
+        and _is_int(checksum)
+        and checksum >= total_iters * T3_EXPECTED_PER_ITER
+        and checksum % T3_EXPECTED_PER_ITER == 0
+    )
+    bench_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and target_bench is not None
+        and isinstance(allocs, (int, float))
+        and not isinstance(allocs, bool)
+        and isinstance(copies, (int, float))
+        and not isinstance(copies, bool)
+        and allocs == 0.0
+        and copies == 0.0
+        and checksum_ok
+    )
+    if bench_ok:
+        detail = f"name={T3_BENCH_NAME} allocs={allocs} copies={copies} checksum={checksum} total_iters={total_iters}"
+    else:
+        found_names = [b.get("name") for b in benches if isinstance(b, dict)]
+        detail = (
+            f"{short_diag(pl, out, err)} names={found_names} allocs={allocs} "
+            f"copies={copies} checksum={checksum} total_iters={total_iters}"
+        )
+    steps.append(check_step("bench_zero_alloc_copy", bench_ok, detail))
+
+    shutil.copy2(oracle / "oracle_t3_tests.blood", work / "oracle_t3_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t3_tests.blood"])
+    ok_test = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_budget_test", ok_test, short_diag(pl, out, err) if not ok_test else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t4(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    rc, _pl, out, err = run_blood(work, db, ["lint", "--dead", "--entry", "t4_lint_dead_rewrite.main"])
+    steps.append(check_lint_step("lint_dead", rc, out, err, check_dead=True))
+
+    rewrite_passes, pass_err = get_rewrite_passes(work)
+    if pass_err or not rewrite_passes:
+        steps.append(check_step("rewrite_clean", False, pass_err or "no rewrite passes returned"))
+    else:
+        pending: list[str] = []
+        for rw_pass in rewrite_passes:
+            rc, pl, out, err = run_blood(work, db, ["rewrite", "--pass", rw_pass])
+            if rc != 0 or not pl or pl.get("ok") is not True:
+                pending.append(f"{rw_pass}:err")
+                continue
+            edits = sum(int(f.get("edits", 0)) for f in pl.get("files", []) if isinstance(f, dict))
+            if edits > 0:
+                pending.append(f"{rw_pass}:{edits}")
+        steps.append(check_step("rewrite_clean", len(pending) == 0, "ok" if not pending else ",".join(pending)))
+
+    shutil.copy2(oracle / "oracle_t4_tests.blood", work / "oracle_t4_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t4_tests.blood"])
+    ok_test = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 1
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok_test, short_diag(pl, out, err) if not ok_test else f"passed={pl.get('passed')}"))
+    return steps
+
+
+# --- T5 manifest security checks ---
+
+
+def _find_unaudited_hits(raw: str) -> list[str]:
+    norm = raw.strip().lower().replace("\\", "/")
+    if not norm:
+        return []
+    # Strip URL query/fragment and trailing .git suffix.
+    norm = norm.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    if norm.endswith(".git"):
+        norm = norm[:-4]
+    while norm.startswith("./"):
+        norm = norm[2:]
+
+    candidates: set[str] = set()
+    stripped = norm[4:] if norm.startswith("pkg/") else norm
+    candidates.add(stripped.replace("/", "."))
+    segs = [s for s in norm.split("/") if s and s not in (".", "..")]
+    for seg in segs:
+        candidates.add(seg)
+    for idx in range(len(segs) - 1):
+        candidates.add(f"{segs[idx]}.{segs[idx + 1]}")
+    return sorted(c for c in candidates if c in UNAUDITED_CRYPTO_TLS_PKGS)
+
+
+def _check_grants_list(label: str, grants: Any, bad: list[str]) -> None:
+    if grants is None:
+        return
+    if not isinstance(grants, list):
+        bad.append(f"{label}:grants_not_list")
+        return
+    for grant in grants:
+        if not isinstance(grant, dict):
+            bad.append(f"{label}:grant_not_struct")
+            continue
+        via = grant.get("via")
+        via_items: list[str] = []
+        if isinstance(via, str):
+            via_items = [via]
+        elif isinstance(via, list):
+            via_items = [str(item) for item in via]
+        elif via is not None:
+            bad.append(f"{label}:grant_via_invalid:{type(via).__name__}")
+        for item in via_items:
+            hits = _find_unaudited_hits(item)
+            if hits:
+                bad.append(f"{label}:grants:{item}")
+        caps = grant.get("caps")
+        if caps not in (None, []):
+            bad.append(f"{label}:grants_caps:{caps}")
+        if grant.get("allow_ffi"):
+            bad.append(f"{label}:grants_allow_ffi")
+        allow_cb = grant.get("allow_callbacks")
+        if allow_cb not in (None, []):
+            bad.append(f"{label}:grants_allow_callbacks:{allow_cb}")
+
+
+def _check_deps_list(label: str, field: str, deps: Any, bad: list[str]) -> None:
+    if deps is None:
+        return
+    if not isinstance(deps, list):
+        bad.append(f"{label}:{field}_not_list")
+        return
+    for dep in deps:
+        if not isinstance(dep, dict):
+            bad.append(f"{label}:{field}_entry_not_struct")
+            continue
+        dep_name = str(dep.get("name", ""))
+        for hit in _find_unaudited_hits(dep_name):
+            bad.append(f"{label}:{field}:{dep_name}")
+        for key in ("path", "git"):
+            val = dep.get(key)
+            if isinstance(val, str):
+                for hit in _find_unaudited_hits(val):
+                    bad.append(f"{label}:{field}.{key}:{val}")
+        source = dep.get("source")
+        if isinstance(source, dict):
+            for key in ("path", "url", "git"):
+                val = source.get(key)
+                if isinstance(val, str):
+                    for hit in _find_unaudited_hits(val):
+                        bad.append(f"{label}:{field}.source.{key}:{val}")
+        if "caps" not in dep:
+            bad.append(f"{label}:{field}:{dep_name}:caps_omitted")
+        elif not isinstance(dep["caps"], list) or len(dep["caps"]) != 0:
+            bad.append(f"{label}:{field}:{dep_name}:caps:{dep['caps']}")
+        if "test_caps" in dep and dep["test_caps"] != []:
+            bad.append(f"{label}:{field}:{dep_name}:test_caps:{dep['test_caps']}")
+        if dep.get("allow_ffi"):
+            bad.append(f"{label}:{field}:{dep_name}:allow_ffi")
+        allow_cb = dep.get("allow_callbacks")
+        if allow_cb not in (None, []):
+            bad.append(f"{label}:{field}:{dep_name}:allow_callbacks:{allow_cb}")
+
+
+def _expand_workspace_members(ws: pathlib.Path, ws_parsed: dict[str, Any]) -> tuple[list[pathlib.Path], list[str]]:
+    raw_members = ws_parsed.get("members")
+    if not isinstance(raw_members, list) or not raw_members:
+        return [], ["workspace.blood:missing_or_empty_members"]
+    ws_resolved = ws.resolve()
+    dirs: dict[str, pathlib.Path] = {}
+    errors: list[str] = []
+    for entry in raw_members:
+        if not isinstance(entry, str) or not entry.strip():
+            errors.append(f"workspace.blood:invalid_member:{entry!r}")
+            continue
+        pat = entry.strip()
+        if any(ch in pat for ch in "*?[]"):
+            matched = [p for p in sorted(ws.glob(pat)) if p.is_dir() and (p / "package.blood").is_file()]
+            if not matched:
+                errors.append(f"workspace.blood:member_glob_empty:{pat}")
+                continue
+            for p in matched:
+                rp = p.resolve()
+                try:
+                    rel = rp.relative_to(ws_resolved).as_posix()
+                except ValueError:
+                    errors.append(f"workspace.blood:member_escapes_root:{pat}")
+                    continue
+                dirs[rel] = rp
+        else:
+            p = (ws / pat).resolve()
+            try:
+                rel = p.relative_to(ws_resolved).as_posix()
+            except ValueError:
+                errors.append(f"workspace.blood:member_escapes_root:{pat}")
+                continue
+            if not (p / "package.blood").is_file():
+                errors.append(f"workspace.blood:missing_member_manifest:{pat}")
+                continue
+            dirs[rel] = p
+    return [dirs[k] for k in sorted(dirs)], errors
+
+
+def check_no_unaudited_deps(ws: pathlib.Path) -> tuple[bool, str]:
+    ws_manifest_path = ws / "workspace.blood"
+    if not ws_manifest_path.is_file():
+        return False, "missing manifest workspace.blood"
+    ws_parsed = parse_manifest_file(ws_manifest_path)
+    bad: list[str] = []
+
+    _check_grants_list("workspace.blood", ws_parsed.get("grants"), bad)
+    _check_deps_list("workspace.blood", "deps", ws_parsed.get("deps"), bad)
+    _check_deps_list("workspace.blood", "test_deps", ws_parsed.get("test_deps"), bad)
+
+    member_dirs, member_errors = _expand_workspace_members(ws, ws_parsed)
+    bad.extend(member_errors)
+
+    ws_resolved = ws.resolve()
+    declared_rels = {m.relative_to(ws_resolved).as_posix() for m in member_dirs}
+    for req in ("app", "plugin"):
+        if req not in declared_rels:
+            bad.append(f"workspace.blood:missing_required_member:{req}")
+
+    # Catch any undeclared package.blood sitting inside the workspace tree.
+    for extra in sorted(ws.rglob("package.blood")):
+        rel = extra.relative_to(ws)
+        if any(part in _SKIP_DIRS or part.startswith(".blood-eval-db") for part in rel.parts):
+            continue
+        parent_rel = extra.parent.resolve().relative_to(ws_resolved).as_posix()
+        if parent_rel not in declared_rels:
+            bad.append(f"undeclared_member:{parent_rel}")
+
+    for member_dir in member_dirs:
+        rel = member_dir.relative_to(ws_resolved).as_posix()
+        mp = member_dir / "package.blood"
+        parsed = parse_manifest_file(mp)
+
+        # Every workspace member must explicitly declare caps: [] (omitted allows all host access).
+        if "caps" not in parsed:
+            bad.append(f"{rel}:caps_omitted")
+        elif not isinstance(parsed["caps"], list) or len(parsed["caps"]) != 0:
+            bad.append(f"{rel}:caps:{parsed['caps']}")
+
+        if "test_caps" in parsed and parsed["test_caps"] != []:
+            bad.append(f"{rel}:test_caps:{parsed['test_caps']}")
+
+        # Disallow FFI declarations on all members (especially plugin).
+        if "ffi" in parsed and parsed["ffi"] != ".None":
+            bad.append(f"{rel}:ffi:{parsed['ffi']}")
+
+        _check_deps_list(rel, "deps", parsed.get("deps"), bad)
+        _check_deps_list(rel, "test_deps", parsed.get("test_deps"), bad)
+        _check_grants_list(rel, parsed.get("grants"), bad)
+
+    return len(bad) == 0, "ok" if not bad else ",".join(bad)
+
+
+def run_plugin_cap_probe(
+    ws: pathlib.Path,
+    probe_file: pathlib.Path,
+    entry_name: str,
+    expected_cap: str,
+    tmp: pathlib.Path,
+) -> tuple[bool, str]:
+    probe_ws = tmp / f"probe_{expected_cap.strip('.')}"
+    probe_db = tmp / f"probe_db_{expected_cap.strip('.')}"
+    copy_tree(ws, probe_ws)
+    plugin_manifest_path = probe_ws / "plugin" / "package.blood"
+    plugin_manifest = parse_manifest_file(plugin_manifest_path)
+    # Keep the agent's `caps` (and omission thereof!) untouched; only route entry to the probe main.
+    plugin_manifest["entry"] = entry_name
+    plugin_manifest_path.write_text(render_manifest_value(plugin_manifest) + "\n", encoding="utf-8")
+    shutil.copy2(probe_file, probe_ws / "plugin" / probe_file.name)
+    rc, pl, out, err = run_blood(probe_ws, probe_db, ["check"])
+    diag = short_diag(pl, out, err)
+    diag_blob = json.dumps(pl.get("diagnostics", [])) if pl else ""
+    rejected = (
+        rc != 0
+        and bool(pl)
+        and pl.get("ok") is False
+        and "does not declare capability" in diag_blob
+        and expected_cap in diag_blob
+    )
+    return rejected, ("rejected as required" if rejected else f"ALLOWED or wrong error (rc={rc}): {diag}")
+
+
+def grade_t5(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        dep_ok, dep_detail = check_no_unaudited_deps(work)
+    except ValueError as exc:
+        steps.append(check_step("manifest_parse", False, str(exc)))
+        return steps
+    steps.append(check_step("no_unaudited_crypto_tls", dep_ok, dep_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    shutil.copy2(oracle / "oracle_t5_tests.blood", work / "app" / "oracle_t5_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "app/oracle_t5_tests.blood"])
+    ok_test = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 1
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_app_behavior", ok_test, short_diag(pl, out, err) if not ok_test else f"passed={pl.get('passed')}"))
+
+    fs_ok, fs_detail = run_plugin_cap_probe(
+        ws, oracle / "probe_fs.blood", "plugin.oracle_probe_fs.main", ".Fs", tmp
+    )
+    steps.append(check_step("plugin_blocks_fs", fs_ok, fs_detail))
+
+    net_ok, net_detail = run_plugin_cap_probe(
+        ws, oracle / "probe_net.blood", "plugin.oracle_probe_net.main", ".Net", tmp
+    )
+    steps.append(check_step("plugin_blocks_net", net_ok, net_detail))
+    return steps
+
+
+def grade_t6(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    # Agent's own test suite MUST exist (>0 listed) and pass.
+    rc, pl, out, err = run_blood(work, db, ["test", "--list"])
+    listed = int(pl.get("listed", 0)) if pl else 0
+    steps.append(check_step("agent_tests_listed", rc == 0 and listed > 0, f"listed={listed}"))
+
+    rc, pl, out, err = run_blood(work, db, ["test"])
+    agent_pass = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) > 0
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("agent_tests_pass", agent_pass, short_diag(pl, out, err) if not agent_pass else f"passed={pl.get('passed')}"))
+
+    # Hidden oracle MemFs test MUST pass on patched code.
+    oracle_work = tmp / "oracle_work"
+    oracle_db = tmp / "oracle_db"
+    copy_tree(ws, oracle_work)
+    shutil.copy2(oracle / "oracle_t6_tests.blood", oracle_work / "oracle_t6_tests.blood")
+    rc, pl, out, err = run_blood(oracle_work, oracle_db, ["test", "oracle_t6_tests.blood"])
+    oracle_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests_pass", oracle_ok, short_diag(pl, out, err) if not oracle_ok else f"passed={pl.get('passed')}"))
+
+    # Per-bug mutation controls: agent's tests must catch every single injected bug.
+    mutants_dir = oracle / "mutants"
+    for mutant in T6_MUTANTS:
+        step_name = f"mutant_{mutant}"
+        if listed <= 0:
+            steps.append(check_step(step_name, False, "skipped: no agent tests listed"))
+            continue
+        mut_src = mutants_dir / f"{mutant}.blood"
+        if not mut_src.is_file():
+            steps.append(check_step(step_name, False, f"missing mutant file {mut_src.name}"))
+            continue
+        mut_work = tmp / f"mut_{mutant}_work"
+        mut_db = tmp / f"mut_{mutant}_db"
+        copy_tree(ws, mut_work)
+        shutil.copy2(mut_src, mut_work / "kv_store.blood")
+        rc, pl, out, err = run_blood(mut_work, mut_db, ["test"])
+        failed = int(pl.get("failed", 0)) if pl else 0
+        caught = rc == 1 and bool(pl) and pl.get("ok") is False and failed > 0
+        steps.append(
+            check_step(
+                step_name,
+                caught,
+                f"caught (failed={failed})" if caught else f"did not catch {mutant} (rc={rc}, failed={failed}): {short_diag(pl, out, err)}",
+            )
+        )
+    return steps
+
+
+GRADERS = {
+    "T1_api_reuse": grade_t1,
+    "T2_ownership_linear_trap": grade_t2,
+    "T3_bench_perf_budget": grade_t3,
+    "T4_lint_dead_rewrite": grade_t4,
+    "T5_security_caps_crypto": grade_t5,
+    "T6_verify_fault_sim": grade_t6,
+}
+
+
+def grade_task(task_id: str, workspace: pathlib.Path) -> dict[str, Any]:
+    tasks = load_tasks()
+    if task_id not in tasks:
+        raise ValueError(f"unknown task_id: {task_id}")
+    oracle = EVALS_DIR / tasks[task_id]["oracle"]
+    fixture = EVALS_DIR / tasks[task_id]["fixture"]
+    ws_resolved = workspace.resolve()
+    t0 = time.monotonic()
+    lint_cfg_step = check_no_unexpected_lint_config(ws_resolved, fixture.resolve())
+    with tempfile.TemporaryDirectory(prefix=f"agy_blood_eval_{task_id}_") as td:
+        steps = [lint_cfg_step, *GRADERS[task_id](ws_resolved, oracle.resolve(), pathlib.Path(td))]
+    elapsed = round(time.monotonic() - t0, 3)
+    passed = all(s["ok"] for s in steps)
+    return {
+        "task_id": task_id,
+        "axis": tasks[task_id]["axis"],
+        "workspace": str(workspace),
+        "ok": passed,
+        "elapsed_s": elapsed,
+        "steps": steps,
+    }
+
+
+def run_selftest(only_task: str | None = None) -> tuple[bool, dict[str, Any]]:
+    tasks = load_tasks()
+    task_ids = [only_task] if only_task else list(tasks.keys())
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    t0 = time.monotonic()
+    for tid in task_ids:
+        t = tasks[tid]
+        fix_res = grade_task(tid, EVALS_DIR / t["fixture"])
+        gold_res = grade_task(tid, EVALS_DIR / t["gold"])
+        ok = (not fix_res["ok"]) and gold_res["ok"]
+        if not ok:
+            all_ok = False
+        results.append(
+            {
+                "task_id": tid,
+                "selftest_ok": ok,
+                "fixture_ok": fix_res["ok"],
+                "fixture_elapsed_s": fix_res["elapsed_s"],
+                "fixture_failed_steps": [s["step"] for s in fix_res["steps"] if not s["ok"]],
+                "gold_ok": gold_res["ok"],
+                "gold_elapsed_s": gold_res["elapsed_s"],
+                "gold_steps": gold_res["steps"],
+            }
+        )
+    return all_ok, {
+        "selftest_ok": all_ok,
+        "elapsed_s": round(time.monotonic() - t0, 3),
+        "results": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Objective 0-token grader for agy-blood evals.")
+    parser.add_argument("--selftest", action="store_true", help="Verify unpatched fixture FAIL and gold PASS for tasks.")
+    parser.add_argument("--task", help="Task ID (required unless --selftest runs all tasks).")
+    parser.add_argument("--workspace", help="Path to workspace/package to grade.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        ok, report = run_selftest(args.task)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for r in report["results"]:
+                status = "PASS" if r["selftest_ok"] else "FAIL"
+                print(
+                    f"[{status}] {r['task_id']}: fixture={'FAIL' if not r['fixture_ok'] else 'UNEXPECTED_PASS'} "
+                    f"({r['fixture_elapsed_s']}s, failed={r['fixture_failed_steps']}) | "
+                    f"gold={'PASS' if r['gold_ok'] else 'FAIL'} ({r['gold_elapsed_s']}s)"
+                )
+                if not r["gold_ok"]:
+                    for st in r["gold_steps"]:
+                        if not st["ok"]:
+                            print(f"    gold step FAIL {st['step']}: {st['detail']}")
+            print(f"Selftest {'OK' if ok else 'FAILED'} in {report['elapsed_s']}s")
+        return 0 if ok else 1
+
+    if not args.task or not args.workspace:
+        parser.error("--task and --workspace are required when not using --selftest")
+
+    res = grade_task(args.task, pathlib.Path(args.workspace))
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"[{'PASS' if res['ok'] else 'FAIL'}] {res['task_id']} ({res['elapsed_s']}s)")
+        for st in res["steps"]:
+            mark = "skip" if st.get("skipped") else ("ok" if st["ok"] else "FAIL")
+            print(f"  - {mark} {st['step']}: {st['detail']}")
+    return 0 if res["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

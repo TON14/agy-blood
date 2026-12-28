@@ -1,0 +1,10 @@
+namespace oracle_t2_trap
+
+test "trap bounds check" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_kind(.BoundsCheck) { =>
+            let xs: [u64; 2] = [10u64, 20u64]
+            let _ = t2_ownership_linear_trap.read_at_checked(xs, 5u64)
+        }
+    }
+}

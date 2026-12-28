@@ -1,11 +1,11 @@
 ---
 name: blood-ffi-wasm
-description: C/Obj-C FFI, extern service, @export, @c_fn, abi.* headers, bind.Pack, cdylib/staticlib/hot-reload dylib, and wasm32 targets in Blood.
+description: Blood C/Obj-C FFI, extern service, @export/@c_fn, abi.* headers, native cdylib/staticlib/hot-reload dylib, and wasm32 targets. Use when interoperating with C, Obj-C, JS, or shaders.
 ---
 
 # Blood FFI, C ABI & WebAssembly
 
-On demand: `blood guide ffi`, `blood guide packages`, or `<blood_probe.py> --search --deep-guides <term>` (path from `blood-session`).
+On demand: `blood guide ffi`, `blood guide packages`, or `blood_probe.py --search --deep-guides <term>`.
 
 ## Allowlist & Imports
 

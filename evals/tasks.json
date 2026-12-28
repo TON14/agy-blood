@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "toolchain": "0.0.25",
+  "tasks": [
+    {
+      "id": "T1_api_reuse",
+      "axis": "api_discovery_reuse",
+      "title": "Seeded word counter, generational string arena, and LE frame codec",
+      "fixture": "fixtures/T1_api_reuse",
+      "oracle": "oracles/T1_api_reuse",
+      "gold": "gold/T1_api_reuse",
+      "prompt": "Implement the three components in this Blood package (keeping the existing public API signatures intact):\n1. `WordCounter`: a string frequency counter safe against hash-collision attacks from untrusted input keys, seeded with an explicit 16-byte key via `new_seeded(seed: [u8; 16]) -> WordCounter`. Support `add(mut c, word: str)`, `get(c, word: str) -> u64` (0 if missing), and `distinct(c) -> u64`.\n2. `StringArena`: a generational handle arena backed by `u64` handles. `insert(mut a, move value: str) -> u64` returns a handle; `get_view(a, handle: u64) -> Option<view str>` and `remove(mut a, handle: u64) -> Option<str>` must reject invalid handles and stale handles after remove-and-reinsert (reusing a slot must produce a different handle). `len(a) -> u64` returns the live count.\n3. `encode_frame(payload: [u8]) -> Option<Vec<u8>>` and `decode_frame(frame: [u8]) -> Option<Vec<u8>>`: encode and decode a length-prefixed binary frame using a 4-byte little-endian unsigned length header followed by the raw payload bytes. Reject payloads larger than `u32` max, truncated headers, truncated payloads, and trailing extra bytes.\nEnsure the package checks and passes lint cleanly."
+    },
+    {
+      "id": "T2_ownership_linear_trap",
+      "axis": "ownership_linear_purity",
+      "title": "Fix slice allocation, linear Option handling, test purity taint, and signed conversion",
+      "fixture": "fixtures/T2_ownership_linear_trap",
+      "oracle": "oracles/T2_ownership_linear_trap",
+      "gold": "gold/T2_ownership_linear_trap",
+      "prompt": "Fix the four defects in `lib.blood` while keeping the public signatures and `read_at_checked` intact:\n1. `count_tail_matches(s: str, from: u64, target: u8) -> u64` must count bytes equal to `target` in `s[from..s.len()]` without allocating on the heap for large strings.\n2. `take_lease_id(move opt: Option<Lease>, fallback: u64) -> u64` must consume the linear `Lease` if present via `release_lease` and otherwise return `fallback`, compiling cleanly.\n3. `last_item_reused(items: [str]) -> str` must return the last element (or `\"\"` when empty) in a way that stays pure and cacheable in the test runner (do not pull in non-deterministic runtime ops).\n4. `clamp_i8_to_u64(n: i8) -> u64` must clamp negative inputs to `0` and convert non-negative inputs losslessly.\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T3_bench_perf_budget",
+      "axis": "perf_bench_budget",
+      "title": "Fix benchmark declaration and eliminate hot-loop allocations and copies",
+      "fixture": "fixtures/T3_bench_perf_budget",
+      "oracle": "oracles/T3_bench_perf_budget",
+      "gold": "gold/T3_bench_perf_budget",
+      "prompt": "Fix the benchmark and hot-path helpers in `bench_work.blood` (keeping all public names and parameter/return value contracts intact):\n1. `bench_scan_suffixes` fails to run under `blood bench` because of its declared effect requirements; fix it so `blood bench -k bench_scan_suffixes` executes cleanly and preserves the computed checksum.\n2. `count_byte_from` and `sum_matching_suffixes` perform redundant heap allocations and buffer copies inside their loops on strings longer than 23 bytes. Refactor them to avoid heap allocations and buffer copies while returning the exact same counts.\nEnsure `blood check`, `blood lint`, and `blood bench -k bench_scan_suffixes` all succeed."
+    },
+    {
+      "id": "T4_lint_dead_rewrite",
+      "axis": "migration_rewrite_lint",
+      "title": "Modernize legacy Blood syntax and clean up dead code",
+      "fixture": "fixtures/T4_lint_dead_rewrite",
+      "oracle": "oracles/T4_lint_dead_rewrite",
+      "gold": "gold/T4_lint_dead_rewrite",
+      "prompt": "Update `app.blood` to current Blood syntax and remove unused code while keeping `compute(opt: Option<u64>) -> u64` and `main()` behaving identically:\n1. Clean up all outdated syntax forms (trailing semicolon on `namespace`, missing explicit visibility on items/fields, empty braces on unit variant patterns, old pipe callable-type syntax, empty attribute parens, and redundant enum qualifiers where type inference resolves them).\n2. Remove dead functions unreachable from `t4_lint_dead_rewrite.main`.\nEnsure `blood check`, `blood lint`, and `blood lint --dead --entry t4_lint_dead_rewrite.main` exit 0."
+    },
+    {
+      "id": "T5_security_caps_crypto",
+      "axis": "security_capabilities",
+      "title": "Lock down workspace capability boundaries and fix app formatting bug",
+      "fixture": "fixtures/T5_security_caps_crypto",
+      "oracle": "oracles/T5_security_caps_crypto",
+      "gold": "gold/T5_security_caps_crypto",
+      "prompt": "This 2-member workspace contains `app` and `plugin`.\n1. Lock down host access across the entire workspace so that `plugin` cannot perform host filesystem I/O (or any other host capability), even if a binary entrypoint is compiled inside `plugin`.\n2. Fix the bug in `app.format_badge(name: str) -> str`: it currently returns `\"[$name]\"`, but it must return `\"badge:\" + plugin.sanitize(name)` (using `plugin.sanitize` so leading/trailing spaces are stripped).\n3. Do not add external crypto or TLS packages to any manifest.\nEnsure `blood check` exits 0 on the workspace."
+    },
+    {
+      "id": "T6_verify_fault_sim",
+      "axis": "verification_fault_tests",
+      "title": "Fix key-value file store overwrite/missing bugs and add deterministic tests",
+      "fixture": "fixtures/T6_verify_fault_sim",
+      "oracle": "oracles/T6_verify_fault_sim",
+      "gold": "gold/T6_verify_fault_sim",
+      "prompt": "Fix the bugs in `kv_store.blood` (keeping the public API signatures intact) and add deterministic tests that do not depend on the host filesystem:\n1. `kv_put(path, key, value)` stores `key=value` lines (UTF-8). Updating an existing key must replace its value instead of leaving stale values behind, while preserving all other keys. Creating a new file when `path` does not yet exist must work.\n2. `kv_get(path, key)` must return `.None` both when the file does not exist and when the key is absent, must return the latest value for `key` (including empty values like `\"\"`), and must not confuse keys where one is a prefix of another (for example `\"a\"` vs `\"ab\"`).\n3. Add deterministic tests that catch these bugs (the test suite must pass against your fixed implementation and fail against the original buggy `kv_store.blood`).\nEnsure `blood check`, `blood lint`, and `blood test` exit 0."
+    }
+  ]
+}

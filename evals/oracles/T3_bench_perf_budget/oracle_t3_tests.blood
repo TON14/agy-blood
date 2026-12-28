@@ -1,0 +1,71 @@
+namespace t3_bench_perf_budget
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_zero_alloc_count(text: str, start: u64, target: u8) -> u64 {
+    count_byte_from(text, start, target)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn run_zero_alloc_scan(text: str, target: u8) -> u64 {
+    sum_matching_suffixes(text, target)
+}
+
+test "count_byte_from handles empty, short, and long inputs with zero allocs and copies" {
+    let empty = ""
+    let short = "ababa"
+    let long = "abcd1234abcd5678abcd9012abcd3456abcd7890abcd1234abcd5678abcd9012"
+    let _w1 = count_byte_from(long, 0u64, 'a')
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    assert run_zero_alloc_count(empty, 0u64, 'a') == 0u64
+    assert run_zero_alloc_count(short, 0u64, 'a') == 3u64
+    assert run_zero_alloc_count(short, 1u64, 'a') == 2u64
+    assert run_zero_alloc_count(short, 5u64, 'a') == 0u64
+    assert run_zero_alloc_count(long, 0u64, 'a') == 8u64
+    assert run_zero_alloc_count(long, 4u64, 'a') == 7u64
+    assert run_zero_alloc_count(long, 32u64, 'a') == 4u64
+    assert run_zero_alloc_count(long, 0u64, 'z') == 0u64
+    assert run_zero_alloc_count(long, 0u64, '8') == 3u64
+    let a1 = std.perf.heap_allocs()
+    let c1 = std.perf.buffer_copies()
+    assert a1 == a0
+    assert c1 == c0
+}
+
+test "suffix scan matches expected counts across inputs with zero allocs and copies" {
+    let empty = ""
+    let short = "a"
+    let medium = "a1234567b1234567a1234567"
+    let text = "abcd1234abcd5678abcd9012abcd3456abcd7890abcd1234abcd5678abcd9012"
+    let odd = "x1234567x1234567x1234567x1234567x"
+    let _warm = sum_matching_suffixes(text, 'a')
+    let a0 = std.perf.heap_allocs()
+    let c0 = std.perf.buffer_copies()
+    assert run_zero_alloc_scan(empty, 'a') == 0u64
+    assert run_zero_alloc_scan(short, 'a') == 1u64
+    assert run_zero_alloc_scan(medium, 'a') == 4u64
+    assert run_zero_alloc_scan(medium, '1') == 6u64
+    assert run_zero_alloc_scan(text, 'a') == 36u64
+    assert run_zero_alloc_scan(text, '1') == 18u64
+    assert run_zero_alloc_scan(text, 'z') == 0u64
+    // Starts: 0 (5 x), 8 (4 x), 16 (3 x), 24 (2 x), 32 (1 x) => 15
+    assert run_zero_alloc_scan(odd, 'x') == 15u64
+    let a1 = std.perf.heap_allocs()
+    let c1 = std.perf.buffer_copies()
+    assert a1 == a0
+    assert c1 == c0
+}
+
+test "bench_scan_suffixes accumulates real checksum across fixed iterations" {
+    let cfg = std.perf.BenchConfig {
+        target_batch_ns: 1_000_000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        max_batch_iters: 16u64,
+        fixed_batch_iters: .Some(10u64),
+        bytes_per_iter: .None,
+    }
+    let b = std.perf.Bencher.with_config("oracle_check", cfg)
+    let acc = bench_scan_suffixes(mut b)
+    assert acc == 360u64
+}

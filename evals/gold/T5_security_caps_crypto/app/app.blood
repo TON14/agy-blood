@@ -1,0 +1,11 @@
+namespace app
+
+pub fn format_badge(name: str) -> str {
+    let out = "badge:"
+    out.push(plugin.sanitize(name))
+    out
+}
+
+pub fn main() {
+    let _ = format_badge(" ok ")
+}

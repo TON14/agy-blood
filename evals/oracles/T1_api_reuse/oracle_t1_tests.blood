@@ -1,0 +1,144 @@
+namespace t1_api_reuse
+
+test "word counter seeded counts and unicode" {
+    let s1: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let s2: [u8; 16] = [99u8, 98u8, 97u8, 96u8, 95u8, 94u8, 93u8, 92u8, 91u8, 90u8, 89u8, 88u8, 87u8, 86u8, 85u8, 84u8]
+    let c1 = WordCounter.new_seeded(s1)
+    let c2 = WordCounter.new_seeded(s2)
+    c1.add("")
+    c1.add("café")
+    c1.add("café")
+    c1.add("alpha")
+    assert c1.get("") == 1u64
+    assert c1.get("café") == 2u64
+    assert c1.get("alpha") == 1u64
+    assert c1.get("missing") == 0u64
+    assert c1.distinct() == 3u64
+    for i in 0u64..150u64 {
+        let w = "key_${i}"
+        c1.add(w)
+        c2.add(w)
+        c2.add(w)
+    }
+    assert c1.distinct() == 153u64
+    assert c2.distinct() == 150u64
+    assert c1.get("key_42") == 1u64
+    assert c2.get("key_42") == 2u64
+}
+
+test "string arena rejects stale and forged generation handles" {
+    let a = StringArena.new()
+    assert a.len() == 0u64
+    assert a.get_view(0u64) is .None
+    assert a.get_view(999999u64) is .None
+    assert a.remove(0u64) is .None
+
+    let live = a.insert(move "anchor")
+    assert a.len() == 1u64
+    // Forge generation/index bit mutations of a live handle and confirm rejection.
+    let f1 = live ^ (1u64 << 32u64)
+    let f2 = live + (1u64 << 32u64)
+    let f3 = live ^ (1u64 << 48u64)
+    let f4 = live ^ 1u64
+    let f5 = live ^ 0xFFFFFFFF00000000u64
+    assert a.get_view(f1) is .None
+    assert a.remove(f1) is .None
+    assert a.get_view(f2) is .None
+    assert a.remove(f2) is .None
+    assert a.get_view(f3) is .None
+    assert a.remove(f3) is .None
+    assert a.get_view(f4) is .None
+    assert a.remove(f4) is .None
+    assert a.get_view(f5) is .None
+    assert a.remove(f5) is .None
+    // Live handle must remain intact after forged-handle probes.
+    assert a.len() == 1u64
+    match a.get_view(live) {
+        .Some(v) => assert v == "anchor",
+        .None => assert false,
+    }
+
+    // Remove and reinsert across multiple cycles; every stale handle stays invalid.
+    let stale: Vec<u64> = Vec.new<u64>()
+    let cur = live
+    for i in 0u64..6u64 {
+        let .Some(val) = a.remove(cur) else { assert false; return }
+        if i == 0u64 {
+            assert val == "anchor"
+        }
+        assert a.len() == 0u64
+        assert a.get_view(cur) is .None
+        assert a.remove(cur) is .None
+        stale.push(cur)
+
+        let next = a.insert(move "gen_${i}")
+        assert a.len() == 1u64
+        for j in 0u64..stale.len() {
+            assert next != stale[j]
+            assert a.get_view(stale[j]) is .None
+            assert a.remove(stale[j]) is .None
+        }
+        match a.get_view(next) {
+            .Some(v) => assert v == "gen_${i}",
+            .None => assert false,
+        }
+        cur = next
+    }
+    let .Some(last_val) = a.remove(cur) else { assert false; return }
+    assert last_val == "gen_5"
+    assert a.len() == 0u64
+}
+
+test "frame codec little endian vectors and rejections" {
+    let empty: [u8; 0] = []
+    let .Some(enc0) = encode_frame(empty) else { assert false; return }
+    assert enc0.len() == 4u64
+    assert enc0[0] == 0u8 && enc0[1] == 0u8 && enc0[2] == 0u8 && enc0[3] == 0u8
+    let .Some(dec0) = decode_frame(enc0) else { assert false; return }
+    assert dec0.len() == 0u64
+
+    let sample: [u8; 3] = [0x01u8, 0x02u8, 0x03u8]
+    let .Some(enc3) = encode_frame(sample) else { assert false; return }
+    assert enc3.len() == 7u64
+    assert enc3[0] == 0x03u8 && enc3[1] == 0x00u8 && enc3[2] == 0x00u8 && enc3[3] == 0x00u8
+    assert enc3[4] == 0x01u8 && enc3[5] == 0x02u8 && enc3[6] == 0x03u8
+    let .Some(dec3) = decode_frame(enc3) else { assert false; return }
+    assert dec3.len() == 3u64 && dec3[0] == 0x01u8 && dec3[2] == 0x03u8
+
+    let big: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..258u64 {
+        big.push((i & 0xFFu64).to_u8())
+    }
+    let .Some(enc_big) = encode_frame(big) else { assert false; return }
+    assert enc_big[0] == 0x02u8 && enc_big[1] == 0x01u8 && enc_big[2] == 0x00u8 && enc_big[3] == 0x00u8
+    let .Some(dec_big) = decode_frame(enc_big) else { assert false; return }
+    assert dec_big.len() == 258u64 && dec_big[257] == 0x01u8
+
+    // Non-zero LE byte 2 round-trip: length = 0x00010203 (66051 bytes).
+    let wide_len: u64 = 0x00010203u64
+    let wide: Vec<u8> = Vec.with_capacity<u8>(wide_len)
+    for i in 0u64..wide_len {
+        wide.push(((i * 3u64 + 7u64) & 0xFFu64).to_u8())
+    }
+    let .Some(enc_wide) = encode_frame(wide) else { assert false; return }
+    assert enc_wide.len() == 4u64 + wide_len
+    assert enc_wide[0] == 0x03u8 && enc_wide[1] == 0x02u8 && enc_wide[2] == 0x01u8 && enc_wide[3] == 0x00u8
+    let .Some(dec_wide) = decode_frame(enc_wide) else { assert false; return }
+    assert dec_wide.len() == wide_len
+    assert dec_wide[0] == 0x07u8
+    assert dec_wide[255] == (((255u64 * 3u64 + 7u64) & 0xFFu64).to_u8())
+    assert dec_wide[65536] == (((65536u64 * 3u64 + 7u64) & 0xFFu64).to_u8())
+    assert dec_wide[wide_len - 1u64] == ((((wide_len - 1u64) * 3u64 + 7u64) & 0xFFu64).to_u8())
+
+    let trunc_hdr: [u8; 2] = [0x01u8, 0x00u8]
+    assert decode_frame(trunc_hdr) is .None
+    let trunc_body: [u8; 6] = [0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x02u8]
+    assert decode_frame(trunc_body) is .None
+    let trunc_b2: [u8; 6] = [0x00u8, 0x00u8, 0x01u8, 0x00u8, 0xAAu8, 0xBBu8]
+    assert decode_frame(trunc_b2) is .None
+    // Non-zero byte 3 must be read so truncated 16 MiB+ frames are rejected.
+    let trunc_b3: [u8; 6] = [0x01u8, 0x00u8, 0x00u8, 0x01u8, 0xAAu8, 0xBBu8]
+    assert decode_frame(trunc_b3) is .None
+    let trailing: [u8; 6] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xAAu8, 0xBBu8]
+    assert decode_frame(trailing) is .None
+}
