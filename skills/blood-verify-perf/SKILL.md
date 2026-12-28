@@ -12,6 +12,7 @@ Read `blood guide testing` and `blood guide perf` first, run `python3 scripts/bl
 - Seeded/tape tests:
   - `(seed: u64)` runs seeds `0..8` by default.
   - `(seed: u64, mut t: std.Tape)` runs on the VM engine (`--engine vm`), shrinks failed `assert`s, and prints a `--replay bt1_...` token.
+  - Encode invariants as `property` / `std.Tape` (random generation + shrinking + edge-case strings) rather than relying only on LLM-invented example tests.
 - Test layers (swap real capabilities without mocks): `provide { std.sys.MemFs }`, `std.r#test.TempDir`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`/`Null`/`BrokenPipe`/`Full`, `Random.Fixed`.
 - Deterministic concurrency: `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock` on `blood test --engine vm` (virtual-time fibers).
 - Key flags & test attributes (`@tag("slow")`, `@skip("why")`, `@timeout(ms: 500)`, `@target(os: "linux")`):
@@ -27,7 +28,7 @@ Read `blood guide testing` and `blood guide perf` first, run `python3 scripts/bl
 Check `blood map --sig 'verify.*'` after adding `verify`.
 
 - Property & differential testing: `verify.property(seed:, trials:) { mut t => ... }`, `verify.check`, `verify.compare`.
-- Finite-state model checking: `Model<S, A>` (`init`, `actions`, `step -> Option<S>`, `check`), bound via `verify.spec<M, S, A>(model)`, driven with `explore`, `liveness`, `conform` (`Sut<S, A>`), `linearizable` (and `try_*` non-asserting variants).
+- Finite-state model checking: `Model<S, A>` (`init`, `actions`, `step -> Option<S>`, `check`), bound via `verify.spec<M, S, A>(model)`, driven with `explore`, `liveness`, `conform` (`Sut<S, A>`), `linearizable` (and `try_*` non-asserting variants). Scope `explore` (BFS) to small critical state machines (payments, protocols, transitions); large modules hit state-space explosion.
 - Simulation & mutation testing: `verify.simulate` / `simulate_with`, `verify.breaks(mutant, proof, .{}).assert_caught()`, `verify.assert_all_break(checks)`.
 - Verify proof verdicts explicitly: `try_*`, `simulate`, and `verify.campaign` do not assert on their own.
 

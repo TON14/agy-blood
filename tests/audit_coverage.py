@@ -72,6 +72,7 @@ LANGUAGE_FEATURES: list[tuple[str, str]] = [
     ("abi.Metal", r"\babi\.Metal\b"),
     ("abi.Wgsl", r"\babi\.Wgsl\b"),
     ("abi.Hlsl", r"\babi\.Hlsl\b"),
+    ("abi.Swift", r"\babi\.Swift\b"),
     ("bind.Pack", r"\bbind\.Pack\b"),
     ("std.simd", r"\bstd\.simd\b"),
 ]
@@ -240,6 +241,85 @@ def check_live_probe(
     return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
 
 
+def parse_global_flag_info(blood_bin: Path, verbs: list[str]) -> tuple[dict[str, set[str]], set[str]]:
+    """Parse per-verb `global:` flags and value-taking global flags from live CLI help."""
+    rc, help_all, _ = run_cmd([str(blood_bin), "--help-all"])
+    if rc != 0 or not help_all:
+        raise RuntimeError(f"blood --help-all failed (rc={rc})")
+    m = re.search(r"^Global flags:\s*(.+)$", help_all, re.M)
+    if not m:
+        raise RuntimeError("blood --help-all missing Global flags line")
+    value_global_flags = set(re.findall(r"(--[a-z][a-z0-9-]*)[ =][A-Za-z0-9_|]+", m.group(1)))
+    if not value_global_flags:
+        raise RuntimeError("blood --help-all parsed zero value-taking global flags")
+
+    global_flags_by_verb: dict[str, set[str]] = {}
+    for verb in verbs:
+        vrc, vout, _ = run_cmd([str(blood_bin), verb, "-h"])
+        if vrc != 0 or not vout:
+            raise RuntimeError(f"blood {verb} -h failed (rc={vrc})")
+        gm = re.search(r"^global:\s*(.+)$", vout, re.M)
+        if not gm:
+            raise RuntimeError(f"blood {verb} -h missing global: line")
+        gflags = set(re.findall(r"--[a-z][a-z0-9-]*", gm.group(1)))
+        if not gflags:
+            raise RuntimeError(f"blood {verb} -h parsed zero global flags")
+        global_flags_by_verb[verb] = gflags
+    return global_flags_by_verb, value_global_flags
+
+
+def check_ghost_flags(
+    corpus: str,
+    flags_by_verb: dict[str, list[str]],
+    global_flags_by_verb: dict[str, set[str]],
+    value_global_flags: set[str],
+) -> dict:
+    """Confirm every `blood ... <verb> ... --flag` exists on that verb or its `global:` line."""
+    ghost_flags: list[str] = []
+    for span in re.findall(r"`([^`]+)`", corpus):
+        for seg in re.split(r"\s*&&\s*|\s*;\s*|\s+\|\s+", span):
+            seg = re.split(r"\s+--\s+", seg, maxsplit=1)[0].strip()
+            toks = seg.split()
+            if not toks or toks[0] != "blood":
+                continue
+            i = 1
+            leading_globals: list[str] = []
+            while i < len(toks):
+                tok = toks[i].strip("[]()")
+                if not tok.startswith("--"):
+                    break
+                fm = re.match(r"^(--[a-z][a-z0-9-]*)(=.*)?$", tok)
+                if not fm:
+                    break
+                fname = fm.group(1)
+                leading_globals.append(fname)
+                has_eq = fm.group(2) is not None
+                if fname in value_global_flags and not has_eq and i + 1 < len(toks):
+                    i += 2
+                else:
+                    i += 1
+            if i >= len(toks):
+                continue
+            verb = toks[i]
+            if verb not in flags_by_verb:
+                continue
+            verb_globals = global_flags_by_verb.get(verb, set())
+            allowed = set(flags_by_verb[verb]) | verb_globals
+            for fname in leading_globals:
+                if fname not in verb_globals and f"{verb}:{fname}" not in ghost_flags:
+                    ghost_flags.append(f"{verb}:{fname}")
+            for tok in toks[i + 1 :]:
+                for f in re.findall(r"--[a-z][a-z0-9-]*", tok):
+                    if f not in allowed and f"{verb}:{f}" not in ghost_flags:
+                        ghost_flags.append(f"{verb}:{f}")
+    return {
+        "found": 0 if ghost_flags else 1,
+        "total": 1,
+        "pct": 0.0 if ghost_flags else 100.0,
+        "missing": ghost_flags,
+    }
+
+
 def evaluate(blood_bin: Path) -> dict:
     corpus = plugin_corpus()
     verbs, flags_by_verb, cli_err = blood_probe.parse_cli_catalog(blood_bin)
@@ -247,12 +327,11 @@ def evaluate(blood_bin: Path) -> dict:
     pkg_cats, _, pkg_err = blood_probe.parse_pkg_guide(blood_bin)
     if cli_err or guide_err or pkg_err:
         raise RuntimeError("; ".join(x for x in (cli_err, guide_err, pkg_err) if x))
+    global_flags_by_verb, value_global_flags = parse_global_flag_info(blood_bin, verbs)
 
     topics = [t["id"] for t in topics_raw]
     all_flags = sorted({f for fl in flags_by_verb.values() for f in fl if f not in LOW_SIGNAL_FLAGS})
 
-    # Also verify `blood_probe`'s own flag lists cover every real flag in `blood <verb> -h`
-    # and fail loudly if any documented skill flag does not exist in live Blood.
     verb_items = [(v, rf"\b{re.escape(v)}\b") for v in verbs]
     flag_items = [(f, re.escape(f) + r"(?![a-z0-9-])") for f in all_flags]
     topic_items = [(t, rf"(?:`{re.escape(t)}`|\bblood guide {re.escape(t)}\b)") for t in topics]
@@ -266,27 +345,7 @@ def evaluate(blood_bin: Path) -> dict:
         "std_gems": score_regex("std_gems", corpus, STD_GEMS),
         "pkg_categories": score_regex("pkg_categories", corpus, cat_items),
         "live_probe": check_live_probe(verbs, flags_by_verb, topics, pkg_cats),
-    }
-
-    # Reverse check: flags in `blood <verb> ... --flag` code spans inside skills must exist live.
-    all_live_flags = {f for fl in flags_by_verb.values() for f in fl} | {
-        "--json", "--frozen", "--read-only-store", "--self-profile", "--self-profile-json",
-        "--self-profile-trace", "--all-errors", "--apply", "--allow-dirty", "--pass",
-        "--to", "--from", "--list",
-    }
-    ghost_flags: list[str] = []
-    for m in re.finditer(r"`blood\s+(?:--[a-z-]+\s+)?([a-z]+)\s+([^`]+)`", corpus):
-        verb, rest = m.group(1), m.group(2)
-        if verb not in flags_by_verb:
-            continue
-        for f in re.findall(r"--[a-z][a-z0-9-]*", rest):
-            if f not in all_live_flags and f not in ghost_flags:
-                ghost_flags.append(f"{verb}:{f}")
-    axes["no_ghost_flags"] = {
-        "found": 0 if ghost_flags else 1,
-        "total": 1,
-        "pct": 0.0 if ghost_flags else 100.0,
-        "missing": ghost_flags,
+        "no_ghost_flags": check_ghost_flags(corpus, flags_by_verb, global_flags_by_verb, value_global_flags),
     }
 
     macro_pct = round(sum(a["pct"] for a in axes.values()) / len(axes), 1)

@@ -26,6 +26,17 @@ import subprocess
 import sys
 from pathlib import Path
 
+SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "_oracles",
+    ".blood",
+}
 HOST_TOOLS = [
     "clang",
     "ld.lld",
@@ -77,7 +88,7 @@ VER_RE = re.compile(r"\bblood\s+([0-9]+\.[0-9]+\.[0-9]+[^\s),;]*)")
 CLANG_RE = re.compile(r"\bclang\s+version\s+([0-9]+)(?:\.[0-9]+)?", re.IGNORECASE)
 VERB_RE = re.compile(r"^\s{2}blood\s+([a-z0-9][a-z0-9-]*)(?:\s|$)", re.M)
 DECL_NS_RE = re.compile(
-    r"^(?:pub\s+)?(?:linear\s+)?(?:fn|struct|enum|trait|const|type|layer|service|extern\s+service)\s+"
+    r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(?:fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
     r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)"
 )
 IMPL_FOR_RE = re.compile(
@@ -98,6 +109,13 @@ def safe_home() -> Path | None:
 def safe_is_file(path: Path) -> bool:
     try:
         return path.is_file()
+    except OSError:
+        return False
+
+
+def safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
     except OSError:
         return False
 
@@ -136,7 +154,7 @@ def run_short(cmd: list[str], cwd: Path | None = None, timeout: float = 5.0) -> 
         return 127, ""
 
 
-def find_share_dir(blood_bin: Path | None, version: str | None) -> Path | None:
+def iter_share_dirs(blood_bin: Path | None, version: str | None) -> list[Path]:
     candidates: list[Path] = []
     if blood_bin is not None:
         try:
@@ -151,12 +169,24 @@ def find_share_dir(blood_bin: Path | None, version: str | None) -> Path | None:
     win_local = os.environ.get("LOCALAPPDATA")
     if win_local:
         candidates.append(Path(win_local) / "Programs" / "Blood" / "share" / "blood")
-    for share in candidates:
+    return candidates
+
+
+def find_share_dir(blood_bin: Path | None, version: str | None) -> Path | None:
+    for share in iter_share_dirs(blood_bin, version):
         try:
             if share.is_dir() and (share / "skill").is_dir():
                 return share
         except OSError:
             continue
+    return None
+
+
+def find_share_file(blood_bin: Path | None, version: str | None, rel: str) -> Path | None:
+    for share in iter_share_dirs(blood_bin, version):
+        cand = share / rel
+        if safe_is_file(cand):
+            return cand
     return None
 
 

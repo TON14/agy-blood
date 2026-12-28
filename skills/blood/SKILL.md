@@ -15,7 +15,7 @@ Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **
   - `python3 scripts/blood_probe.py --catalog` — live summary of all verbs, guide topics, `pkg/*` categories, and `std` index.
 - **Direct toolchain commands:**
   - `blood guide` / `blood guide list` — all 16 offline topics (`overview`, `std`, `language`, `ownership`, `effects`, `bytes`, `packages`, `concurrency`, `testing`, `ui`, `perf`, `ffi`, `style`, `naming`, `traps`, `upgrading`; `--json` supported).
-  - `blood map [PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]`
+  - `blood map [PATH|GLOB...] [--in DIR]... [--file PATH]... [--sig] [--docs] [--deps] [--hotspots] [--smells] [--outline] [--kind fn|type|trait|impl|test] [--names] [--all] [--limit N]` — read `needs`/`fails` signatures via `--sig` before loading long transitive callee bodies into context.
   - `blood show [--sig|--docs|--callers|--expanded] SYM...`
   - Upstream `share/skill/` (reported by `blood-session`): `SKILL.md`, `references/{language,errors,traps}.md`, `std.sig`, `pkg.sig`, `examples/`.
 
@@ -28,8 +28,9 @@ Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **
 | Introspection | `map` (`--sig`, `--deps`, `--hotspots`, `--smells`, `--outline`), `show` (`--sig`, `--docs`, `--callers`, `--expanded`), `guide` |
 | Perf & IDE | `bench`, `profile`, `daemon` (`BLOOD_DAEMON=1`), `lsp` |
 
-- **Inner loop:** edit `.blood`, run `blood test` (auto-syncs disk, skips unaffected tests; pass `-k`, `--all-reaching` when >500 reaching tests; exit `2` = zero matches).
+- **Inner loop:** make small incremental edits and verify right away with `blood test` (auto-syncs disk, skips unaffected tests; pass `-k`, `--all-reaching` when >500 reaching tests; exit `2` = zero matches) instead of batching large unchecked diffs.
 - **Finish gate (once at end):** `blood check && blood lint` (plus `blood build` for binaries). Pass `--json` when parsing diagnostics.
+- **Global flags (vary by verb; check `blood <verb> -h`):** `--db DIR`, `--slot NAME`, `--store-branch NAME`, `--json`, `--format=tty|compact|json`, `--color WHEN`, `--no-color`, `--frozen`, `--read-only-store`, `--all-errors`, `--self-profile[-json|-trace FILE]`.
 
 ## 3. Core Language Laws & Attributes
 
@@ -40,23 +41,24 @@ Always ground Blood syntax, flags, stdlib signatures, and package APIs in the **
 | `let x: u64 = 0; x += 1` | `let mut` |
 | `f(mut x)`, `f(move x)` (dot receiver `mut` automatic) | omitting `mut`/`move` at call site |
 | `fn f(x: T) -> U needs { S } fails { E } requires c ensures { r => c }` | `needs`/`fails` before `-> U` |
-| `type Percent = u64 where self <= 100` (refinement; traps on violation, `.check(n)` -> `Option`) | unchecked magic-int assumptions |
-| `provide { std.sys.Host } { .. }`, `layer S.Wrap: S`, `bundle B = { A, C }` | forgetting `std.os.Libc` is separate from `Host` |
+| `type Percent = u64 where self <= 100` (move invariants out of comments/`if`; `.check(n)` -> `Option`) | unchecked magic-int assumptions |
+| `provide { std.sys.Host } { .. }`, `layer S.Wrap: S` (cannot capture `mut` borrow), `bundle B = { A, C }` | forgetting `std.os.Libc` is separate from `Host` |
 | `defer` / `errdefer` (unwinds on structured exits, **not** traps) | expecting `defer` to run on trap |
+| `for x in mut xs { .. }` (no aliasing `xs`) | aliasing `xs` inside a `mut` loop |
 | `loop (i: u64 = 0) { ... continue(i + 1) }` | `recur(..)` or assuming TCO |
 | `provide { std.mem.Arena } { .. }` | `region { .. }` |
-| `s.len()`, `view T` / `view str`, `get_view` / `get_cloned`, `std.mem.take` / `replace` | `.len`, needless clones via `get` |
+| `s.len()`, `view T` / `view str`, `get_view` / `get_cloned`, `std.mem.take` / `replace` (no lifetime syntax) | `.len`, `'a` lifetimes, needless clones via `get` |
 | `std.u64.MAX`, `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`, `fail .Bad` | `::`, bare `Some(x)`/`Ok(x)` |
 | `x.to_u64()` (wraps out-of-range ints — clamp first!) | `as` casts |
 | `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//` and `///` | `"$user.name"`, `+` on `str`, `/* */` |
 | `xs.filter { x => x.ok }`, `A -> B` | `\|x\|`, capturing stored `fn(...)` closures |
 
-- Key `@derive` & attributes: `@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema, std.SoA, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, bind.Pack)`, `@repr(C)`, `@repr(transparent)`, `@inline`, `@cold`, `@align`, `@budget`, `@overflow`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `@tag`, `@skip`, `@timeout`, `@target`.
+- Prefer `@derive(Eq, Show, std.Json)` over hand-rolled comparison/serialization so struct changes cannot drift. Key `@derive` & attributes: `@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema, std.SoA, abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, abi.Swift, bind.Pack)`, `@repr(C)`, `@repr(transparent)`, `@inline`, `@cold`, `@align`, `@budget`, `@overflow`, `@export`, `@c_fn`, `@ptr`, `@objc_block`, `@tag`, `@skip`, `@timeout`, `@target`.
 
 ## 4. Often-Missed `std` / `bind` / `cli` Gems
 
 Run `blood_probe.py --search <word>` before writing your own:
-- **Maps, sets, queues & arenas:** `std.SecureMap` (HashDoS-safe for untrusted keys), `std.OrderedMap` (preserves order on remove), `std.BTreeMap`, `std.BinaryHeap`, `std.SlotMap`, `std.VecDeque`, `std.BitSet`, `std.BitMatrix`, `std.Worklist`, `std.mem.Arena`, `std.mem.take`.
+- **Maps, sets, queues & arenas:** `std.SecureMap` (HashDoS-safe for untrusted keys), `std.OrderedMap` (preserves order on remove), `std.BTreeMap`, `std.BinaryHeap`, `std.SlotMap`, `std.VecDeque`, `std.BitSet`, `std.BitMatrix`, `std.Worklist`, `std.Vec.new_linear<T>()`, `std.mem.Arena`, `std.mem.take`.
 - **Typed safety & formats:** `std.NonZeroU64`, `std.NonMaxU64`, `std.Redacted<T>`, `std.bigint`, `std.url`, `std.uuid`, `std.mime`, `std.utf16`, `std.compress` (gzip/deflate/zstd), `std.bytes.Reader` / `std.bytes.Writer`, `bind.Pack`, `cli.*` (typed CLI builder), `ws.*` (compiler diagnostics/trace).
 - **Perf & CPU:** `std.perf.stats`, `std.perf.PairedRun`, `std.perf.HwCounters`, `std.simd`, `std.cpu` (`has_avx512_*`).
 - **Testing:** `std.r#test.TempDir`, `std.sys.MemFs`, `Clock.Test`/`Fixed`, `Env.Test`, `Stdio.Capture`, `std.tasks.Tasks.Deterministic`, `std.tasks.SimClock`.

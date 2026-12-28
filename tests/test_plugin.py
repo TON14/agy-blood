@@ -528,6 +528,97 @@ class TestBloodProbeAndCoverage(unittest.TestCase):
         self.assertEqual(res["pct"], 0.0)
         self.assertTrue(res["missing"])
 
+    def test_audit_coverage_ghost_flags_checked_per_verb(self) -> None:
+        flags_by_verb = {
+            "test": ["--exact", "--replay"],
+            "profile": ["--mca"],
+            "check": [],
+            "lint": ["--fix"],
+            "run": [],
+        }
+        global_by_verb = {
+            "test": {"--db", "--json", "--frozen", "--format"},
+            "profile": {"--db", "--json", "--store-branch"},
+            "check": {"--json"},
+            "lint": {"--json"},
+            "run": {"--db"},
+        }
+        value_globals = {"--db", "--store-branch", "--format"}
+        ok_res = audit_coverage.check_ghost_flags(
+            "Run `blood test --exact --json`, `blood profile entry --mca`, "
+            "`blood check && blood lint --fix`, and `blood run app -- --my-app-flag`.",
+            flags_by_verb,
+            global_by_verb,
+            value_globals,
+        )
+        self.assertEqual(ok_res["missing"], [])
+        bad_cases = [
+            ("`blood test --mca`", ["test:--mca"]),
+            ("`blood test --store-branch main`", ["test:--store-branch"]),
+            ("`blood run --json main`", ["run:--json"]),
+            ("`blood --db /tmp/x test --bogus`", ["test:--bogus"]),
+            ("`blood --format=json test --bogus`", ["test:--bogus"]),
+            ("`blood --json --frozen test --bogus`", ["test:--bogus"]),
+            ("`blood --store-branch main test`", ["test:--store-branch"]),
+        ]
+        for snippet, expected in bad_cases:
+            res = audit_coverage.check_ghost_flags(snippet, flags_by_verb, global_by_verb, value_globals)
+            self.assertEqual(res["missing"], expected, f"failed on {snippet}")
+
+    def test_decl_ns_re_and_parse_sig_namespaces(self) -> None:
+        samples = [
+            ("shareable service alpha.Log default alpha.Log.Null", "alpha.Log"),
+            ("shareable extern service beta.Libc", "beta.Libc"),
+            ("pub shareable linear struct gamma.Handle { .. }", "gamma.Handle"),
+            ("linear enum delta.State { .. }", "delta.State"),
+            ("bundle eps.Host = { std.sys.Host }", "eps.Host"),
+        ]
+        for line, expected in samples:
+            m = blood_probe.DECL_NS_RE.match(line)
+            self.assertIsNotNone(m, f"did not match: {line}")
+            self.assertEqual(m.group(1), expected)
+        for bad in ("# shareable service fake.Ns", "shareable fake.Ns"):
+            self.assertIsNone(blood_probe.DECL_NS_RE.match(bad), f"unexpected match: {bad}")
+        with tempfile.TemporaryDirectory() as tmp:
+            sig = Path(tmp) / "isolated.sig"
+            sig.write_text(
+                "\n".join([*(s for s, _ in samples), "# shareable service comment.Only", "shareable bad.Only"]),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                blood_probe.parse_sig_namespaces(sig),
+                ["alpha.Log", "beta.Libc", "delta.State", "eps.Host", "gamma.Handle"],
+            )
+
+    def test_hooks_fail_open_when_blood_probe_missing(self) -> None:
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            hooks_dir = t / "hooks"
+            hooks_dir.mkdir()
+            for name, payload, expected in (
+                ("blood_session.py", {"workspacePaths": [str(t)], "cwd": str(t)}, {}),
+                (
+                    "blood_finish_check.py",
+                    {"workspacePaths": [str(t)], "cwd": str(t), "terminationReason": "NO_TOOL_CALL"},
+                    {"decision": "allow"},
+                ),
+            ):
+                isolated = hooks_dir / name
+                shutil.copy2(ROOT / "hooks" / name, isolated)
+                proc = subprocess.run(
+                    [sys.executable, str(isolated)],
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"{name} crashed: {proc.stderr}")
+                self.assertEqual(json.loads(proc.stdout), expected)
+
     def test_session_hook_handles_raw_pin_and_char_literal(self) -> None:
         sys.path.insert(0, str(ROOT / "hooks"))
         import blood_session  # noqa: E402

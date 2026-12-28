@@ -10,9 +10,8 @@ so it never traps the agent loop.
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import os
-import shutil
 import subprocess
 import sys
 import time
@@ -20,58 +19,50 @@ from pathlib import Path
 
 MAX_DIAGS = 8
 HOOK_BUDGET_SECS = 24.0
-SKIP_DIRS = {
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    "_oracles",
-    ".blood",
-}
 ALLOW_OUT = {"decision": "allow"}
+_PROBE_CACHE: object | None = None
+_PROBE_FAILED = False
 
 
-def safe_home() -> Path | None:
+def _load_blood_probe():
+    """Load sibling scripts/blood_probe.py without mutating sys.path or sys.modules."""
+    global _PROBE_CACHE, _PROBE_FAILED
+    if _PROBE_CACHE is not None:
+        return _PROBE_CACHE
+    if _PROBE_FAILED:
+        return None
     try:
-        return Path.home()
-    except RuntimeError:
+        probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+        spec = importlib.util.spec_from_file_location("_agy_blood_probe_stop", probe_path)
+        if spec is None or spec.loader is None:
+            _PROBE_FAILED = True
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PROBE_CACHE = mod
+        return mod
+    except Exception:
+        _PROBE_FAILED = True
         return None
 
 
-def locate_blood() -> Path | None:
-    which = shutil.which("blood")
-    if which:
-        return Path(which)
-    home = safe_home()
-    if home is not None:
-        fallback = home / ".blood" / "bin" / "blood"
-        if fallback.is_file() and os.access(fallback, os.X_OK):
-            return fallback
-    win_local = os.environ.get("LOCALAPPDATA")
-    if win_local:
-        cand = Path(win_local) / "Programs" / "Blood" / "bin" / "blood.exe"
-        if cand.is_file():
-            return cand
-    return None
-
-
-def find_manifest_roots(candidates: list[Path]) -> list[Path]:
+def find_manifest_roots(candidates: list[Path], probe) -> list[Path]:
     roots: list[Path] = []
     seen: set[Path] = set()
 
     def add(path: Path) -> None:
-        resolved = path.resolve()
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
         if resolved not in seen:
             seen.add(resolved)
             roots.append(resolved)
 
     for base in candidates:
-        if not base.is_dir():
+        if not probe.safe_is_dir(base):
             continue
-        if (base / "workspace.blood").is_file() or (base / "package.blood").is_file():
+        if probe.safe_is_file(base / "workspace.blood") or probe.safe_is_file(base / "package.blood"):
             add(base)
             continue
         try:
@@ -79,9 +70,9 @@ def find_manifest_roots(candidates: list[Path]) -> list[Path]:
         except OSError:
             continue
         for child in children:
-            if not child.is_dir() or child.name in SKIP_DIRS or child.name.startswith("."):
+            if not probe.safe_is_dir(child) or child.name in probe.SKIP_DIRS or child.name.startswith("."):
                 continue
-            if (child / "workspace.blood").is_file() or (child / "package.blood").is_file():
+            if probe.safe_is_file(child / "workspace.blood") or probe.safe_is_file(child / "package.blood"):
                 add(child)
     return roots
 
@@ -170,7 +161,10 @@ def check_workspace(payload: dict) -> dict:
     if payload.get("terminationReason") != "NO_TOOL_CALL":
         return ALLOW_OUT
 
-    blood_bin = locate_blood()
+    probe = _load_blood_probe()
+    if probe is None:
+        return ALLOW_OUT
+    blood_bin = probe.locate_blood()
     if blood_bin is None:
         return ALLOW_OUT
 
@@ -183,7 +177,7 @@ def check_workspace(payload: dict) -> dict:
 
     deadline = time.monotonic() + HOOK_BUDGET_SECS
     failures: list[str] = []
-    for root in find_manifest_roots(candidates):
+    for root in find_manifest_roots(candidates, probe):
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
             break

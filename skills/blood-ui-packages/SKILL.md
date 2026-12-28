@@ -37,7 +37,7 @@ Run `blood guide packages` for the exact current list (some packages are marked 
 | Cryptography *(unaudited!)* | `bls`, `kzg`, `merkle`, `secp256k1` — **not for production** |
 | Interfaces | `ui` (macOS/Linux/Windows/iOS/Android/web), `ui.app`, `ui.desktop`, `ui.terminal`, `ui.android`, `ui.web`, `ui.{inbox,inbox.darwin,authority,doc,handoff,render_plan,tokens}`, `tui`, `terminal`, `vt`, `pty` |
 | Graphics, audio and time | `audio` (`sfx`), `color`, `ffv1`, `flac`, `gpu`, `image` (`cabi`), `materials`, `motion`, `noise`, `shader` (WGSL), `svg`, `time`, `timeline` |
-| Systems and testing | `abi`, `binfmt`, `blood_core`, `git`, `jni`, `log`, `log.otlp`, `lua`, `metrics`, `objc`, `otel`, `verify`, `walk`, `watch` (`cabi`) |
+| Systems and testing | `abi`, `binfmt`, `blood_core` (`pkg/core`), `git`, `jni`, `log`, `log.otlp`, `lua`, `metrics`, `objc`, `otel`, `verify`, `walk`, `watch` (`cabi`) |
 
 ## 4. `pkg/ui` & `pkg/tui` Essentials
 
