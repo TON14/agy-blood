@@ -1,0 +1,21 @@
+{
+  "blood-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/blood_session.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "blood-finish-check": {
+    "enabled": false,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/blood_finish_check.py",
+        "timeout": 30
+      }
+    ]
+  }
+}
