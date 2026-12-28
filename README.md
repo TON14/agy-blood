@@ -24,18 +24,18 @@ No MCP server: the `blood` CLI speaks `--json`/`--format=compact` directly and `
 
 ## Measured ABBA Benchmarks (`v0.6.0`–`v0.7.0`)
 
-Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, `leak=clean`, `0` `search_web` calls):
+Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, zero oracle/gold file access, `0` `search_web` calls):
 
 | Sweep | Comparison | Scope | Baseline | Treatment | Delta |
 |---|---|---|---:|---:|---:|
-| `v0.6.0` (32 runs) | No plugin (`0` skills/`0` probe) vs `v0.6.0` | `T1`–`T8` median total tokens | `678k` | `335k` | **`-50.6%`** |
-| `v0.6.0` (32 runs) | No plugin vs `v0.6.0` | `T1`–`T8` median wall time | `83.5s` | `62.0s` | **`-25.7%`** |
-| `v0.6.0` + v2 skill tuning (36 runs) | No plugin vs `v0.6.0` (v2 skills) | `T1`–`T8` mean total tokens | `627k` | `447k` | **`-28.7%`** (won `7/8`) |
-| `v0.6.0` (32 runs) | No plugin vs `v0.6.0` | Turn-1 cold token tax / Pass rate | `14.9k` / `100%` | `16.2k` (`+1,293`) / `100%` | zero regressions |
+| `v0.6.0` (32 runs) | Clean no-plugin Arm A (`0` skills/`0` probe) vs `v0.6.0` | `T1`–`T8` median total tokens | `678k` | `335k` | **`-50.6%`** |
+| `v0.6.0` (32 runs) | Clean no-plugin Arm A vs `v0.6.0` | `T1`–`T8` median wall time | `83.5s` | `62.0s` | **`-25.7%`** |
+| `v0.6.0` + v2 skill tuning (36 runs) | Clean no-plugin Arm A vs `v0.6.0` (v2 skills) | `T1`–`T8` mean total tokens | `627k` | `447k` | **`-28.7%`** (won `7/8`) |
+| `v0.6.0` (32 runs) | Clean no-plugin Arm A vs `v0.6.0` | Turn-1 cold token tax / Pass rate | `14.9k` / `100%` | `16.2k` (`+1,293`) / `100%` | zero regressions |
 | `v0.7.0` paired (12 runs) | Global `v0.6.0` (skills only, `probe=0`) vs full `v0.7.0` | `T8` / `T9` / `T10` mean total tokens | `225k` / `405k` / `690k` | `214k` / `359k` / `604k` | **`-4.9%` / `-11.5%` / `-12.4%`** |
 | `v0.7.0` paired (12 runs) | Global `v0.6.0` (skills only) vs full `v0.7.0` | `T8` / `T9` / `T10` mean cmd errors | `0.5` / `2.0` / `2.5` | `0.0` / `0.5` / `1.0` | **`-100%` / `-75%` / `-60%`** |
 
-`evals/run_ab.py score` now fails closed (exit `2`) if any Arm A transcript shows `agy-blood` skill reads, `blood_probe.py` invocations, or hook triggers (guarding against Antigravity UI `config.json` overrides).
+`evals/run_ab.py score` fails closed (exit `2`, overridable via `--allow-contaminated-a`) if any Arm A transcript shows `agy-blood` skill reads, `blood_probe.py` invocations, or `PreToolUse` hook asks/denials (note: passive rule or `SessionStart` injection alone is not detected without one of those signals).
 
 ## Install & Test
 
