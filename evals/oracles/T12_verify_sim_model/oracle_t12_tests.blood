@@ -1,0 +1,177 @@
+namespace t12_verify_sim_model
+
+priv fn oracle_next_rng(state: u64) -> u64 {
+    let x = state ^ (state << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+priv fn oracle_key(idx: u64) -> str {
+    if idx == 0u64 {
+        "a"
+    } else if idx == 1u64 {
+        "ab"
+    } else if idx == 2u64 {
+        "cfg"
+    } else if idx == 3u64 {
+        "empty"
+    } else if idx == 4u64 {
+        "url"
+    } else {
+        "z"
+    }
+}
+
+priv fn oracle_val(idx: u64) -> str {
+    if idx == 0u64 {
+        ""
+    } else if idx == 1u64 {
+        "plain"
+    } else if idx == 2u64 {
+        "a=b=c"
+    } else if idx == 3u64 {
+        "=lead="
+    } else if idx == 4u64 {
+        "k=v&x=1"
+    } else {
+        "trail="
+    }
+}
+
+pub test "oracle journal 60 seeded model sequences" {
+    let total_ops: u64 = 0u64
+    let deletes: u64 = 0u64
+    let compacts: u64 = 0u64
+    let eq_values: u64 = 0u64
+    for seed in 0u64..60u64 {
+        provide { std.sys.MemFs } {
+            let path = "/oracle_model_$seed.jlog"
+            let model: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+            let rng: u64 = (seed + 1u64) ^ 0xd6e8feb86659fd93u64
+            if rng == 0u64 {
+                rng = 1u64
+            }
+
+            assert journal_get(path, "a")? is .None
+            journal_compact(path)?
+
+            for _step in 0u64..24u64 {
+                rng = oracle_next_rng(rng)
+                let op = rng % 6u64
+                rng = oracle_next_rng(rng)
+                let k = oracle_key(rng % 6u64)
+                rng = oracle_next_rng(rng)
+                let v = oracle_val(rng % 6u64)
+                if op <= 2u64 {
+                    journal_set(path, k, v)?
+                    model.insert(k.clone(), v.clone())
+                    if v == "a=b=c" || v == "=lead=" || v == "k=v&x=1" || v == "trail=" {
+                        eq_values += 1u64
+                    }
+                } else if op <= 4u64 {
+                    journal_delete(path, k)?
+                    let _r = model.remove(k)
+                    deletes += 1u64
+                } else {
+                    journal_compact(path)?
+                    compacts += 1u64
+                }
+                total_ops += 1u64
+                for ki in 0u64..6u64 {
+                    let ck = oracle_key(ki)
+                    let got = journal_get(path, ck)?
+                    let want = model.get_view(ck)
+                    match (got, want) {
+                        (.Some(gv), .Some(wv)) => assert gv == wv,
+                        (.None, .None) => {},
+                        _ => assert false,
+                    }
+                }
+            }
+        }
+    }
+    assert total_ops == 1440u64
+    assert deletes > 0u64
+    assert compacts > 0u64
+    assert eq_values > 0u64
+}
+
+pub test "oracle journal targeted delete resurrect compact and equals" {
+    provide { std.sys.MemFs } {
+        let p = "/oracle_targeted.jlog"
+        assert journal_get(p, "missing")? is .None
+        journal_compact(p)?
+        assert journal_get(p, "missing")? is .None
+
+        // Set -> overwrite -> delete -> compact -> verify tombstone persists
+        journal_set(p, "alpha", "v1")?
+        journal_set(p, "alpha2", "keep")?
+        journal_set(p, "alpha", "v2=v3")?
+        journal_set(p, "beta", "=lead=")?
+        journal_set(p, "gamma", "")?
+        match journal_get(p, "alpha")? {
+            .Some(v) => assert v == "v2=v3",
+            .None => assert false,
+        }
+        journal_delete(p, "alpha")?
+        assert journal_get(p, "alpha")? is .None
+        match journal_get(p, "alpha2")? {
+            .Some(v) => assert v == "keep",
+            .None => assert false,
+        }
+        journal_compact(p)?
+        assert journal_get(p, "alpha")? is .None
+        match journal_get(p, "alpha2")? {
+            .Some(v) => assert v == "keep",
+            .None => assert false,
+        }
+        match journal_get(p, "beta")? {
+            .Some(v) => assert v == "=lead=",
+            .None => assert false,
+        }
+        match journal_get(p, "gamma")? {
+            .Some(v) => assert v == "",
+            .None => assert false,
+        }
+
+        // Resurrect after delete + compact
+        journal_set(p, "alpha", "resurrected=1=2")?
+        match journal_get(p, "alpha")? {
+            .Some(v) => assert v == "resurrected=1=2",
+            .None => assert false,
+        }
+        journal_compact(p)?
+        match journal_get(p, "alpha")? {
+            .Some(v) => assert v == "resurrected=1=2",
+            .None => assert false,
+        }
+
+        // Delete all keys then compact produces an empty live set
+        journal_delete(p, "alpha")?
+        journal_delete(p, "alpha2")?
+        journal_delete(p, "beta")?
+        journal_delete(p, "gamma")?
+        journal_compact(p)?
+        assert journal_get(p, "alpha")? is .None
+        assert journal_get(p, "alpha2")? is .None
+        assert journal_get(p, "beta")? is .None
+        assert journal_get(p, "gamma")? is .None
+    }
+}
+
+pub test "oracle journal persisted file format" {
+    provide { std.sys.MemFs } {
+        let p = "/oracle_format.jlog"
+        journal_set(p, "alpha", "v1")?
+        assert std.sys.Fs.read_text(p)? == "S alpha=v1\n"
+
+        journal_set(p, "beta", "a=b=c")?
+        assert std.sys.Fs.read_text(p)? == "S alpha=v1\nS beta=a=b=c\n"
+
+        journal_delete(p, "alpha")?
+        assert std.sys.Fs.read_text(p)? == "S alpha=v1\nS beta=a=b=c\nD alpha\n"
+
+        journal_compact(p)?
+        assert std.sys.Fs.read_text(p)? == "S beta=a=b=c\n"
+    }
+}

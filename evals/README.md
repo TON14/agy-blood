@@ -4,11 +4,11 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 
 ## Layout
 
-- `tasks.json` — 10 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
+- `tasks.json` — 12 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
 - `fixtures/<task_id>/` — minimal Blood packages/workspaces containing the starting code and real bugs.
-- `oracles/<task_id>/` — hidden tests, capability probes, and `T6` single-bug mutants used only **after** an agent finishes.
+- `oracles/<task_id>/` — hidden tests, capability probes, and `T6`/`T12` single-bug mutants used only **after** an agent finishes.
 - `gold/<task_id>/` — minimal reference solutions proving every task is solvable and every oracle is real.
-- `grade.py` — 0-token objective runner executing real `blood` CLI verbs with a fresh isolated `--db <tmp>/db` per trial/stage. Reuses `scripts/blood_probe.py` (`locate_blood`, `parse_lint_diagnostics`, `fetch_rewrite_passes`), queries live `blood rewrite --list`, rejects unexpected `blood-lint.json` suppression configs, and skips POSIX-only `TrapChild` checks cleanly on Windows.
+- `grade.py` — 0-token objective runner executing real `blood` CLI verbs with a fresh isolated `--db <tmp>/db` per trial/stage. Reuses `scripts/blood_probe.py` (`locate_blood`, `parse_lint_diagnostics`, `fetch_rewrite_passes`), derives `UNAUDITED_CRYPTO_TLS_PKGS` dynamically from `hooks/blood_guard.py`, supports raw strings and char literals in `tokenize_manifest`, parses Wasm sections in pure Python LEB128, queries live `blood rewrite --list`, rejects unexpected `blood-lint.json` suppression configs, and skips POSIX-only `TrapChild` checks cleanly on Windows.
 - `run_ab.py` — ABBA workspace preparer (`prepare`) and `transcript_full.jsonl` scorer (`score`). Never invents fake scores.
 
 ## Tasks (1 task = 1 axis)
@@ -25,6 +25,8 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 | `T8_ffi_abi_safety` | `ffi_abi_safety` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`), `blood check`, `blood lint`, `blood build --emit cdylib --emit-header`, C header symbol verification, and real compiled `clang -std=c11` harness verifying normal calls, `NULL` pointer safety, zero-length slices, ASCII/UTF-8 `CStr` byte length, and `blood_last_trap_code() == 0` on every call. |
 | `T9_effects_layers_views` | `effects_layers_views` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, hidden oracle verifying custom `ConfigStore` layer dispatch across both `StaticConfig` and an independent custom layer, exact `ConfigError.Missing`/`Malformed` propagation on strict ASCII ports `1..=65535`, and `@budget(max_heap_allocs: 0)` zero-copy `view str` (`from { line }`) on >256-byte strings. |
 | `T10_wasm_bytes_coop` | `wasm_bytes_coop` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, real `blood build --target wasm32-wasip1` emitting valid `\x00asm` binary (plus live `node:wasi` execution when `node` is present), hidden native + `--engine vm` tests for LE KV framing, strict UTF-8 / trailing-byte rejection, and Wasm-safe cooperative `Channel` draining under both `Tasks.Deterministic` and isolated `PoolTasks`. |
+| `T11_simd_overflow_wasm` | `simd_overflow_wasm` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`, no `--allow-undefined`), `blood check`, `blood lint`, `blood build --target wasm32-unknown-unknown --emit cdylib` verified via pure-Python LEB128 parser (`0` imports, non-empty code section, exports `wasm_bounds_check_f32`, `wasm_mix_hash_u32`, `memory`), live zero-import Node instantiation when `node` is present, and hidden `--dev` + `--release` Blood tests for SIMD NaN/Inf detection and wrapping `u32` hashing. |
+| `T12_verify_sim_model` | `verify_release_model` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, agent test suite passing in **both** `--dev` and `--release` with `refused == 0`, hidden 60-seed `MemFs` model-checking oracle against `BTreeMap` in both `--dev` and `--release`, and **3 per-bug mutation controls** (`delete_resurrect`, `compact_loses_key`, `value_with_equals`) that the agent's tests must each catch (`exit_code == 1`, `failed > 0`). |
 
 ## Quick Verification
 
@@ -36,6 +38,7 @@ Every task must satisfy:
 - unpatched `fixtures/<task_id>/` -> **FAIL**
 - `gold/<task_id>/` -> **PASS**
 - `T6` per-bug mutants -> gold's tests pass on gold and fail on each single-bug mutant (`missing_file`, `overwrite`, `empty_value`, `prefix_collision`).
+- `T12` per-bug mutants -> gold's tests pass in both `--dev` and `--release` (`refused == 0`) and fail on each single-bug mutant (`delete_resurrect`, `compact_loses_key`, `value_with_equals`).
 
 ## Arm Isolation Rules (ABBA)
 
@@ -50,7 +53,7 @@ python3 evals/run_ab.py score --results /tmp/eval_abba/completed.json --json
 ```
 
 `run_ab.py score` **refuses truncated `transcript.jsonl` and records containing `truncated_fields`**, requires `transcript_full.jsonl` with at least one `PLANNER_RESPONSE` turn, restricts token accounting strictly to `PLANNER_RESPONSE`, scopes `skill_reads` to `agy-blood` `SKILL.md` files, validates `binary_pass` strictly (`bool` or `0`/`1`), and enforces identical task ID sets across Arm A and Arm B in `macro_summary`. It reports:
-`turn1_cold_tax`, `uncached_in`, `cache_read`, `output`, `total_tokens`, `turns`, `tool_calls`, `nonzero_cmd_count`, `search_web_calls`, `blood_probe_calls`, `skill_reads`, `hook_denials`, `hook_asks`, `binary_pass`, and balanced `1 task = 1 outcome` macro pass rate per arm.
+`turn1_cold_tax`, `uncached_in`, `cache_read`, `output`, `total_tokens`, `turns`, `tool_calls`, `nonzero_cmd_count`, `search_web_calls`, `blood_probe_calls`, `blood_probe_modes`, `skill_reads`, `hook_denials`, `hook_asks`, `binary_pass`, and balanced `1 task = 1 outcome` macro pass rate per arm. `grade_workspace` defaults to a `120`s timeout (override via `--grade-timeout` on `score`).
 
 ## Decision Rule
 

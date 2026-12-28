@@ -59,7 +59,17 @@ def find_manifest_roots(candidates: list[Path], probe) -> list[Path]:
     ]
 
 
-def dirty_blood_files(root: Path, timeout: float, probe=None) -> bool:
+def _is_relevant_path(path: str, *, include_lint_cfg: bool) -> bool:
+    if path.endswith(".blood"):
+        return True
+    if include_lint_cfg:
+        base = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if base == "blood-lint.json":
+            return True
+    return False
+
+
+def dirty_blood_files(root: Path, timeout: float, probe=None, *, include_lint_cfg: bool = False) -> bool:
     if timeout <= 0.2:
         return False
     if probe is None:
@@ -74,9 +84,9 @@ def dirty_blood_files(root: Path, timeout: float, probe=None) -> bool:
     if rc != 0:
         return False
     for _xy, path1, path2 in entries:
-        if path1.endswith(".blood"):
+        if _is_relevant_path(path1, include_lint_cfg=include_lint_cfg):
             return True
-        if path2 is not None and path2.endswith(".blood"):
+        if path2 is not None and _is_relevant_path(path2, include_lint_cfg=include_lint_cfg):
             return True
     return False
 
@@ -125,11 +135,12 @@ def check_workspace(payload: dict) -> dict:
     failures: list[str] = []
     check_failed = False
     lint_failed = False
+    first_failed_root: Path | None = None
     for root in find_manifest_roots(candidates, probe):
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
             break
-        if not dirty_blood_files(root, remaining, probe=probe):
+        if not dirty_blood_files(root, remaining, probe=probe, include_lint_cfg=run_lint):
             continue
         remaining = deadline - time.monotonic()
         if remaining < 1.0:
@@ -161,6 +172,8 @@ def check_workspace(payload: dict) -> dict:
         )
         if not ok:
             check_failed = True
+            if first_failed_root is None:
+                first_failed_root = root
             summary = format_diagnostics(proc.stdout, proc.stderr, info=c_info, label="blood check")
             failures.append(f"{root.name}:\n{summary}")
             continue
@@ -198,6 +211,8 @@ def check_workspace(payload: dict) -> dict:
             )
             if not lint_ok:
                 lint_failed = True
+                if first_failed_root is None:
+                    first_failed_root = root
                 lsummary = format_diagnostics(
                     lproc.stdout,
                     lproc.stderr,
@@ -215,13 +230,14 @@ def check_workspace(payload: dict) -> dict:
     try:
         rem = deadline - time.monotonic()
         if rem > 1.0:
-            vrc, vout = probe.run_short([str(blood_bin), "--version"], cwd=candidates[0] if candidates else None, timeout=min(rem, 1.5))
+            hint_cwd = first_failed_root if first_failed_root is not None else (candidates[0] if candidates else None)
+            vrc, vout = probe.run_short([str(blood_bin), "--version"], cwd=hint_cwd, timeout=min(rem, 1.5))
             ver = None
             if vrc == 0 and vout:
                 vm = probe.VER_RE.search(vout.splitlines()[0])
                 if vm:
                     ver = vm.group(1)
-            bundle = probe.resolve_share_bundle(blood_bin, ver, cwd=candidates[0] if candidates else None)
+            bundle = probe.resolve_share_bundle(blood_bin, ver, cwd=hint_cwd)
             hints = probe.explain_from_text(bundle, failures, limit=3)
             if hints:
                 hints_block = "\nHints:\n" + "\n".join(f"- `{h['code']}`: {h['fix']}" for h in hints)

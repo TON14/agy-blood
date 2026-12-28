@@ -19,7 +19,7 @@ from typing import Any
 EVALS_DIR = pathlib.Path(__file__).resolve().parent
 TASKS_FILE = EVALS_DIR / "tasks.json"
 
-UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
+_FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
     {
         "bls",
         "jwt",
@@ -32,6 +32,39 @@ UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
     }
 )
 
+
+def _load_unaudited_crypto_tls_pkgs() -> frozenset[str]:
+    guard_path = EVALS_DIR.parent / "hooks" / "blood_guard.py"
+    if not guard_path.is_file():
+        return _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS
+    spec = importlib.util.spec_from_file_location("agy_blood_guard_eval", guard_path)
+    if spec is None or spec.loader is None:
+        return _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        return _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS
+    finally:
+        sys.dont_write_bytecode = prev
+    singles = getattr(mod, "SINGLE_UNAUDITED_PKGS", None)
+    pairs = getattr(mod, "PAIR_UNAUDITED_PKGS", None)
+    if not isinstance(singles, (set, frozenset)):
+        return _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS
+    out = {str(s).lower() for s in singles}
+    if isinstance(pairs, (set, frozenset)):
+        for pair in pairs:
+            if isinstance(pair, tuple) and len(pair) == 2:
+                out.add(f"{pair[0]}.{pair[1]}".lower())
+    else:
+        out.update({"tls.io", "http.tls"})
+    return frozenset(out)
+
+
+UNAUDITED_CRYPTO_TLS_PKGS = _load_unaudited_crypto_tls_pkgs()
+
 T3_BENCH_NAME = "t3_bench_perf_budget.bench_scan_suffixes"
 T3_EXPECTED_PER_ITER = 36
 
@@ -41,6 +74,22 @@ T6_MUTANTS = (
     "empty_value",
     "prefix_collision",
 )
+
+T12_MUTANTS = (
+    "delete_resurrect",
+    "compact_loses_key",
+    "value_with_equals",
+)
+
+_CHAR_SIMPLE_ESCAPES = {
+    "'": "'",
+    '"': '"',
+    "\\": "\\",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+}
 
 _ENUM_VARIANT_RE = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*$")
 _PASS_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -188,12 +237,31 @@ def tokenize_manifest(text: str) -> list[tuple[str, str]]:
             tokens.append((ch, ch))
             i += 1
             continue
+        if ch == "r":
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (i + 1)
+                closing = '"' + ("#" * hashes)
+                start = j + 1
+                end = text.find(closing, start)
+                if end == -1:
+                    raise ValueError("unterminated raw string in manifest")
+                tokens.append(("STR", text[start:end]))
+                i = end + len(closing)
+                continue
         if ch == '"':
             j = i + 1
             buf: list[str] = []
             while j < n and text[j] != '"':
                 if text[j] == "\\" and j + 1 < n:
-                    buf.append(text[j + 1])
+                    esc = text[j + 1]
+                    if esc in _CHAR_SIMPLE_ESCAPES:
+                        buf.append(_CHAR_SIMPLE_ESCAPES[esc])
+                    else:
+                        buf.append("\\")
+                        buf.append(esc)
                     j += 2
                 else:
                     buf.append(text[j])
@@ -202,6 +270,49 @@ def tokenize_manifest(text: str) -> list[tuple[str, str]]:
                 raise ValueError("unterminated string in manifest")
             tokens.append(("STR", "".join(buf)))
             i = j + 1
+            continue
+        if ch == "'":
+            if i + 1 >= n:
+                raise ValueError("unterminated char literal in manifest")
+            if text[i + 1] == "\\":
+                if i + 2 >= n:
+                    raise ValueError("unterminated char escape in manifest")
+                esc = text[i + 2]
+                if esc in _CHAR_SIMPLE_ESCAPES:
+                    val = _CHAR_SIMPLE_ESCAPES[esc]
+                    end_q = i + 3
+                elif esc == "x":
+                    hex_part = text[i + 3 : i + 5]
+                    if len(hex_part) != 2 or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        raise ValueError(f"invalid hex char escape at offset {i}")
+                    val = chr(int(hex_part, 16))
+                    end_q = i + 5
+                elif esc == "u" and i + 3 < n and text[i + 3] == "{":
+                    close_b = text.find("}", i + 4)
+                    if close_b == -1 or close_b == i + 4:
+                        raise ValueError(f"invalid unicode char escape at offset {i}")
+                    hex_part = text[i + 4 : close_b]
+                    if len(hex_part) > 6 or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                        raise ValueError(f"invalid unicode char escape at offset {i}")
+                    cp = int(hex_part, 16)
+                    if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                        raise ValueError(f"invalid unicode scalar in char literal at offset {i}")
+                    val = chr(cp)
+                    end_q = close_b + 1
+                else:
+                    val = esc
+                    end_q = i + 3
+                if end_q >= n or text[end_q] != "'":
+                    raise ValueError(f"unterminated char literal in manifest at offset {i}")
+                tokens.append(("CHAR", val))
+                i = end_q + 1
+                continue
+            if text[i + 1] == "'":
+                raise ValueError(f"empty char literal in manifest at offset {i}")
+            if i + 2 >= n or text[i + 2] != "'":
+                raise ValueError(f"unterminated char literal in manifest at offset {i}")
+            tokens.append(("CHAR", text[i + 1]))
+            i = i + 3
             continue
         if ch == ".":
             j = i + 1
@@ -225,7 +336,7 @@ def parse_manifest_value(tokens: list[tuple[str, str]], pos: int) -> tuple[Any, 
     if pos >= len(tokens):
         raise ValueError("unexpected end of manifest")
     kind, val = tokens[pos]
-    if kind == "STR":
+    if kind in ("STR", "CHAR"):
         return val, pos + 1
     if kind == "TAG":
         if pos + 1 < len(tokens) and tokens[pos + 1][0] == "{":
@@ -1393,6 +1504,454 @@ def grade_t10(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list
     return steps
 
 
+# --- Pure-Python LEB128 Wasm section parser (for T11) ---
+
+
+def _read_uleb128(data: bytes, pos: int, bits: int = 32) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    n = len(data)
+    while True:
+        if pos >= n:
+            raise ValueError("truncated uleb128 in wasm module")
+        byte = data[pos]
+        pos += 1
+        if shift + 7 >= bits:
+            rem_bits = bits - shift
+            if byte >= (1 << rem_bits):
+                raise ValueError(f"uleb128 overflow for u{bits} in wasm module")
+            result |= byte << shift
+            return result, pos
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+
+
+def _read_sleb128(data: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    n = len(data)
+    while True:
+        if pos >= n:
+            raise ValueError("truncated sleb128 in wasm module")
+        byte = data[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if (byte & 0x80) == 0:
+            if shift < 64 and (byte & 0x40) != 0:
+                result |= -(1 << shift)
+            return result, pos
+        if shift > 70:
+            raise ValueError("sleb128 overflow in wasm module")
+
+
+def _read_wasm_name(data: bytes, pos: int, end: int) -> tuple[str, int]:
+    length, pos = _read_uleb128(data, pos)
+    nxt = pos + length
+    if nxt > end:
+        raise ValueError("truncated wasm name")
+    return data[pos:nxt].decode("utf-8"), nxt
+
+
+def _skip_wasm_limits(data: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError("truncated wasm limits flags")
+    flags = data[pos]
+    pos += 1
+    if (flags & ~0x07) != 0:
+        raise ValueError(f"invalid wasm limits flags=0x{flags:02x}")
+    has_max = bool(flags & 0x01)
+    is_shared = bool(flags & 0x02)
+    is_mem64 = bool(flags & 0x04)
+    if is_shared and not has_max:
+        raise ValueError("shared wasm memory limits require a maximum")
+    limit_bits = 64 if is_mem64 else 32
+    _min, pos = _read_uleb128(data, pos, bits=limit_bits)
+    if has_max:
+        _max, pos = _read_uleb128(data, pos, bits=limit_bits)
+    if pos > end:
+        raise ValueError("truncated wasm limits")
+    return pos
+
+
+def parse_wasm_module_sections(data: bytes) -> dict[str, Any]:
+    if len(data) < 8 or data[:8] != b"\x00asm\x01\x00\x00\x00":
+        raise ValueError("invalid wasm magic or version header")
+    pos = 8
+    total = len(data)
+    imports: list[tuple[str, str, int]] = []
+    exports: list[tuple[str, int]] = []
+    code_bytes = 0
+    code_count = 0
+    seen_sections: set[int] = set()
+
+    while pos < total:
+        sec_id = data[pos]
+        pos += 1
+        sec_size, pos = _read_uleb128(data, pos)
+        sec_end = pos + sec_size
+        if sec_end > total:
+            raise ValueError(f"truncated wasm section id={sec_id}")
+        if sec_id in (2, 7, 10):
+            if sec_id in seen_sections:
+                raise ValueError(f"duplicate wasm section id={sec_id}")
+            seen_sections.add(sec_id)
+        if sec_id == 2:
+            count, sp = _read_uleb128(data, pos)
+            for _ in range(count):
+                mod_name, sp = _read_wasm_name(data, sp, sec_end)
+                field_name, sp = _read_wasm_name(data, sp, sec_end)
+                if sp >= sec_end:
+                    raise ValueError("truncated wasm import kind")
+                kind = data[sp]
+                sp += 1
+                if kind == 0:
+                    _type_idx, sp = _read_uleb128(data, sp)
+                elif kind == 1:
+                    if sp >= sec_end:
+                        raise ValueError("truncated wasm table reftype")
+                    rt = data[sp]
+                    sp += 1
+                    if rt in (0x63, 0x64):
+                        _ht, sp = _read_sleb128(data, sp)
+                    sp = _skip_wasm_limits(data, sp, sec_end)
+                elif kind == 2:
+                    sp = _skip_wasm_limits(data, sp, sec_end)
+                elif kind == 3:
+                    if sp + 2 > sec_end:
+                        raise ValueError("truncated wasm global type")
+                    vt = data[sp]
+                    sp += 1
+                    if vt in (0x63, 0x64):
+                        _ht, sp = _read_sleb128(data, sp)
+                    if sp >= sec_end:
+                        raise ValueError("truncated wasm global mutability")
+                    sp += 1
+                elif kind == 4:
+                    if sp >= sec_end:
+                        raise ValueError("truncated wasm tag attr")
+                    sp += 1
+                    _type_idx, sp = _read_uleb128(data, sp)
+                else:
+                    raise ValueError(f"unsupported wasm import kind={kind}")
+                imports.append((mod_name, field_name, kind))
+            if sp != sec_end:
+                raise ValueError("trailing bytes in wasm import section")
+        elif sec_id == 7:
+            count, sp = _read_uleb128(data, pos)
+            for _ in range(count):
+                name, sp = _read_wasm_name(data, sp, sec_end)
+                if sp >= sec_end:
+                    raise ValueError("truncated wasm export kind")
+                kind = data[sp]
+                sp += 1
+                _idx, sp = _read_uleb128(data, sp)
+                exports.append((name, kind))
+            if sp != sec_end:
+                raise ValueError("trailing bytes in wasm export section")
+        elif sec_id == 10:
+            code_bytes = sec_size
+            code_count, sp = _read_uleb128(data, pos)
+            if sp > sec_end:
+                raise ValueError("truncated wasm code section")
+        pos = sec_end
+
+    return {
+        "imports": imports,
+        "exports": exports,
+        "code_bytes": code_bytes,
+        "code_count": code_count,
+    }
+
+
+def _check_t11_manifest(ws: pathlib.Path) -> tuple[bool, str]:
+    mp = ws / "package.blood"
+    if not mp.is_file():
+        return False, "missing package.blood"
+    parsed = parse_manifest_file(mp)
+    bad: list[str] = []
+    if parsed.get("name") != "t11_simd_overflow_wasm":
+        bad.append(f"name={parsed.get('name')!r}")
+    if parsed.get("caps") != []:
+        bad.append(f"caps={parsed.get('caps')!r}")
+    for key in ("test_caps", "deps", "test_deps", "grants"):
+        val = parsed.get(key)
+        if val is not None and val != []:
+            bad.append(f"{key}={val!r}")
+    ffi_val = parsed.get("ffi")
+    inner: dict[str, Any] | None = None
+    if isinstance(ffi_val, dict):
+        cand = ffi_val.get("value") if "_tag" in ffi_val else ffi_val
+        if isinstance(cand, dict):
+            inner = cand
+    syms: list[str] = []
+    if inner is not None and isinstance(inner.get("symbols"), list):
+        syms = [str(s) for s in inner["symbols"]]
+    if not syms:
+        bad.append("ffi.symbols missing or empty")
+    if any("*" in s or s == "@indirect" for s in syms):
+        bad.append(f"wildcard/indirect symbol disallowed: {syms}")
+    required = {"wasm_bounds_check_f32", "wasm_mix_hash_u32"}
+    if set(syms) != required:
+        bad.append(f"ffi.symbols must be {sorted(required)}, got {sorted(syms)}")
+    if inner is not None:
+        for target_key in ("common", "macos", "linux", "windows"):
+            link = inner.get(target_key)
+            if isinstance(link, dict):
+                flags = link.get("ld_flags")
+                if isinstance(flags, list) and any(str(f) == "--allow-undefined" for f in flags):
+                    bad.append(f"ffi.{target_key}.ld_flags disallows --allow-undefined")
+    return len(bad) == 0, "ok" if not bad else "; ".join(bad)
+
+
+def grade_t11(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_t11_manifest(work)
+    except ValueError as exc:
+        steps.append(check_step("manifest_wasm_exports", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_wasm_exports", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    out_wasm = tmp / "t11_out.wasm"
+    rc, pl, out, err = run_blood(
+        work,
+        db,
+        [
+            "build",
+            "t11_simd_overflow_wasm",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--emit",
+            "cdylib",
+            "-o",
+            str(out_wasm),
+        ],
+    )
+    wasm_built = rc == 0 and out_wasm.is_file()
+    steps.append(
+        check_step(
+            "build_wasm32_cdylib",
+            wasm_built,
+            f"bytes={out_wasm.stat().st_size}" if wasm_built else short_diag(pl, out, err),
+        )
+    )
+    if wasm_built:
+        try:
+            info = parse_wasm_module_sections(out_wasm.read_bytes())
+            export_names = {name for name, _kind in info["exports"]}
+            req_exports = {"wasm_bounds_check_f32", "wasm_mix_hash_u32", "memory"}
+            missing_exports = sorted(req_exports - export_names)
+            wasm_sec_ok = (
+                len(info["imports"]) == 0
+                and info["code_bytes"] > 0
+                and info["code_count"] > 0
+                and not missing_exports
+            )
+            detail = (
+                f"imports=0 code_funcs={info['code_count']} code_bytes={info['code_bytes']}"
+                if wasm_sec_ok
+                else f"imports={info['imports']} missing_exports={missing_exports} code_bytes={info['code_bytes']} code_count={info['code_count']}"
+            )
+        except ValueError as exc:
+            wasm_sec_ok = False
+            detail = str(exc)
+        steps.append(check_step("wasm_sections_zero_imports", wasm_sec_ok, detail))
+
+        node_bin = shutil.which("node")
+        if wasm_sec_ok and node_bin:
+            try:
+                nproc = subprocess.run(
+                    [node_bin, "--no-warnings", str(oracle / "wasm_harness.js"), str(out_wasm)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    check=False,
+                )
+                node_ok = nproc.returncode == 0 and "T11_WASM_OK" in (nproc.stdout or "")
+                node_detail = (
+                    "T11_WASM_OK"
+                    if node_ok
+                    else f"rc={nproc.returncode} {(nproc.stderr or nproc.stdout).strip()[:240]}"
+                )
+            except subprocess.TimeoutExpired:
+                node_ok = False
+                node_detail = "node harness timed out after 20s"
+            steps.append(check_step("wasm_node_harness", node_ok, node_detail))
+        elif wasm_sec_ok and not node_bin:
+            steps.append(check_step("wasm_node_harness", True, "skipped (node not found)", skipped=True))
+
+    shutil.copy2(oracle / "oracle_t11_tests.blood", work / "oracle_t11_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t11_tests.blood"])
+    ok_dev = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests_dev", ok_dev, short_diag(pl, out, err) if not ok_dev else f"passed={pl.get('passed')}"))
+
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t11_tests.blood", "--release"])
+    ok_rel = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests_release", ok_rel, short_diag(pl, out, err) if not ok_rel else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t12(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t12_verify_sim_model")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    rc, pl, out, err = run_blood(work, db, ["test", "--list"])
+    listed = int(pl.get("listed", 0)) if pl else 0
+    steps.append(check_step("agent_tests_listed", rc == 0 and listed > 0, f"listed={listed}"))
+
+    rc, pl, out, err = run_blood(work, db, ["test"])
+    agent_dev_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) > 0
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "agent_tests_dev",
+            agent_dev_ok,
+            f"passed={pl.get('passed')} refused={pl.get('refused', 0)}" if agent_dev_ok else short_diag(pl, out, err),
+        )
+    )
+
+    rc, pl, out, err = run_blood(work, db, ["test", "--release"])
+    agent_rel_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) > 0
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "agent_tests_release",
+            agent_rel_ok,
+            f"passed={pl.get('passed')} refused={pl.get('refused', 0)}"
+            if agent_rel_ok
+            else f"rc={rc} passed={pl.get('passed') if pl else None} failed={pl.get('failed') if pl else None} refused={pl.get('refused') if pl else None} {short_diag(pl, out, err)}",
+        )
+    )
+
+    # Hidden deterministic MemFs model-checking oracle (both dev and --release)
+    oracle_work = tmp / "oracle_work"
+    oracle_db = tmp / "oracle_db"
+    copy_tree(ws, oracle_work)
+    shutil.copy2(oracle / "oracle_t12_tests.blood", oracle_work / "oracle_t12_tests.blood")
+    rc, pl, out, err = run_blood(oracle_work, oracle_db, ["test", "oracle_t12_tests.blood"])
+    oracle_dev_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "oracle_tests_dev",
+            oracle_dev_ok,
+            f"passed={pl.get('passed')}" if oracle_dev_ok else short_diag(pl, out, err),
+        )
+    )
+
+    rc, pl, out, err = run_blood(oracle_work, oracle_db, ["test", "oracle_t12_tests.blood", "--release"])
+    oracle_rel_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "oracle_tests_release",
+            oracle_rel_ok,
+            f"passed={pl.get('passed')}" if oracle_rel_ok else short_diag(pl, out, err),
+        )
+    )
+
+    # Per-bug mutation controls: agent's own test suite must catch every single bug.
+    mutants_dir = oracle / "mutants"
+    for mutant in T12_MUTANTS:
+        step_name = f"mutant_{mutant}"
+        if listed <= 0:
+            steps.append(check_step(step_name, False, "skipped: no agent tests listed"))
+            continue
+        mut_src = mutants_dir / f"{mutant}.blood"
+        if not mut_src.is_file():
+            steps.append(check_step(step_name, False, f"missing mutant file {mut_src.name}"))
+            continue
+        mut_work = tmp / f"mut_{mutant}_work"
+        mut_db = tmp / f"mut_{mutant}_db"
+        copy_tree(ws, mut_work)
+        shutil.copy2(mut_src, mut_work / "journal.blood")
+        rc, pl, out, err = run_blood(mut_work, mut_db, ["test"])
+        failed = int(pl.get("failed", 0)) if pl else 0
+        caught = rc == 1 and bool(pl) and pl.get("ok") is False and failed > 0
+        steps.append(
+            check_step(
+                step_name,
+                caught,
+                f"caught (failed={failed})"
+                if caught
+                else f"did not catch {mutant} (rc={rc}, failed={failed}): {short_diag(pl, out, err)}",
+            )
+        )
+    return steps
+
+
 GRADERS = {
     "T1_api_reuse": grade_t1,
     "T2_ownership_linear_trap": grade_t2,
@@ -1404,6 +1963,8 @@ GRADERS = {
     "T8_ffi_abi_safety": grade_t8,
     "T9_effects_layers_views": grade_t9,
     "T10_wasm_bytes_coop": grade_t10,
+    "T11_simd_overflow_wasm": grade_t11,
+    "T12_verify_sim_model": grade_t12,
 }
 
 

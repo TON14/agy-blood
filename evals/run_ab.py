@@ -7,6 +7,8 @@ import argparse
 import importlib.util
 import json
 import pathlib
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,22 @@ from typing import Any
 EVALS_DIR = pathlib.Path(__file__).resolve().parent
 PLUGIN_ROOT = EVALS_DIR.parent
 TASKS_FILE = EVALS_DIR / "tasks.json"
+
+BLOOD_PROBE_MODES = (
+    "--env",
+    "--catalog",
+    "--search",
+    "--examples",
+    "--explain",
+    "--doctor",
+    "--gate",
+    "--health",
+    "--lsp",
+    "--review-pack",
+    "--check-wasm",
+)
+_BLOOD_PROBE_MODE_SET = frozenset(BLOOD_PROBE_MODES)
+_SHELL_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|\n])\s*")
 
 PLUGIN_ITEMS_TO_COPY = (
     "plugin.json",
@@ -351,6 +369,83 @@ def _parse_binary_pass(val: Any, context: str) -> int:
     raise ValueError(f"{context}: binary_pass must be bool or 0/1 int, got {val!r}")
 
 
+_PROBE_RUNNERS = frozenset({"python", "python3", "python.exe", "python3.exe", "py", "py.exe", "uv"})
+
+
+def _strip_outer_quotes(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+        return tok[1:-1]
+    return tok
+
+
+def _is_probe_script_token(tok: str) -> bool:
+    norm = _strip_outer_quotes(tok).replace("\\", "/")
+    return norm == "blood_probe.py" or norm.endswith("/blood_probe.py")
+
+
+def _count_probe_modes(cmdline: str) -> dict[str, int]:
+    """Count blood_probe.py mode flags per shell segment invoking blood_probe.py."""
+    counts: dict[str, int] = {}
+    for seg in _SHELL_SEG_SPLIT_RE.split(cmdline):
+        if "blood_probe.py" not in seg:
+            continue
+        try:
+            toks = shlex.split(seg, posix=False)
+        except ValueError:
+            toks = seg.split()
+        idx = 0
+        while idx < len(toks):
+            t_clean = _strip_outer_quotes(toks[idx])
+            t_base = t_clean.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if "=" in t_clean and t_clean.split("=", 1)[0].isidentifier():
+                idx += 1
+                continue
+            if t_base == "env":
+                idx += 1
+                while idx < len(toks):
+                    et = _strip_outer_quotes(toks[idx])
+                    if et == "--":
+                        idx += 1
+                        break
+                    if et in ("-u", "--unset", "-C", "--chdir"):
+                        idx += 2
+                        continue
+                    if et.startswith("-") or ("=" in et and et.split("=", 1)[0].isidentifier()):
+                        idx += 1
+                        continue
+                    break
+                continue
+            if t_base in ("uv", "uv.exe") and idx + 1 < len(toks) and _strip_outer_quotes(toks[idx + 1]) == "run":
+                idx += 2
+                while idx < len(toks) and _strip_outer_quotes(toks[idx]).startswith("-"):
+                    idx += 1
+                continue
+            break
+        if idx >= len(toks):
+            continue
+        head_tok = _strip_outer_quotes(toks[idx])
+        head_base = head_tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        probe_idx = -1
+        if _is_probe_script_token(head_tok):
+            probe_idx = idx
+        elif head_base in _PROBE_RUNNERS or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", head_base):
+            j = idx + 1
+            while j < len(toks) and _strip_outer_quotes(toks[j]).startswith("-"):
+                j += 1
+            if j < len(toks) and _is_probe_script_token(toks[j]):
+                probe_idx = j
+        if probe_idx < 0:
+            continue
+        for raw_tok in toks[probe_idx + 1 :]:
+            tok = _strip_outer_quotes(raw_tok)
+            if tok == "--":
+                break
+            flag = tok.split("=", 1)[0]
+            if flag in _BLOOD_PROBE_MODE_SET:
+                counts[flag] = counts.get(flag, 0) + 1
+    return counts
+
+
 def score_transcript(
     path: pathlib.Path,
     *,
@@ -370,6 +465,7 @@ def score_transcript(
     nonzero_cmd_count = 0
     search_web_calls = 0
     blood_probe_calls = 0
+    blood_probe_modes: dict[str, int] = {}
     skill_reads = 0
     hook_denials = 0
     hook_asks = 0
@@ -416,6 +512,8 @@ def score_transcript(
                 cmdline = _unquote_arg_str(args.get("CommandLine", ""))
                 if "blood_probe.py" in cmdline:
                     blood_probe_calls += 1
+                    for mode, cnt in _count_probe_modes(cmdline).items():
+                        blood_probe_modes[mode] = blood_probe_modes.get(mode, 0) + cnt
             elif name == "read_file":
                 fpath = _unquote_arg_str(args.get("Path", "")).replace("\\", "/")
                 if (
@@ -457,13 +555,14 @@ def score_transcript(
         "nonzero_cmd_count": nonzero_cmd_count,
         "search_web_calls": search_web_calls,
         "blood_probe_calls": blood_probe_calls,
+        "blood_probe_modes": blood_probe_modes,
         "skill_reads": skill_reads,
         "hook_denials": hook_denials,
         "hook_asks": hook_asks,
     }
 
 
-def grade_workspace(task_id: str, workspace: pathlib.Path) -> bool:
+def grade_workspace(task_id: str, workspace: pathlib.Path, *, timeout: float = 120.0) -> bool:
     # Ensure blood CLI is discoverable before spawning grade.py.
     get_blood_bin()
     try:
@@ -481,11 +580,11 @@ def grade_workspace(task_id: str, workspace: pathlib.Path) -> bool:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=60,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"grade.py timed out after 60s for task {task_id}") from exc
+        raise RuntimeError(f"grade.py timed out after {timeout}s for task {task_id}") from exc
     return proc.returncode == 0
 
 
@@ -526,6 +625,9 @@ def macro_summary(rows: list[dict[str, Any]], *, require_paired: bool = True) ->
 
 
 def cmd_score(args: argparse.Namespace) -> int:
+    grade_timeout = float(getattr(args, "grade_timeout", 120.0))
+    if grade_timeout <= 0:
+        raise ValueError(f"--grade-timeout must be > 0, got {grade_timeout}")
     rows: list[dict[str, Any]] = []
     if args.transcript:
         if not args.task or not args.arm:
@@ -534,7 +636,7 @@ def cmd_score(args: argparse.Namespace) -> int:
         if args.binary_pass is not None:
             bp: int | None = _parse_binary_pass(args.binary_pass, f"{args.arm}/{args.task}")
         elif args.workspace:
-            bp = 1 if grade_workspace(args.task, pathlib.Path(args.workspace)) else 0
+            bp = 1 if grade_workspace(args.task, pathlib.Path(args.workspace), timeout=grade_timeout) else 0
         else:
             bp = None
         rows.append(
@@ -561,7 +663,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             if "binary_pass" in entry and entry["binary_pass"] is not None:
                 bp = _parse_binary_pass(entry["binary_pass"], run_label)
             elif entry.get("workspace"):
-                bp = 1 if grade_workspace(str(entry["task_id"]), pathlib.Path(entry["workspace"])) else 0
+                bp = 1 if grade_workspace(str(entry["task_id"]), pathlib.Path(entry["workspace"]), timeout=grade_timeout) else 0
             else:
                 raise ValueError(f"run {run_label} needs binary_pass or workspace to grade")
             rows.append(
@@ -638,6 +740,7 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--arm", choices=("A", "B"), help="Arm label for single-transcript scoring.")
     p_score.add_argument("--workspace", help="Workspace to grade with grade.py if binary_pass is omitted.")
     p_score.add_argument("--binary-pass", type=int, choices=(0, 1), help="Explicit graded result (0 or 1).")
+    p_score.add_argument("--grade-timeout", type=float, default=120.0, help="Per-workspace grade.py timeout in seconds (default: 120).")
     p_score.add_argument("--results", help="JSON manifest/list of completed runs with transcript_path.")
     p_score.add_argument("--allow-contaminated-a", action="store_true", help="Exit 0 even if Arm A transcripts show agy-blood skill/probe/hook usage.")
     p_score.add_argument("--json", action="store_true", help="Emit JSON output.")

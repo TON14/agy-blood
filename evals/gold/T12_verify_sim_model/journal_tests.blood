@@ -1,0 +1,131 @@
+namespace t12_verify_sim_model
+
+priv fn next_rng(state: u64) -> u64 {
+    let x = state ^ (state << 13u64)
+    let y = x ^ (x >> 7u64)
+    y ^ (y << 17u64)
+}
+
+priv fn pick_key(idx: u64) -> str {
+    if idx == 0u64 {
+        "a"
+    } else if idx == 1u64 {
+        "ab"
+    } else if idx == 2u64 {
+        "k"
+    } else if idx == 3u64 {
+        "m"
+    } else {
+        "z"
+    }
+}
+
+priv fn pick_val(idx: u64) -> str {
+    if idx == 0u64 {
+        ""
+    } else if idx == 1u64 {
+        "one"
+    } else if idx == 2u64 {
+        "x=y=z"
+    } else if idx == 3u64 {
+        "=lead="
+    } else {
+        "tail="
+    }
+}
+
+test "journal matches reference model across seeded sequences" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let path = "/model_$seed.jlog"
+        let model: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+        let rng: u64 = seed ^ 0x9e3779b97f4a7c15u64
+        if rng == 0u64 {
+            rng = 1u64
+        }
+        let set_hits: u64 = 0u64
+        let del_hits: u64 = 0u64
+        let compact_hits: u64 = 0u64
+        let eq_val_hits: u64 = 0u64
+
+        assert journal_get(path, "a")? is .None
+        journal_compact(path)?
+
+        for _step in 0u64..32u64 {
+            rng = next_rng(rng)
+            let op = rng % 5u64
+            rng = next_rng(rng)
+            let k = pick_key(rng % 5u64)
+            rng = next_rng(rng)
+            let v = pick_val(rng % 5u64)
+            if op <= 1u64 {
+                journal_set(path, k, v)?
+                model.insert(k.clone(), v.clone())
+                set_hits += 1u64
+                if v == "x=y=z" || v == "=lead=" || v == "tail=" {
+                    eq_val_hits += 1u64
+                }
+            } else if op == 2u64 {
+                journal_delete(path, k)?
+                let _r = model.remove(k)
+                del_hits += 1u64
+            } else if op == 3u64 {
+                journal_compact(path)?
+                compact_hits += 1u64
+            }
+            for ki in 0u64..5u64 {
+                let ck = pick_key(ki)
+                let got = journal_get(path, ck)?
+                let want = model.get_view(ck)
+                match (got, want) {
+                    (.Some(gv), .Some(wv)) => assert gv == wv,
+                    (.None, .None) => {},
+                    _ => assert false,
+                }
+            }
+        }
+        assert set_hits > 0u64
+        assert del_hits > 0u64
+        assert compact_hits > 0u64
+        assert eq_val_hits > 0u64
+    }
+}
+
+test "journal delete compact and equals edge cases" {
+    provide { std.sys.MemFs } {
+        let p = "/edges.jlog"
+        assert journal_get(p, "a")? is .None
+        journal_compact(p)?
+
+        journal_set(p, "a", "x=y=z")?
+        journal_set(p, "b", "=lead=")?
+        journal_set(p, "c", "")?
+        journal_compact(p)?
+        match journal_get(p, "a")? {
+            .Some(v) => assert v == "x=y=z",
+            .None => assert false,
+        }
+        match journal_get(p, "b")? {
+            .Some(v) => assert v == "=lead=",
+            .None => assert false,
+        }
+        match journal_get(p, "c")? {
+            .Some(v) => assert v == "",
+            .None => assert false,
+        }
+
+        journal_delete(p, "a")?
+        assert journal_get(p, "a")? is .None
+        journal_compact(p)?
+        assert journal_get(p, "a")? is .None
+        match journal_get(p, "b")? {
+            .Some(v) => assert v == "=lead=",
+            .None => assert false,
+        }
+
+        journal_set(p, "a", "back=again")?
+        match journal_get(p, "a")? {
+            .Some(v) => assert v == "back=again",
+            .None => assert false,
+        }
+    }
+}

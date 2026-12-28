@@ -1,0 +1,7 @@
+Package {
+    name: "t11_simd_overflow_wasm"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["wasm_bounds_check_f32", "wasm_mix_hash_u32"]
+    } }
+}

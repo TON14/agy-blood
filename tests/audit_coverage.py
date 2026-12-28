@@ -13,23 +13,33 @@ Axes:
   5. budgets:           rules/AGENTS.md < 2048 B; every skills/*/SKILL.md < 6000 B
   6. live_probe:        Independent oracle parity for blood_probe.py --catalog,
                         --env, --doctor, --gate, --review-pack, --examples,
-                        --search (incl. --deep-guides, --scope refs & examples),
-                        --explain, --health, --lsp, and missing-blood exit
-  7. guard_parity:      blood_guard.py value-flag sets, UNAUDITED_CRYPTO_PKGS,
-                        and write_file/edit_file manifest guards vs live CLI
-                        help, hooks.json matcher, and rules/AGENTS.md
-  8. env_drift:         Every BLOOD_* env var in live help/guides covered by
+                        --search (incl. --deep-guides, --scope refs & examples,
+                        camelCase<->snake_case), --explain (list mode, errors.md
+                        & lint parity, relevance), --health, --lsp (hover, def,
+                        doc-symbols, ws-symbols, diagnostics, folding),
+                        --check-wasm, and missing-blood exit
+  7. guard_parity:      blood_guard.py value-flag sets, BLOOD_CMD_RE verb parity,
+                        UNAUDITED_CRYPTO_PKGS parity vs rules & evals/grade.py,
+                        and write_file/edit_file manifest/lint-config guards vs
+                        live CLI help, hooks.json matcher, and rules/AGENTS.md
+  8. env_drift:         Every BLOOD_* env var in live CLI/blood-dev help,
+                        guides, and share/skill docs covered by
                         blood_probe.BLOOD_ENV_KEYS
-  9. json_schemas:      Live `blood --json check|lint|test` (+ --dead + warning
-                        span + no_project) emit keys documented in
-                        skills/blood/SKILL.md and verify parser parity with
-                        blood_probe.parse_lint_diagnostics (not purely
-                        independent of blood_probe on this axis)
- 10. no_ghost_flags:    Every cited `blood ... <verb> ... --flag` in rules/,
-                        skills/, agents/, README.md, and hooks/ hints uses a
-                        live verb and live flag (incl. pkg subcommand-only
-                        flags, \-continued fenced blocks, and Windows paths);
-                        fails loudly on 0 parsed commands.
+  9. json_schemas:      Live `blood --json check|lint|test|build|map|show|bench`
+                        (+ --dead + warning span + no_project) emit keys
+                        documented in skills/blood/SKILL.md and verify parser
+                        parity with blood_probe.parse_lint_diagnostics (not
+                        purely independent of blood_probe on this axis)
+ 10. no_ghost_flags:    Every cited `blood ... <verb> ... --flag` AND every
+                        cited `blood_probe.py ... --flag` in rules/, skills/,
+                        agents/, README.md, and hooks/ hints uses a live verb
+                        and live flag (incl. pkg subcommand-only flags,
+                        \-continued fenced blocks, and Windows paths); fails
+                        loudly on 0 parsed commands.
+ 11. sig_accuracy:      Every concrete `std.<mod>.*` symbol cited in backticks
+                        across skills/**/*.md exists in live share/skill/std.sig
+                        (declarations, struct fields, enum variants, or module
+                        prefixes).
 
 The authoring coverage corpus intentionally excludes agents/blood-reviewer.md
 (only rules/ + skills/**/SKILL.md + skills/**/references/*.md).
@@ -38,6 +48,7 @@ The authoring coverage corpus intentionally excludes agents/blood-reviewer.md
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import os
 import re
@@ -158,9 +169,163 @@ ORACLE_DECL_RE = re.compile(
     r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(?:fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
     r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)"
 )
+ORACLE_FULL_DECL_RE = re.compile(
+    r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+)
 ORACLE_TOK_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
 FENCE_RE = re.compile(r"```([^\n`]*)\n([\s\S]*?)```")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+SIG_ACCURACY_MODS = (
+    "sys",
+    "perf",
+    "bytes",
+    "tasks",
+    "sync",
+    "sim",
+    "log",
+    "os",
+    "text",
+    "path",
+    "json",
+    "mem",
+)
+SIG_REF_RE = re.compile(
+    r"\bstd\.(?:" + "|".join(SIG_ACCURACY_MODS) + r")(?:\.[A-Za-z_][A-Za-z0-9_]*)+"
+)
+EXPLAIN_EXTRA_CODES = (
+    "redundant_self_copy",
+    "needless_clone",
+    "dead_provide_arena",
+    "needless_get_cloned",
+    "unmarked_copy",
+    "flip-visibility",
+    "unsupported_service_needs",
+    "multi_letter_generic",
+    "cache_keys",
+    "dbg_in_release",
+    "unsupported:closure",
+    "remove_front_in_loop",
+    "cache_inside_checkout",
+)
+
+
+def _encode_uleb128(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _wasm_section(sec_id: int, payload: bytes) -> bytes:
+    return bytes([sec_id]) + _encode_uleb128(len(payload)) + payload
+
+
+def _build_minimal_wasm(export_name: str = "add") -> bytes:
+    """Build a minimal valid 0-import Wasm module exporting a single `() -> i32` fn."""
+    type_sec = _wasm_section(1, b"\x01\x60\x00\x01\x7f")
+    func_sec = _wasm_section(3, b"\x01\x00")
+    name_b = export_name.encode("utf-8")
+    exp_sec = _wasm_section(7, b"\x01" + _encode_uleb128(len(name_b)) + name_b + b"\x00\x00")
+    body = b"\x00\x41\x2a\x0b"
+    code_sec = _wasm_section(10, b"\x01" + _encode_uleb128(len(body)) + body)
+    return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + exp_sec + code_sec
+
+
+def _locate_blood_dev_independent(blood_bin: Path) -> Path | None:
+    names = ("blood-dev.exe", "blood-dev") if (os.name == "nt" or sys.platform == "win32") else ("blood-dev",)
+    for name in names:
+        cand = blood_bin.parent / name
+        if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    which = shutil.which("blood-dev")
+    return Path(which) if which else None
+
+
+def extract_probe_flags_from_help(probe_path: Path | None = None) -> set[str]:
+    """Dynamically extract valid CLI option flags from `blood_probe.py --help`."""
+    target = probe_path or (ROOT / "scripts" / "blood_probe.py")
+    rc, out, _ = run_cmd([sys.executable, str(target), "--help"])
+    if rc != 0 or not out:
+        raise RuntimeError(f"blood_probe.py --help failed (rc={rc})")
+    flags: set[str] = set()
+    in_opts = False
+    for line in out.splitlines():
+        if line.startswith("options:"):
+            in_opts = True
+            continue
+        if in_opts and re.match(r"^\s{2}(?:-[a-zA-Z],\s+)?--[a-z][a-z0-9-]*", line):
+            m = re.search(r"--[a-z][a-z0-9-]*", line)
+            if m:
+                flags.add(m.group(0))
+    if not flags:
+        raise RuntimeError("blood_probe.py --help parsed zero option flags")
+    return flags
+
+
+def _split_top_level_commas(inner: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in inner:
+        if ch in "{[(<":
+            depth += 1
+        elif ch in "}])>" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                items.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    tok = "".join(cur).strip()
+    if tok:
+        items.append(tok)
+    return items
+
+
+def extract_std_sig_symbols_from_text(text: str) -> set[str]:
+    """Extract declared std symbols, struct fields, enum variants, and namespace prefixes."""
+    syms: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        dm = ORACLE_FULL_DECL_RE.match(line)
+        if not dm:
+            continue
+        kind, sym = dm.group(1), dm.group(2)
+        syms.add(sym)
+        parts = sym.split(".")
+        for i in range(1, len(parts)):
+            syms.add(".".join(parts[:i]))
+        if kind in ("struct", "enum"):
+            bstart = line.find("{")
+            bend = line.rfind("}")
+            if bstart != -1 and bend > bstart:
+                inner = line[bstart + 1 : bend].strip()
+                if inner and inner != "..":
+                    for item in _split_top_level_commas(inner):
+                        if kind == "struct":
+                            fm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:", item)
+                            if fm:
+                                syms.add(f"{sym}.{fm.group(1)}")
+                        else:
+                            for seg in re.findall(r"([A-Z][A-Za-z0-9_]*)\s*(?:\{[^}]*\}|\([^)]*\))?", item):
+                                syms.add(f"{sym}.{seg}")
+    return syms
+
+
+def extract_std_sig_symbols(sig_path: Path | None) -> set[str]:
+    if sig_path is None or not sig_path.is_file():
+        return set()
+    return extract_std_sig_symbols_from_text(sig_path.read_text(encoding="utf-8", errors="replace"))
 
 
 def run_cmd(
@@ -413,8 +578,17 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
     std_sig = (share_dir / "skill" / "std.sig") if share_dir else None
     pkg_sig = (share_dir / "skill" / "pkg.sig") if share_dir else None
 
-    all_help_and_guide = "\n".join([help_all, *verb_helps.values(), *guide_texts.values()])
-    live_env_vars = sorted(set(re.findall(r"\bBLOOD_[A-Z0-9_]+\b", all_help_and_guide)))
+    extra_env_chunks = [help_all, *verb_helps.values(), *guide_texts.values()]
+    blood_dev_bin = _locate_blood_dev_independent(blood_bin)
+    if blood_dev_bin is not None:
+        for flag in ("--help", "--help-all"):
+            drc, dout, derr = run_cmd([str(blood_dev_bin), flag])
+            if drc == 0 and (dout or derr):
+                extra_env_chunks.append(dout + "\n" + derr)
+    if share_dir is not None and (share_dir / "skill").is_dir():
+        for md in sorted((share_dir / "skill").rglob("*.md")):
+            extra_env_chunks.append(md.read_text(encoding="utf-8", errors="replace"))
+    live_env_vars = sorted(set(re.findall(r"\bBLOOD_[A-Z0-9_]+\b", "\n".join(extra_env_chunks))))
 
     return {
         "version": version,
@@ -423,6 +597,8 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
         "share_version_skew": share_skew,
         "std_sig": std_sig if (std_sig and std_sig.is_file()) else None,
         "pkg_sig": pkg_sig if (pkg_sig and pkg_sig.is_file()) else None,
+        "std_sig_symbols": extract_std_sig_symbols(std_sig if (std_sig and std_sig.is_file()) else None),
+        "valid_probe_flags": extract_probe_flags_from_help(),
         "verbs": verbs,
         "flags_by_verb": flags_by_verb,
         "value_flags_by_verb": value_flags_by_verb,
@@ -476,9 +652,19 @@ def ghost_flag_corpus() -> str:
             tree = ast.parse(hf.read_text(encoding="utf-8", errors="replace"), filename=str(hf))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    if "blood " in node.value and "`" in node.value:
+                    if ("blood " in node.value or "blood_probe.py" in node.value) and "`" in node.value:
                         chunks.append(node.value)
     return "\n".join(chunks)
+
+
+def skill_corpus_files() -> list[tuple[str, str]]:
+    skills_dir = ROOT / "skills"
+    if not skills_dir.is_dir():
+        return []
+    return [
+        (f.relative_to(ROOT).as_posix(), f.read_text(encoding="utf-8", errors="replace"))
+        for f in sorted(skills_dir.rglob("*.md"))
+    ]
 
 
 def score_regex(axis_name: str, corpus: str, items: list[tuple[str, str]]) -> dict:
@@ -528,6 +714,21 @@ def extract_rule_crypto_pkgs(rules_text: str) -> set[str]:
     return {p.replace("/", ".") for p in re.findall(r"\bpkg/([A-Za-z0-9_./-]+)", "\n".join(safety_lines))}
 
 
+def _load_grade_module():
+    path = ROOT / "evals" / "grade.py"
+    spec = importlib.util.spec_from_file_location("_agy_blood_audit_grade", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"failed to load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prev
+    return mod
+
+
 def check_guard_parity(snap: dict) -> dict:
     checks: list[tuple[str, bool, str]] = []
 
@@ -538,6 +739,15 @@ def check_guard_parity(snap: dict) -> dict:
             "guard.BLOOD_GLOBAL_VALUE_FLAGS",
             actual_globals == expected_globals,
             f"guard.BLOOD_GLOBAL_VALUE_FLAGS mismatch: extra={sorted(actual_globals - expected_globals)} missing={sorted(expected_globals - actual_globals)}",
+        )
+    )
+
+    missing_verbs = [v for v in snap["verbs"] if not blood_guard._has_search_cue(f"blood {v} example")]
+    checks.append(
+        (
+            "guard.blood_cmd_re_all_verbs",
+            not missing_verbs,
+            f"guard._has_search_cue missed live verbs: {missing_verbs}",
         )
     )
 
@@ -597,6 +807,16 @@ def check_guard_parity(snap: dict) -> dict:
         )
     )
 
+    grade_mod = _load_grade_module()
+    grade_pkgs = {p.replace("/", ".") for p in grade_mod.UNAUDITED_CRYPTO_TLS_PKGS}
+    checks.append(
+        (
+            "guard.grade_unaudited_crypto_tls_pkgs",
+            bool(grade_pkgs) and grade_pkgs == rule_pkgs and grade_pkgs == guard_pkgs,
+            f"evals/grade.py UNAUDITED_CRYPTO_TLS_PKGS mismatch: grade={sorted(grade_pkgs)} rules={sorted(rule_pkgs)} guard={sorted(guard_pkgs)}",
+        )
+    )
+
     cache_ask_ok = (
         blood_guard.check_run_command("blood cache prune").get("decision") == "ask"
         and blood_guard.check_run_command("blood cache prune --dry-run") == {}
@@ -640,6 +860,98 @@ def check_guard_parity(snap: dict) -> dict:
             "guard.manifest_guard_parity",
             manifest_ok,
             "blood_guard failed write_file/edit_file manifest guard parity check",
+        )
+    )
+
+    with tempfile.TemporaryDirectory() as gtmp:
+        ws_root = Path(gtmp) / "ws"
+        member = ws_root / "member"
+        member.mkdir(parents=True)
+        (ws_root / "workspace.blood").write_text('Workspace { members: ["member"] }\n', encoding="utf-8")
+        member_manifest = member / "package.blood"
+        member_manifest.write_text('Package { name: "member", caps: [] }\n', encoding="utf-8")
+        lint_cfg = member / "blood-lint.json"
+
+        v080_manifest_ok = (
+            blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": str(member_manifest),
+                            "Target": ", caps: []",
+                            "Replacement": "",
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ).get("decision") == "ask"
+            and blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(member_manifest),
+                            "Content": 'Package { name: "member", caps: [], ffi: Ffi { symbols: ["@indirect"] } }\n',
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ).get("decision") == "ask"
+            and blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(member_manifest),
+                            "Content": 'Package { name: "member", toolchain: "0.0.25", caps: [] }\n',
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ).get("decision") == "ask"
+            and blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(member_manifest),
+                            "Content": 'Package { name: "member", caps: [], deps: [Dep { name: "ui", source: .Blood }] }\n',
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ).get("decision") == "ask"
+            and blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(lint_cfg),
+                            "Content": '{"allow": ["SilentCatch"]}\n',
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ).get("decision") == "ask"
+            and blood_guard.evaluate(
+                {
+                    "toolCall": {
+                        "name": "write_file",
+                        "args": {
+                            "Path": str(member_manifest),
+                            "Content": 'Package { name: "member", caps: [], desc: "uses pkg/tls" }\n',
+                        },
+                    },
+                    "cwd": str(member),
+                }
+            ) == {}
+        )
+    checks.append(
+        (
+            "guard.manifest_guard_v080",
+            v080_manifest_ok,
+            "blood_guard failed v0.8.0 manifest/blood-lint.json parity check",
         )
     )
 
@@ -806,6 +1118,91 @@ def check_json_schemas(blood_bin: Path, pkg_ws: Path, empty_dir: Path) -> dict:
             )
         )
 
+    # 7. `blood --json build` without ENTRY -> refusal JSON
+    bld_rc, bld_out, _ = run_cmd([str(blood_bin), "--json", "build"], cwd=pkg_ws)
+    try:
+        bld_obj = json.loads(bld_out)
+    except json.JSONDecodeError:
+        bld_obj = {}
+    msg_ok = ("message" not in bld_obj) or isinstance(bld_obj.get("message"), str)
+    checks.append(
+        (
+            "build.no_entry_refusal",
+            bld_rc == 2
+            and isinstance(bld_obj, dict)
+            and bld_obj.get("ok") is False
+            and isinstance(bld_obj.get("error"), str)
+            and bool(bld_obj["error"])
+            and msg_ok,
+            f"build.no_entry_refusal failed: rc={bld_rc} payload={bld_obj}",
+        )
+    )
+
+    # 8. `blood --json map --hotspots --smells --deps`
+    map_rc, map_out, _ = run_cmd([str(blood_bin), "--json", "map", "--hotspots", "--smells", "--deps"], cwd=pkg_ws)
+    try:
+        map_obj = json.loads(map_out)
+    except json.JSONDecodeError:
+        map_obj = None
+    checks.append(
+        (
+            "map.hotspots_smells_deps",
+            map_rc == 0
+            and isinstance(map_obj, dict)
+            and map_obj.get("ok") is not False
+            and isinstance(map_obj.get("hotspots"), list)
+            and isinstance(map_obj.get("smells"), list)
+            and isinstance(map_obj.get("cycles"), list),
+            f"map.hotspots_smells_deps failed: rc={map_rc} keys={sorted(map_obj.keys()) if isinstance(map_obj, dict) else type(map_obj).__name__}",
+        )
+    )
+
+    # 9. `blood --json show main`
+    sh_rc, sh_out, _ = run_cmd([str(blood_bin), "--json", "show", "main"], cwd=pkg_ws)
+    try:
+        sh_obj = json.loads(sh_out)
+    except json.JSONDecodeError:
+        sh_obj = None
+    checks.append(
+        (
+            "show.main",
+            sh_rc == 0 and isinstance(sh_obj, dict) and sh_obj.get("ok") is True,
+            f"show.main failed: rc={sh_rc} payload={sh_obj}",
+        )
+    )
+
+    # 10. `blood --json bench`
+    with tempfile.TemporaryDirectory() as bench_tmp:
+        bep = Path(bench_tmp)
+        (bep / "package.blood").write_text('Package { name: "bchk" }\n', encoding="utf-8")
+        (bep / "main.blood").write_text(
+            "pub fn bench_id(mut b: std.perf.Bencher) -> u64 {\n"
+            "  let acc: u64 = 0u64;\n"
+            "  while b.step() { acc = acc + 1u64 }\n"
+            "  acc\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        bnc_rc, bnc_out, _ = run_cmd([str(blood_bin), "--json", "bench"], cwd=bep, timeout=30.0)
+        try:
+            bnc_obj = json.loads(bnc_out)
+        except json.JSONDecodeError:
+            bnc_obj = {}
+        benches = bnc_obj.get("benchmarks") if isinstance(bnc_obj, dict) else None
+        checks.append(
+            (
+                "bench.clean",
+                bnc_rc == 0
+                and isinstance(bnc_obj, dict)
+                and bnc_obj.get("ok") is True
+                and isinstance(benches, list)
+                and bool(benches)
+                and isinstance(benches[0], dict)
+                and isinstance(benches[0].get("stats"), dict),
+                f"bench.clean failed: rc={bnc_rc} keys={sorted(bnc_obj.keys()) if isinstance(bnc_obj, dict) else type(bnc_obj).__name__}",
+            )
+        )
+
     missing = [detail for _name, ok, detail in checks if not ok]
     found = len(checks) - len(missing)
     return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
@@ -853,13 +1250,29 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
         ("cli", "diff-asm", "cli"),
         ("guide", "concurrency", "guide"),
         ("std", "SlotMap", "std"),
+        ("std", "slot_map", "std"),
         ("pkg", "bsqlite", "packages"),
         ("refs", "HostEffectful", "refs"),
         ("refs", "str.clear", "refs"),
     ):
         src, sout, _ = run_cmd([sys.executable, str(probe), "--search", term, "--scope", scope, "--json"])
-        ok = src == 0 and bool(json.loads(sout).get(field))
+        payload = json.loads(sout) if sout.strip() else {}
+        hits = payload.get(field) if isinstance(payload, dict) else []
+        ok = src == 0 and bool(hits)
+        if ok and term == "slot_map":
+            ok = any("SlotMap" in str(h) for h in hits)
         checks.append((f"search.{scope}({term})", ok))
+
+    share_dir = snap.get("share_dir")
+    if share_dir is not None and (share_dir / "skill" / "SKILL.md").is_file():
+        sk_rc, sk_out, _ = run_cmd([sys.executable, str(probe), "--search", "Store-backed", "--scope", "refs", "--json"])
+        sk_refs = json.loads(sk_out).get("refs", []) if sk_out.strip() else []
+        checks.append(("search.refs(SKILL.md)", sk_rc == 0 and any("SKILL.md" in r for r in sk_refs)))
+    mig_24 = (share_dir / "migrations" / "to-0.0.24.blood") if share_dir is not None else None
+    if mig_24 is not None and mig_24.is_file():
+        mig_rc, mig_out, _ = run_cmd([sys.executable, str(probe), "--search", "from_srgb_u8", "--scope", "refs", "--json"])
+        mig_refs = json.loads(mig_out).get("refs", []) if mig_out.strip() else []
+        checks.append(("search.refs(to-0.0.24.blood)", mig_rc == 0 and any("to-0.0.24.blood" in r for r in mig_refs)))
 
     drc, dout, _ = run_cmd(
         [sys.executable, str(probe), "--search", "moved_read_param", "--scope", "guide", "--deep-guides", "--json"]
@@ -914,7 +1327,50 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
         exsc_data = json.loads(exsc_out) if exsc_out.strip() else {}
         checks.append(("search.examples", exsc_rc == 0 and bool(exsc_data.get("examples"))))
 
-    # --explain
+    # --explain (list mode, errors.md parity, extra lint/diag codes, relevance)
+    exl_rc, exl_out, _ = run_cmd([sys.executable, str(probe), "--explain", "--json"])
+    exl_data = json.loads(exl_out) if exl_out.strip() else {}
+    exl_codes_low = {str(c).lower() for c in exl_data.get("codes", [])}
+    checks.append(
+        (
+            "explain.list_mode",
+            exl_rc == 0
+            and exl_data.get("ok") is True
+            and exl_data.get("mode") == "list"
+            and int(exl_data.get("count", 0)) >= 140,
+        )
+    )
+    errors_md_path = (share_dir / "skill" / "references" / "errors.md") if share_dir is not None else None
+    if errors_md_path is None or not errors_md_path.is_file():
+        checks.append(("explain.errors_md_parity", False))
+    else:
+        err_codes = re.findall(r"^\|\s*`([a-z0-9_]+)`\s*\|", errors_md_path.read_text(encoding="utf-8", errors="replace"), re.M)
+        missing_err_codes = [c for c in err_codes if c.lower() not in exl_codes_low]
+        checks.append(("explain.errors_md_parity", bool(err_codes) and not missing_err_codes))
+
+    for code in EXPLAIN_EXTRA_CODES:
+        c_rc, c_out, _ = run_cmd([sys.executable, str(probe), "--explain", code, "--json"])
+        c_data = json.loads(c_out) if c_out.strip() else {}
+        c_matches = c_data.get("matches", []) if isinstance(c_data, dict) else []
+        ok = c_rc == 0 and c_data.get("ok") is True and bool(c_matches)
+        checks.append((f"explain.{code}", ok))
+        if code == "remove_front_in_loop":
+            blob = " ".join(f"{m.get('summary', '')} {m.get('fix', '')}" for m in c_matches if isinstance(m, dict))
+            checks.append(
+                (
+                    "explain.relevance_remove_front_in_loop",
+                    ok and ("remove(0)" in blob or "VecDeque" in blob) and "Bytes.truncate" not in blob,
+                )
+            )
+        elif code == "cache_inside_checkout":
+            blob = " ".join(f"{m.get('summary', '')} {m.get('fix', '')}" for m in c_matches if isinstance(m, dict))
+            checks.append(
+                (
+                    "explain.relevance_cache_inside_checkout",
+                    ok and "cache_inside_checkout" in blob and "blood --json build" not in blob,
+                )
+            )
+
     ex_rc, ex_out, _ = run_cmd([sys.executable, str(probe), "--explain", "moved_read_param", "--json"])
     checks.append(("explain.moved_read_param", ex_rc == 0 and bool(json.loads(ex_out).get("ok"))))
     ex_trap_rc, ex_trap_out, _ = run_cmd([sys.executable, str(probe), "--explain", "bounds_check", "--json"])
@@ -926,12 +1382,99 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
     h_rc, h_out, _ = run_cmd([sys.executable, str(probe), "--health", "--cwd", str(pkg_ws), "--json"])
     checks.append(("health.live", h_rc == 0 and bool(json.loads(h_out).get("ok"))))
 
-    # --lsp doc-symbols
+    # --lsp doc-symbols + hover + def + ws-symbols + diagnostics + folding
     lsp_rc, lsp_out, _ = run_cmd(
         [sys.executable, str(probe), "--lsp", "doc-symbols", "--cwd", str(pkg_ws), "--file", "main.blood", "--json"]
     )
     lsp_data = json.loads(lsp_out) if lsp_out.strip() else {}
     checks.append(("lsp.doc_symbols", lsp_rc == 0 and bool(lsp_data.get("ok")) and int(lsp_data.get("total", 0)) >= 1))
+
+    with tempfile.TemporaryDirectory() as lsp_tmp:
+        lp = Path(lsp_tmp)
+        (lp / "package.blood").write_text('Package { name: "lspchk" }\n', encoding="utf-8")
+        (lp / "main.blood").write_text(
+            "pub fn add(a: u64, b: u64) -> u64 {\n"
+            "  let x: u64 = a + b;\n"
+            "  x\n"
+            "}\n"
+            "pub fn main() -> u8 {\n"
+            "  let _y: u64 = add(1u64, 2u64);\n"
+            "  0u8\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (lp / "bad.blood").write_text('pub fn broken() -> u64 { "oops" }\n', encoding="utf-8")
+
+        hov_rc, hov_out, _ = run_cmd(
+            [sys.executable, str(probe), "--lsp", "hover", "--cwd", str(lp), "--file", "main.blood", "--line", "6", "--col", "17", "--json"]
+        )
+        hov_data = json.loads(hov_out) if hov_out.strip() else {}
+        checks.append(("lsp.hover", hov_rc == 0 and hov_data.get("ok") is True and bool(hov_data.get("hover"))))
+
+        def_rc, def_out, _ = run_cmd(
+            [sys.executable, str(probe), "--lsp", "def", "--cwd", str(lp), "--file", "main.blood", "--line", "6", "--col", "17", "--json"]
+        )
+        def_data = json.loads(def_out) if def_out.strip() else {}
+        checks.append(("lsp.def", def_rc == 0 and def_data.get("ok") is True and bool(def_data.get("locations"))))
+
+        ws_rc, ws_out, _ = run_cmd(
+            [sys.executable, str(probe), "--lsp", "ws-symbols", "--cwd", str(lp), "--file", "main.blood", "--query", "add", "--json"]
+        )
+        ws_data = json.loads(ws_out) if ws_out.strip() else {}
+        checks.append(("lsp.ws_symbols", ws_rc == 0 and ws_data.get("ok") is True and int(ws_data.get("total", 0)) >= 1))
+
+        dg_rc, dg_out, _ = run_cmd(
+            [sys.executable, str(probe), "--lsp", "diagnostics", "--cwd", str(lp), "--file", "bad.blood", "--json"]
+        )
+        dg_data = json.loads(dg_out) if dg_out.strip() else {}
+        checks.append(
+            (
+                "lsp.diagnostics",
+                dg_rc == 0
+                and dg_data.get("ok") is True
+                and int(dg_data.get("count", 0)) >= 1
+                and bool(dg_data.get("hints")),
+            )
+        )
+
+        fl_rc, fl_out, _ = run_cmd(
+            [sys.executable, str(probe), "--lsp", "folding", "--cwd", str(lp), "--file", "main.blood", "--json"]
+        )
+        fl_data = json.loads(fl_out) if fl_out.strip() else {}
+        checks.append(("lsp.folding", fl_rc == 0 and fl_data.get("ok") is True and int(fl_data.get("total", 0)) >= 1))
+
+    # --check-wasm (0-import pass, --require-export pass/fail)
+    with tempfile.TemporaryDirectory() as wasm_tmp:
+        wasm_file = Path(wasm_tmp) / "tiny.wasm"
+        wasm_file.write_bytes(_build_minimal_wasm("add"))
+        cw_rc, cw_out, _ = run_cmd(
+            [sys.executable, str(probe), "--check-wasm", str(wasm_file), "--zero-imports", "--json"]
+        )
+        cw_data = json.loads(cw_out) if cw_out.strip() else {}
+        checks.append(
+            (
+                "check_wasm.minimal_ok",
+                cw_rc == 0
+                and cw_data.get("ok") is True
+                and cw_data.get("import_count") == 0
+                and int(cw_data.get("raw_bytes", 0)) > 0
+                and int(cw_data.get("gzip_bytes", 0)) > 0,
+            )
+        )
+        cp_rc, cp_out, _ = run_cmd(
+            [sys.executable, str(probe), "--check-wasm", str(wasm_file), "--zero-imports", "--require-export", "add", "--json"]
+        )
+        checks.append(("check_wasm.require_export_pass", cp_rc == 0 and json.loads(cp_out).get("ok") is True))
+        cf_rc, cf_out, _ = run_cmd(
+            [sys.executable, str(probe), "--check-wasm", str(wasm_file), "--require-export", "nope", "--json"]
+        )
+        cf_data = json.loads(cf_out) if cf_out.strip() else {}
+        checks.append(
+            (
+                "check_wasm.require_export_fail",
+                cf_rc != 0 and cf_data.get("ok") is False and "nope" in cf_data.get("missing_exports", []),
+            )
+        )
 
     # --env
     erc, eout, _ = run_cmd([sys.executable, str(probe), "--env", "--cwd", str(pkg_ws), "--json"])
@@ -1091,6 +1634,89 @@ def _safe_split_shell(seg: str) -> list[str]:
         return seg.split()
 
 
+def check_probe_ghost_flags(corpus: str, valid_probe_flags: set[str]) -> tuple[int, list[str]]:
+    """Validate every cited `blood_probe.py ... --<flag>` against `blood_probe.py --help`."""
+    ghosts: list[str] = []
+    parsed = 0
+
+    def record(item: str) -> None:
+        if item not in ghosts:
+            ghosts.append(item)
+
+    for span in _extract_command_spans(corpus):
+        for seg in re.split(r"\s*&&\s*|\s*;\s*|\s+\|\s+|\s*\|\|\s*", span):
+            seg = re.split(r"\s+--\s+", seg, maxsplit=1)[0].strip()
+            if "blood_probe.py" not in seg:
+                continue
+            toks = _safe_split_shell(seg)
+            pidx = -1
+            for i, tok in enumerate(toks):
+                if tok.endswith("blood_probe.py"):
+                    pidx = i
+                    break
+            if pidx == -1:
+                continue
+            parsed += 1
+            for tok in toks[pidx + 1 :]:
+                if tok == "--":
+                    break
+                tok_clean = tok.strip("[]().,;")
+                fm = re.match(r"^(--[a-z][a-z0-9-]*)(?:=.*)?$", tok_clean)
+                if fm and fm.group(1) not in valid_probe_flags:
+                    record(f"probe:{fm.group(1)}")
+
+    # Also inspect rules prose shorthand like `blood_probe.py path ... (\`--search ...\`, \`--env\`)`.
+    for m in re.finditer(r"blood_probe\.py[^(;\n]{0,60}\(([^)]+)\)", corpus):
+        inner = m.group(1)
+        if "`--" not in inner:
+            continue
+        for bt in INLINE_CODE_RE.findall(inner):
+            for fl in re.findall(r"(?<![A-Za-z0-9_])(--[a-z][a-z0-9-]*)", bt):
+                parsed += 1
+                if fl not in valid_probe_flags:
+                    record(f"probe:{fl}")
+
+    return parsed, ghosts
+
+
+def check_sig_accuracy(skill_files: list[tuple[str, str]], sig_symbols: set[str]) -> dict:
+    """Confirm concrete backticked `std.<mod>.*` references in skills/**/*.md exist in std.sig."""
+    if not sig_symbols:
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: empty std.sig symbol set"]}
+
+    seen_refs: dict[str, str] = {}
+    for rel, text in skill_files:
+        for bm in INLINE_CODE_RE.finditer(text):
+            span = bm.group(1)
+            prefix_ctx = text[max(0, bm.start() - 12) : bm.start()].lower()
+            if re.search(r"\b(?:no|not|removed|never|avoid)\s+$", prefix_ctx):
+                continue
+            for rm in SIG_REF_RE.finditer(span):
+                sym = rm.group(0)
+                after = span[rm.end() : rm.end() + 2]
+                if after.startswith((".*", ".{", "<")):
+                    continue
+                before = span[max(0, rm.start() - 4) : rm.start()].lower()
+                if re.search(r"(?:no|not)\s+$", before):
+                    continue
+                parts = sym.split(".")
+                if any(p.lower() in ("foo", "bar", "baz") for p in parts):
+                    continue
+                seen_refs.setdefault(sym, rel)
+
+    if not seen_refs:
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: parsed 0 concrete std.* refs"]}
+
+    missing = [f"{sym} ({rel})" for sym, rel in sorted(seen_refs.items()) if sym not in sig_symbols]
+    found = len(seen_refs) - len(missing)
+    return {
+        "found": found,
+        "total": len(seen_refs),
+        "pct": round((found / len(seen_refs)) * 100.0, 1),
+        "missing": missing,
+    }
+
+
 def check_ghost_flags(
     corpus: str,
     flags_by_verb: dict[str, list[str]],
@@ -1098,6 +1724,7 @@ def check_ghost_flags(
     value_global_flags: set[str],
     pkg_only_flags: dict[str, set[str]] | None = None,
     value_flags_by_verb: dict[str, set[str]] | None = None,
+    valid_probe_flags: set[str] | None = None,
 ) -> dict:
     """Confirm every `blood ... <verb> ... --flag` exists on that verb (and pkg subcmd).
 
@@ -1198,19 +1825,26 @@ def check_ghost_flags(
                     if pkg_subcmd not in pkg_restrictions[fname]:
                         record(f"pkg:{pkg_subcmd}:{fname}")
 
+    probe_parsed = 0
+    if valid_probe_flags is not None:
+        probe_parsed, probe_ghosts = check_probe_ghost_flags(corpus, valid_probe_flags)
+        for pg in probe_ghosts:
+            record(pg)
+    total_parsed = parsed_commands + probe_parsed
+
     if parsed_commands == 0:
         return {
             "found": 0,
             "total": 0,
             "pct": 0.0,
-            "parsed_commands": 0,
+            "parsed_commands": total_parsed,
             "missing": ["no_ghost_flags: parsed 0 blood commands"],
         }
     return {
         "found": 0 if ghost_flags else 1,
         "total": 1,
         "pct": 0.0 if ghost_flags else 100.0,
-        "parsed_commands": parsed_commands,
+        "parsed_commands": total_parsed,
         "missing": ghost_flags,
     }
 
@@ -1252,6 +1886,11 @@ def evaluate(blood_bin: Path) -> dict:
                 snap["value_global_flags"],
                 pkg_only_flags=snap["pkg_only_flags"],
                 value_flags_by_verb=snap["value_flags_by_verb"],
+                valid_probe_flags=snap["valid_probe_flags"],
+            ),
+            "sig_accuracy": check_sig_accuracy(
+                skill_corpus_files(),
+                snap["std_sig_symbols"],
             ),
         }
 

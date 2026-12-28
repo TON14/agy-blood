@@ -1,0 +1,20 @@
+namespace t12_verify_sim_model
+
+// BUG 4: std.Tape test is refused under `blood test --release`, and does not test
+// delete tombstones, compaction preservation, or '=' inside values.
+test "journal smoke property" (seed: u64, mut t: std.Tape) {
+    let _s = seed
+    let pick = t.pick(2u64)
+    provide { std.sys.MemFs } {
+        let p = "/smoke.jlog"
+        if pick == 0u64 {
+            journal_set(p, "alpha", "one")?
+            match journal_get(p, "alpha")? {
+                .Some(v) => assert v == "one",
+                .None => assert false,
+            }
+        } else {
+            assert journal_get(p, "missing")? is .None
+        }
+    }
+}

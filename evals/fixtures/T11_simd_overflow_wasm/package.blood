@@ -1,0 +1,8 @@
+Package {
+    name: "t11_simd_overflow_wasm"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    } }
+}

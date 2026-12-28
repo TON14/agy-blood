@@ -1,0 +1,121 @@
+namespace t11_simd_overflow_wasm
+
+pub test "oracle bounds_min_max_finite handles empty, finite arrays, and tails" {
+    let empty: [f32; 0] = []
+    assert bounds_min_max_finite(empty) is .None
+
+    let single: [f32; 1] = [-7.5]
+    match bounds_min_max_finite(single) {
+        .Some((lo, hi)) => {
+            assert lo == -7.5
+            assert hi == -7.5
+        },
+        .None => assert false,
+    }
+
+    let vals: Vec<f32> = Vec.with_capacity<f32>(19u64)
+    for i in 0u64..19u64 {
+        vals.push(i.to_f32() - 8.5)
+    }
+    // Place extrema in the scalar tail (index 18) and first SIMD chunk (index 2).
+    vals[2] = -123.25
+    vals[18] = 456.75
+    match bounds_min_max_finite(vals.view_of()) {
+        .Some((lo, hi)) => {
+            assert lo == -123.25
+            assert hi == 456.75
+        },
+        .None => assert false,
+    }
+
+    let large: Vec<f32> = Vec.with_capacity<f32>(257u64)
+    for i in 0u64..257u64 {
+        large.push((i.to_f32() * 0.5) - 50.0)
+    }
+    match bounds_min_max_finite(large.view_of()) {
+        .Some((lo, hi)) => {
+            assert lo == -50.0
+            assert hi == 78.0
+        },
+        .None => assert false,
+    }
+}
+
+pub test "oracle bounds_min_max_finite rejects NaN and Inf in every lane and tail" {
+    // Short arrays (len < 4) containing NaN, +Inf, or -Inf.
+    let s_nan: [f32; 1] = [std.f32.NAN]
+    assert bounds_min_max_finite(s_nan) is .None
+    let s_inf: [f32; 1] = [std.f32.INFINITY]
+    assert bounds_min_max_finite(s_inf) is .None
+    let s_ninf: [f32; 1] = [std.f32.NEG_INFINITY]
+    assert bounds_min_max_finite(s_ninf) is .None
+    let two_nan: [f32; 2] = [1.0, std.f32.NAN]
+    assert bounds_min_max_finite(two_nan) is .None
+    let three_inf: [f32; 3] = [1.0, 2.0, std.f32.INFINITY]
+    assert bounds_min_max_finite(three_inf) is .None
+
+    // NaN in every SIMD lane (0, 1, 2, 3).
+    for lane in 0u64..4u64 {
+        let arr: [f32; 8] = [1.0, 2.0, -3.0, 4.0, 5.0, -6.0, 7.0, 8.0]
+        arr[lane] = std.f32.NAN
+        assert bounds_min_max_finite(arr) is .None
+    }
+
+    // NaN in second SIMD chunk and scalar tail positions.
+    let arr_mid: [f32; 10] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f32.NAN, 8.0, 9.0, 10.0]
+    assert bounds_min_max_finite(arr_mid) is .None
+    let arr_tail0: [f32; 5] = [1.0, 2.0, 3.0, 4.0, std.f32.NAN]
+    assert bounds_min_max_finite(arr_tail0) is .None
+    let arr_tail2: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, std.f32.NAN]
+    assert bounds_min_max_finite(arr_tail2) is .None
+
+    // +Inf and -Inf in SIMD lanes and tail (including both together in one chunk).
+    for lane in 0u64..4u64 {
+        let p: [f32; 4] = [1.0, -2.0, 3.0, -4.0]
+        p[lane] = std.f32.INFINITY
+        assert bounds_min_max_finite(p) is .None
+        let q: [f32; 4] = [1.0, -2.0, 3.0, -4.0]
+        q[lane] = std.f32.NEG_INFINITY
+        assert bounds_min_max_finite(q) is .None
+    }
+    let both_inf: [f32; 4] = [std.f32.NEG_INFINITY, 0.0, 0.0, std.f32.INFINITY]
+    assert bounds_min_max_finite(both_inf) is .None
+    let inf_tail: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, std.f32.INFINITY]
+    assert bounds_min_max_finite(inf_tail) is .None
+    let ninf_tail: [f32; 6] = [1.0, 2.0, 3.0, 4.0, std.f32.NEG_INFINITY, 5.0]
+    assert bounds_min_max_finite(ninf_tail) is .None
+}
+
+pub test "oracle mix_hash_u32 wraps cleanly without trapping" {
+    let empty: [u32; 0] = []
+    assert mix_hash_u32(empty, 0x12345678u32) == 0x12345678u32
+
+    let small: [u32; 3] = [1u32, 2u32, 3u32]
+    assert mix_hash_u32(small, 0u32) == expected_mix_hash(small, 0u32)
+
+    let big: [u32; 5] = [0xFFFFFFFFu32, 0xFFFFFFFFu32, 0x80000001u32, 0x12345678u32, 0xDEADBEEFu32]
+    let got_big = mix_hash_u32(big, 0xCAFEBABEu32)
+    assert got_big == expected_mix_hash(big, 0xCAFEBABEu32)
+
+    let many: Vec<u32> = Vec.with_capacity<u32>(64u64)
+    for i in 0u64..64u64 {
+        many.push(i.to_u32().wrapping_mul(0x9e3779b1u32).wrapping_add(0x7f4a7c15u32))
+    }
+    let got_many = mix_hash_u32(many.view_of(), 0xA5A5A5A5u32)
+    assert got_many == expected_mix_hash(many.view_of(), 0xA5A5A5A5u32)
+}
+
+pub test "oracle wasm exports reject null pointers cleanly" {
+    assert wasm_bounds_check_f32(.None, 0u32, .None, .None) == -1i32
+    assert wasm_bounds_check_f32(.None, 4u32, .None, .None) == -1i32
+    assert wasm_mix_hash_u32(.None, 0u32, 123u32) == 123u32
+    assert wasm_mix_hash_u32(.None, 5u32, 123u32) == 123u32
+}
+
+priv fn expected_mix_hash(xs: [u32], seed: u32) -> u32 {
+    let h: u32 = seed
+    for x in xs {
+        h = h.wrapping_mul(0x9e3779b1u32).wrapping_add(x)
+    }
+    h
+}

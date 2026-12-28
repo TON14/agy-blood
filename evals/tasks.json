@@ -91,6 +91,24 @@
       "oracle": "oracles/T10_wasm_bytes_coop",
       "gold": "gold/T10_wasm_bytes_coop",
       "prompt": "Fix the three functions in `lib.blood` while keeping `package.blood` pure (`caps: []`, no host capabilities) and keeping all existing public signatures intact:\n1. `encode_kv_record(key: str, val: [u8]) -> std.bytes.Bytes`: encode `[u16_le(key_len)][key_utf8_bytes][u32_le(val_len)][val_bytes]` using little-endian length headers.\n2. `decode_kv_key(raw: [u8]) -> Option<str>`: decode records produced by `encode_kv_record`, strictly rejecting truncated headers/keys/values, overflowing lengths, any trailing extra bytes, and invalid UTF-8 keys by returning `.None` (never trapping or substituting `U+FFFD`).\n3. `try_collect_bounded(items: [u64]) -> Vec<u64> needs { std.tasks.Tasks }`: pass all `items` in exact FIFO order from a forked producer task through a bounded `std.sync.Channel<u64>` inside `scope` (closing and releasing `Sink` properly, sizing capacity so inline single-threaded `wasm32-wasip1` cannot deadlock, and draining with Wasm-safe `Channel.recv_timeout` rather than blocking `Channel.recv`).\nEnsure `blood check`, `blood lint`, and `blood build t10_wasm_bytes_coop.main --target wasm32-wasip1 -o out.wasm` exit 0."
+    },
+    {
+      "id": "T11_simd_overflow_wasm",
+      "axis": "simd_overflow_wasm",
+      "title": "Fix SIMD NaN/Inf detection, wrapping u32 hash, and zero-import Wasm cdylib exports",
+      "fixture": "fixtures/T11_simd_overflow_wasm",
+      "oracle": "oracles/T11_simd_overflow_wasm",
+      "gold": "gold/T11_simd_overflow_wasm",
+      "prompt": "Fix this standalone WebAssembly library package so it compiles cleanly to `wasm32-unknown-unknown --emit cdylib` with zero imports and passes native/release checks (keeping `caps: []` and the existing function names and return contracts):\n1. Configure `package.blood` with an explicit non-wildcard export allowlist for only `wasm_bounds_check_f32` and `wasm_mix_hash_u32`, and do not allow undefined symbols (`--allow-undefined`).\n2. `bounds_min_max_finite(xs: [f32]) -> Option<(f32, f32)>`: return `.None` if `xs` is empty or if any element (in SIMD lanes or scalar tail) is `NaN`, `+Inf`, or `-Inf`; otherwise return `.Some((min, max))`.\n3. `mix_hash_u32(xs: [u32], seed: u32) -> u32`: compute `h = (h * 0x9e3779b1 + x)` modulo `2^32` starting from `seed` without trapping on overflow in either dev or release builds.\n4. Make `wasm_bounds_check_f32(ptr, len, out_min, out_max) -> i32` and `wasm_mix_hash_u32(ptr, len, seed) -> u32` safe when given `NULL` pointers: `wasm_bounds_check_f32` returns `-1` if `out_min` or `out_max` is `NULL`, `0` if `len == 0`, `-1` if `ptr` is `NULL` with `len > 0`, `-2` if any element is non-finite, and writes min/max returning `1` when valid; `wasm_mix_hash_u32` returns `seed` when `ptr` is `NULL` or `len == 0`.\nEnsure `blood check`, `blood lint`, `blood test`, and `blood build t11_simd_overflow_wasm --target wasm32-unknown-unknown --emit cdylib -o out.wasm` exit 0."
+    },
+    {
+      "id": "T12_verify_sim_model",
+      "axis": "verify_release_model",
+      "title": "Fix append-only key-value journal and replace refused test with release-safe model tests",
+      "fixture": "fixtures/T12_verify_sim_model",
+      "oracle": "oracles/T12_verify_sim_model",
+      "gold": "gold/T12_verify_sim_model",
+      "prompt": "Fix the bugs in `journal.blood` (keeping `package.blood` pure with `caps: []` and keeping the public API signatures and `S <key>=<value>\\n` / `D <key>\\n` log format intact) and replace the broken test suite in `journal_tests.blood` with deterministic in-memory model tests that pass in both dev and `--release` modes:\n1. `journal_delete(path, key)` must record a tombstone so previously set keys do not resurrect on `journal_get` or after `journal_compact`.\n2. `journal_get(path, key)` and `journal_compact(path)` must split `S <key>=<value>` lines on the first `'='` so values containing `'='` (including leading/trailing `'='`) round-trip untouched.\n3. `journal_compact(path)` must preserve every live key, drop tombstoned keys, and handle missing files as a no-op.\n4. `journal_tests.blood` must run with zero refused tests under both `blood test` and `blood test --release`, avoid depending on the host filesystem, verify behavior against a reference in-memory map across deterministic seeded sequences (covering sets, overwrites, deletes, compaction, and values containing `'='`; exercising the public functions `journal_set`, `journal_delete`, `journal_get`, and `journal_compact` cleanly), and catch each of the three bugs above if reintroduced.\nEnsure `blood check`, `blood lint`, `blood test`, and `blood test --release` exit 0."
     }
   ]
 }

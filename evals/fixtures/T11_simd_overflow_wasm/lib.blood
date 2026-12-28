@@ -1,0 +1,81 @@
+namespace t11_simd_overflow_wasm
+
+// BUG 1: uses f32x4 reduce_min/reduce_max without rejecting NaN or +/-Infinity.
+pub fn bounds_min_max_finite(xs: [f32]) -> Option<(f32, f32)> {
+    if xs.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let lo: f32 = xs[0]
+    let hi: f32 = xs[0]
+    while i + 4u64 <= xs.len() {
+        let v = std.simd.f32x4.load_slice(xs, i)
+        let vmin = std.simd.f32x4.reduce_min(v)
+        let vmax = std.simd.f32x4.reduce_max(v)
+        if vmin < lo { lo = vmin }
+        if vmax > hi { hi = vmax }
+        i += 4u64
+    }
+    while i < xs.len() {
+        let x = xs[i]
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        i += 1u64
+    }
+    .Some((lo, hi))
+}
+
+// BUG 2: omits wrapping overflow mode, so large inputs trap in both dev and release builds.
+pub fn mix_hash_u32(xs: [u32], seed: u32) -> u32 {
+    let h: u32 = seed
+    for x in xs {
+        h = h * 0x9e3779b1u32 + x
+    }
+    h
+}
+
+// BUG 3: non-nullable Ptr/MutPtr trap on NULL instead of returning -1, and non-finite returns 1.
+@export("wasm_bounds_check_f32")
+pub fn wasm_bounds_check_f32(
+    ptr: std.ffi.Ptr<f32>,
+    len: u32,
+    out_min: std.ffi.MutPtr<f32>,
+    out_max: std.ffi.MutPtr<f32>,
+) -> i32 {
+    if len == 0u32 {
+        return 0i32
+    }
+    let n: u64 = len.to_u64()
+    let buf: Vec<f32> = Vec.with_capacity<f32>(n)
+    provide { std.Unsafe } {
+        for i in 0u64..n {
+            buf.push(std.ffi.Ptr.read_at(ptr, i))
+        }
+    }
+    match bounds_min_max_finite(buf.view_of()) {
+        .None => 0i32,
+        .Some((lo, hi)) => {
+            provide { std.Unsafe } {
+                std.ffi.MutPtr.write(out_min, lo)
+                std.ffi.MutPtr.write(out_max, hi)
+            }
+            1i32
+        },
+    }
+}
+
+// BUG 4: non-nullable Ptr traps on NULL instead of returning seed.
+@export("wasm_mix_hash_u32")
+pub fn wasm_mix_hash_u32(ptr: std.ffi.Ptr<u32>, len: u32, seed: u32) -> u32 {
+    if len == 0u32 {
+        return seed
+    }
+    let n: u64 = len.to_u64()
+    let buf: Vec<u32> = Vec.with_capacity<u32>(n)
+    provide { std.Unsafe } {
+        for i in 0u64..n {
+            buf.push(std.ffi.Ptr.read_at(ptr, i))
+        }
+    }
+    mix_hash_u32(buf.view_of(), seed)
+}

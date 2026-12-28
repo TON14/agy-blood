@@ -88,17 +88,23 @@ SCP_GIT_RE = re.compile(r"^[^/@\s]+@[^:/\s]+:(.+)$")
 WIN_PKG_PREFIXES = frozenset({"pkg", "http", "tls", "bls", "jwt", "kzg", "merkle", "secp256k1"})
 BLOOD_WORD_RE = re.compile(r"\bblood\b")
 BLOOD_CMD_RE = re.compile(
-    r"\bblood\s+(?:v?\d+\.\d+(?:\.\d+)?|guide|cli|pkg|rewrite|check|lint|test|bench|profile|map|show)\b"
+    r"\bblood\s+(?:v?\d+\.\d+(?:\.\d+)?|cli|new|check|test|build|run|lint|map|show|profile|bench|pkg|toolchain|rewrite|load|cache|update|daemon|lsp|guide)\b"
 )
 BLOOD_IDENT_RE = re.compile(
     r"\.blood\b"
     r"|\bblood[-_](?:lang|lint|pkg|std|cli|toolchain|rewrite)\b"
+    r"|\bblood_(?:ui|last_trap_code|cdylib_last_trap|alloc|free|thread_enter)\b"
     r"|\bblood\.pkg\b"
     r"|\b(?:live_view|moved_read_param|region_escape_return|view_escapes|callee_facts)\b"
+    r"|\bstd\.(?:slotmap|securemap|orderedmap|btreemap|vecdeque|bitmatrix|worklist|mmaptable|sharedreadwritemap|nonzerou64|nonmaxu64|redacted|soa|jsonschema|sim|perf\.stats|bytes\.(?:bytes|reader|writer|byteset)|tasks\.tasks|sys\.(?:host|memfs|poll|uring|atomicfile|caps_snapshot))\b"
+    r"|\b(?:abi\.(?:c|metal|wgsl|hlsl|swift)|bind\.pack)\b"
     r"|\b(?:needs|fails)\s*\{\s*(?:std\.|pkg\.)"
 )
+BLOOD_MEDICAL_RE = re.compile(
+    r"\bblood\s+(?:donor|donation|pressure|sugar|glucose|count|bank|type|clot|cell|vessel|stream|transfusion)\b"
+)
 BLOOD_PARTNER_RE = re.compile(
-    r"\bstd\.(?!deviation\b|err\b|error\b)[a-z_]"
+    r"\bstd\.(?!deviation\b|dev\b|err\b|error\b|normal\b|mean\b|var\b|variance\b)[a-z_]"
     r"|\bpkg/[a-z0-9_-]+"
     r"|\b(?:needs|fails)\s*\{"
 )
@@ -106,13 +112,28 @@ BLOOD_PARTNER_RE = re.compile(
 
 def _has_search_cue(query: str) -> bool:
     ql = query.lower()
-    if (".blood" in ql or "blood-" in ql or "blood_" in ql or "blood.pkg" in ql or "_" in ql or "{" in ql) and BLOOD_IDENT_RE.search(ql):
+    if (
+        ".blood" in ql
+        or "blood-" in ql
+        or "blood_" in ql
+        or "blood.pkg" in ql
+        or "std." in ql
+        or "abi." in ql
+        or "bind." in ql
+        or "_" in ql
+        or "{" in ql
+    ) and BLOOD_IDENT_RE.search(ql):
         return True
     if "blood" not in ql:
         return False
     if BLOOD_CMD_RE.search(ql):
         return True
-    if ("std." in ql or "pkg/" in ql or "{" in ql) and BLOOD_WORD_RE.search(ql) and BLOOD_PARTNER_RE.search(ql):
+    if (
+        ("std." in ql or "pkg/" in ql or "{" in ql)
+        and not BLOOD_MEDICAL_RE.search(ql)
+        and BLOOD_WORD_RE.search(ql)
+        and BLOOD_PARTNER_RE.search(ql)
+    ):
         return True
     return False
 
@@ -812,17 +833,26 @@ def _extract_env_split_or_skip(tokens: list[str], i: int) -> tuple[str | None, i
             first = tok.split("=", 1)[1]
             tail = _join_shell_tokens(tokens[i + 1 :], windows=False) if i + 1 < n else ""
             return (f"{first} {tail}" if tail else first), n
-        if tok.startswith("-S") and len(tok) > 2:
-            first = tok[2:]
-            tail = _join_shell_tokens(tokens[i + 1 :], windows=False) if i + 1 < n else ""
-            return (f"{first} {tail}" if tail else first), n
-        if tok in value_flags:
-            i += 2
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            consumed_step = 1
+            for idx in range(1, len(tok)):
+                ch = tok[idx]
+                if ch == "S":
+                    if idx + 1 < len(tok):
+                        first = tok[idx + 1 :]
+                        tail = _join_shell_tokens(tokens[i + 1 :], windows=False) if i + 1 < n else ""
+                        return (f"{first} {tail}" if tail else first), n
+                    if i + 1 < n:
+                        tail = _join_shell_tokens(tokens[i + 2 :], windows=False) if i + 2 < n else ""
+                        return (f"{tokens[i + 1]} {tail}" if tail else tokens[i + 1]), n
+                    return None, n
+                if f"-{ch}" in value_flags:
+                    if idx + 1 >= len(tok):
+                        consumed_step = 2
+                    break
+            i += consumed_step
             continue
         if tok.startswith("--") and "=" in tok:
-            i += 1
-            continue
-        if len(tok) > 2 and tok[:2] in value_flags and not tok.startswith("--"):
             i += 1
             continue
         if tok.startswith("-"):
@@ -964,9 +994,13 @@ def _extract_chdir_from_wrapper(
     end: int,
     flags: tuple[str, ...],
     all_value_flags: frozenset[str] = frozenset(),
+    *,
+    stop_on_split_string: bool = False,
 ) -> str | None:
     """Extract directory argument from `-C DIR` / `--chdir=DIR` / `-D DIR` inside wrapper options."""
     chdir: str | None = None
+    short_chdir = {fl for fl in flags if len(fl) == 2 and fl.startswith("-")}
+    long_chdir = {fl for fl in flags if fl.startswith("--")}
     i = start
     while i < end:
         tok = tokens[i]
@@ -980,13 +1014,37 @@ def _extract_chdir_from_wrapper(
         if tok in all_value_flags:
             i += 2
             continue
-        for fl in flags:
-            if fl.startswith("--") and tok.startswith(fl + "="):
-                chdir = tok.split("=", 1)[1]
+        if tok.startswith("--"):
+            for fl in long_chdir:
+                if tok.startswith(fl + "="):
+                    chdir = tok.split("=", 1)[1]
+                    break
+            i += 1
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            step = 1
+            stop_scan = False
+            for idx in range(1, len(tok)):
+                ch = tok[idx]
+                fl = f"-{ch}"
+                if stop_on_split_string and ch == "S":
+                    stop_scan = True
+                    break
+                if fl in short_chdir:
+                    if idx + 1 < len(tok):
+                        chdir = tok[idx + 1 :]
+                    elif i + 1 < end:
+                        chdir = tokens[i + 1]
+                        step = 2
+                    break
+                if fl in all_value_flags:
+                    if idx + 1 >= len(tok):
+                        step = 2
+                    break
+            if stop_scan:
                 break
-            if len(fl) == 2 and fl.startswith("-") and tok.startswith(fl) and len(tok) > 2:
-                chdir = tok[2:]
-                break
+            i += step
+            continue
         i += 1
     return chdir
 
@@ -1002,28 +1060,127 @@ def _resolve_dir(target: str, base_cwd: str | None) -> str | None:
     return os.path.abspath(target if os.path.isabs(target) else os.path.join(base, target))
 
 
+_TOOLCHAIN_ENV_KEYS = frozenset({"BLOOD_TOOLCHAIN"})
+
+
+def _record_toolchain_env(tok: str, env_overrides: dict[str, str | None]) -> None:
+    if "=" in tok and ENV_ASSIGN_RE.match(tok):
+        key, val = tok.split("=", 1)
+        if key in _TOOLCHAIN_ENV_KEYS:
+            env_overrides[key] = val
+
+
+def _extract_toolchain_env_in_range(
+    tokens: list[str],
+    start: int,
+    end: int,
+    value_flags: frozenset[str],
+    env_overrides: dict[str, str | None],
+) -> None:
+    i = start
+    while i < end:
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok in ("-S", "--split-string") or tok.startswith("--split-string=") or (tok.startswith("-S") and len(tok) > 2):
+            break
+        if ENV_ASSIGN_RE.match(tok):
+            _record_toolchain_env(tok, env_overrides)
+            i += 1
+            continue
+        if tok in ("-i", "--ignore-environment"):
+            for key in _TOOLCHAIN_ENV_KEYS:
+                env_overrides[key] = None
+            i += 1
+            continue
+        if tok in ("-u", "--unset"):
+            if i + 1 < end and tokens[i + 1] in _TOOLCHAIN_ENV_KEYS:
+                env_overrides[tokens[i + 1]] = None
+            i += 2
+            continue
+        if tok.startswith("--unset="):
+            name = tok.split("=", 1)[1]
+            if name in _TOOLCHAIN_ENV_KEYS:
+                env_overrides[name] = None
+            i += 1
+            continue
+        if len(tok) > 2 and tok.startswith("-u"):
+            name = tok[2:]
+            if name in _TOOLCHAIN_ENV_KEYS:
+                env_overrides[name] = None
+            i += 1
+            continue
+        if tok in value_flags:
+            i += 2
+            continue
+        if tok.startswith("--") and "=" in tok:
+            i += 1
+            continue
+        if len(tok) > 2 and tok[:2] in value_flags and not tok.startswith("--"):
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
+            consumed_next = False
+            for idx in range(1, len(tok)):
+                ch = tok[idx]
+                if ch == "i":
+                    for key in _TOOLCHAIN_ENV_KEYS:
+                        env_overrides[key] = None
+                elif ch == "u":
+                    rest = tok[idx + 1 :]
+                    if rest:
+                        if rest in _TOOLCHAIN_ENV_KEYS:
+                            env_overrides[rest] = None
+                    elif i + 1 < end:
+                        if tokens[i + 1] in _TOOLCHAIN_ENV_KEYS:
+                            env_overrides[tokens[i + 1]] = None
+                        consumed_next = True
+                    break
+                elif f"-{ch}" in value_flags:
+                    if idx + 1 >= len(tok):
+                        consumed_next = True
+                    break
+                elif ch == "S":
+                    return
+            i += 2 if consumed_next else 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+
+
 def _extract_command_target(
     tokens: list[str],
     *,
     skip_env_opts: bool = False,
     raw_seg: str | None = None,
     base_cwd: str | None = None,
-) -> tuple[str, list[str] | str, bool, str | None] | None:
-    """Return (kind, args_or_cmd, preserve_bs, effective_cwd) or None."""
+    base_env: dict[str, str | None] | None = None,
+) -> tuple[str, list[str] | str, bool, str | None, dict[str, str | None]] | None:
+    """Return (kind, args_or_cmd, preserve_bs, effective_cwd, env_overrides) or None."""
     i = 0
     cmd_cwd = base_cwd
+    env_overrides: dict[str, str | None] = dict(base_env) if base_env else {}
     if skip_env_opts:
         split_cmd, next_i = _extract_env_split_or_skip(tokens, 0)
-        env_cd = _extract_chdir_from_wrapper(tokens, 0, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"])
+        _extract_toolchain_env_in_range(tokens, 0, next_i, WRAPPER_VALUE_FLAGS["env"], env_overrides)
+        env_cd = _extract_chdir_from_wrapper(
+            tokens, 0, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"], stop_on_split_string=True
+        )
         if env_cd:
             cmd_cwd = _resolve_dir(env_cd, cmd_cwd)
         if split_cmd is not None:
-            return ("env_s", split_cmd, False, cmd_cwd)
+            return ("env_s", split_cmd, False, cmd_cwd, env_overrides)
         i = next_i
     n = len(tokens)
     while i < n:
         tok = tokens[i]
-        if tok in SHELL_KEYWORDS or ENV_ASSIGN_RE.match(tok):
+        if tok in SHELL_KEYWORDS:
+            i += 1
+            continue
+        if ENV_ASSIGN_RE.match(tok):
+            _record_toolchain_env(tok, env_overrides)
             i += 1
             continue
         base = tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
@@ -1032,15 +1189,18 @@ def _extract_command_target(
             if j < n and tokens[j] == "--":
                 j += 1
             if j < n:
-                return ("shell_c", _join_shell_tokens(tokens[j:], windows=False), False, cmd_cwd)
+                return ("shell_c", _join_shell_tokens(tokens[j:], windows=False), False, cmd_cwd, env_overrides)
             return None
         if base == "env":
             split_cmd, next_i = _extract_env_split_or_skip(tokens, i + 1)
-            env_cd = _extract_chdir_from_wrapper(tokens, i + 1, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"])
+            _extract_toolchain_env_in_range(tokens, i + 1, next_i, WRAPPER_VALUE_FLAGS["env"], env_overrides)
+            env_cd = _extract_chdir_from_wrapper(
+                tokens, i + 1, next_i, ("-C", "--chdir"), WRAPPER_VALUE_FLAGS["env"], stop_on_split_string=True
+            )
             if env_cd:
                 cmd_cwd = _resolve_dir(env_cd, cmd_cwd)
             if split_cmd is not None:
-                return ("env_s", split_cmd, False, cmd_cwd)
+                return ("env_s", split_cmd, False, cmd_cwd, env_overrides)
             i = next_i
             continue
         if base == "command":
@@ -1084,22 +1244,22 @@ def _extract_command_target(
         if base in SHELL_CMDS:
             inner = _extract_shell_c_arg(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, False, cmd_cwd)
+                return ("shell_c", inner, False, cmd_cwd, env_overrides)
             return None
         if base in POWERSHELL_CMDS:
             raw_inner = _extract_raw_win_tail(raw_seg, base, is_powershell=True)
             inner = raw_inner if raw_inner is not None else _extract_powershell_cmd(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, True, cmd_cwd)
+                return ("shell_c", inner, True, cmd_cwd, env_overrides)
             return None
         if base in CMD_CMDS:
             raw_inner = _extract_raw_win_tail(raw_seg, base, is_powershell=False)
             inner = raw_inner if raw_inner is not None else _extract_cmd_exe_cmd(tokens[i + 1 :])
             if inner is not None:
-                return ("shell_c", inner, True, cmd_cwd)
+                return ("shell_c", inner, True, cmd_cwd, env_overrides)
             return None
         if base in ("blood", "blood.exe"):
-            return ("blood", tokens[i + 1 :], False, cmd_cwd)
+            return ("blood", tokens[i + 1 :], False, cmd_cwd, env_overrides)
         return None
     return None
 
@@ -1149,7 +1309,7 @@ def _is_unaudited_path(val: str, *, _check_query: bool = True) -> bool:
         for pair in re.split(r"[&?]", qpart):
             if "=" in pair:
                 k, v = pair.split("=", 1)
-                if k in ("subdir", "path", "pkg", "dir") and v:
+                if k in ("subdir", "path", "pkg", "dir", "sub_path", "subpath", "folder", "directory") and v:
                     decoded = _unquote_bounded(v)
                     if _is_unaudited_path(decoded, _check_query=False):
                         return True
@@ -1222,42 +1382,95 @@ def _find_unaudited_pkg(rest: list[str]) -> str | None:
     return None
 
 
-def _is_rewrite_pass_enabled(pass_name: str, cwd: str | None = None) -> bool:
+_PROBE_CACHE: object | None = None
+_PROBE_FAILED = False
+
+
+def _load_blood_probe():
+    """Lazily load and cache sibling scripts/blood_probe.py without mutating sys.path/sys.modules."""
+    global _PROBE_CACHE, _PROBE_FAILED
+    if _PROBE_CACHE is not None:
+        return _PROBE_CACHE
+    if _PROBE_FAILED:
+        return None
+    try:
+        import importlib.util
+        from pathlib import Path
+
+        probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+        spec = importlib.util.spec_from_file_location("_agy_blood_probe_guard", probe_path)
+        if spec is None or spec.loader is None:
+            _PROBE_FAILED = True
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PROBE_CACHE = mod
+        return mod
+    except Exception:
+        _PROBE_FAILED = True
+        return None
+
+
+def _is_rewrite_pass_enabled(
+    pass_name: str,
+    cwd: str | None = None,
+    env_overrides: dict[str, str | None] | None = None,
+) -> bool:
     """Query live `blood rewrite --list`; returns False (fail-safe deny) if missing/failed."""
-    import importlib.util
+    import subprocess
     from pathlib import Path
 
-    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+    probe = _load_blood_probe()
+    if probe is None:
+        return False
     try:
-        spec = importlib.util.spec_from_file_location("_agy_blood_probe_guard_pass", probe_path)
-        if spec is None or spec.loader is None:
-            return False
-        probe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(probe)
         blood_bin = probe.locate_blood()
         if blood_bin is None:
             return False
         cwd_path = Path(cwd) if isinstance(cwd, str) and cwd else None
-        passes, err = probe.fetch_rewrite_passes(blood_bin, cwd=cwd_path, timeout=2.0)
-        return err is None and pass_name in passes
+        merged_env = os.environ.copy()
+        if env_overrides:
+            for k, v in env_overrides.items():
+                if v is None:
+                    merged_env.pop(k, None)
+                else:
+                    merged_env[k] = v
+        merged_env["BLOOD_TOOLCHAIN_AUTO"] = "0"
+        merged_env["BLOOD_OFFLINE"] = "1"
+        proc = subprocess.run(
+            [str(blood_bin), "rewrite", "--list"],
+            cwd=str(cwd_path) if cwd_path else None,
+            env=merged_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        out = "\n".join(part for part in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if part)
+        passes = [
+            line.strip()
+            for line in out.splitlines()
+            if probe.PASS_NAME_RE.match(line.strip())
+        ]
+        return pass_name in passes
     except Exception:
         return False
 
 
 def _is_git_tree_dirty(cwd: str | None) -> bool:
     """Return True if cwd is inside a git repo with modified or untracked files (fails open)."""
-    import importlib.util
     from pathlib import Path
 
     if not cwd:
         return False
-    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
+    probe = _load_blood_probe()
+    if probe is None:
+        return False
     try:
-        spec = importlib.util.spec_from_file_location("_agy_blood_probe_guard_git", probe_path)
-        if spec is None or spec.loader is None:
-            return False
-        probe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(probe)
         info = probe.inspect_git_status(Path(cwd))
         return bool(info.get("in_repo")) and int(info.get("total_changed", 0)) > 0
     except Exception:
@@ -1337,6 +1550,7 @@ def check_run_command(
     _preserve_bs: bool = False,
     _cwd: str | None = None,
     _skip_env_opts: bool = False,
+    _env_overrides: dict[str, str | None] | None = None,
 ) -> dict:
     if _depth > 5:
         if "blood" in cmd.lower() or _has_obfuscation_chars(cmd):
@@ -1379,6 +1593,7 @@ def check_run_command(
             skip_env_opts=(_skip_env_opts and cur_seg_idx == 0),
             raw_seg=seg,
             base_cwd=effective_cwd,
+            base_env=_env_overrides,
         )
         if target is None and _preserve_bs and "\\" in seg:
             # On Windows, POSIX shells (Git Bash / MSYS2) still interpret `b\lood` escapes.
@@ -1388,10 +1603,11 @@ def check_run_command(
                 skip_env_opts=(_skip_env_opts and cur_seg_idx == 0),
                 raw_seg=seg,
                 base_cwd=effective_cwd,
+                base_env=_env_overrides,
             )
         if target is None:
             continue
-        kind, payload_arg, child_preserve_bs, cmd_cwd = target
+        kind, payload_arg, child_preserve_bs, cmd_cwd, cmd_env = target
         if kind in ("shell_c", "env_s"):
             inner_res = check_run_command(
                 str(payload_arg),
@@ -1399,6 +1615,7 @@ def check_run_command(
                 _preserve_bs=child_preserve_bs,
                 _cwd=cmd_cwd,
                 _skip_env_opts=(kind == "env_s"),
+                _env_overrides=cmd_env or None,
             )
             if inner_res.get("decision") == "deny":
                 return inner_res
@@ -1444,7 +1661,7 @@ def check_run_command(
                     j += 2
                     continue
                 j += 1
-            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", cmd_cwd):
+            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", cmd_cwd, cmd_env or None):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -1539,21 +1756,14 @@ def check_run_command(
 
 def _has_blood_root(payload: dict) -> tuple[bool, str]:
     """Lazily detect Blood workspace roots without importing blood_probe on normal calls."""
-    import importlib.util
     import shlex
     import subprocess
     from pathlib import Path
 
-    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
-    try:
-        spec = importlib.util.spec_from_file_location("_agy_blood_probe_guard", probe_path)
-        if spec is None or spec.loader is None:
-            return False, ""
-        probe = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(probe)
-    except Exception:
+    probe = _load_blood_probe()
+    if probe is None:
         return False, ""
-
+    probe_path = Path(__file__).resolve().parent.parent / "scripts" / "blood_probe.py"
     candidates = probe.ordered_payload_candidates(payload)
     if not probe.has_blood_root(candidates):
         return False, ""
@@ -1583,7 +1793,9 @@ def check_search_web(query: str, payload: dict) -> dict:
 
 
 _DEP_VALUE_FIELDS = frozenset({"path", "git", "url", "subdir", "source", "pkg", "package"})
+_PROSE_MANIFEST_FIELDS = frozenset({"desc", "description", "summary", "readme", "homepage", "license", "author"})
 _MANIFEST_PUNCT = frozenset({"{", "}", "[", "]", ":", ","})
+_CRITICAL_LINT_NORMS = frozenset({"silentcatch", "emptycatchswallow"})
 
 
 def _tokenize_manifest(text: str) -> list[tuple[str, str]]:
@@ -1715,25 +1927,43 @@ def _unaudited_manifest_ask(base: str, lit: str) -> dict:
     }
 
 
-def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, bool]:
+def _new_manifest_frame(
+    kind: str,
+    tag: str | None = None,
+    *,
+    is_symbols: bool = False,
+    is_grant_via: bool = False,
+    is_allow_callbacks: bool = False,
+) -> dict:
+    return {
+        "kind": kind,
+        "tag": tag,
+        "field": None,
+        "has_caps": False,
+        "has_toolchain": False,
+        "dep_name": None,
+        "has_local_path": False,
+        "dep_source_tag": None,
+        "pending_source_dot": False,
+        "has_allow_ffi_true": False,
+        "allow_callbacks_vals": set(),
+        "prev_str": None,
+        "is_symbols": is_symbols,
+        "is_grant_via": is_grant_via,
+        "is_allow_callbacks": is_allow_callbacks,
+    }
+
+
+def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, bool, bool]:
     """Walk tokenized manifest snippet once.
 
-    Returns `(ask_decision_or_none, saw_package, package_missing_caps)`.
+    Returns `(ask_decision_or_none, saw_package, package_missing_caps, package_has_toolchain)`.
     """
     tokens = _tokenize_manifest(snip)
-    stack: list[dict] = [
-        {
-            "kind": "root",
-            "tag": None,
-            "field": None,
-            "has_caps": False,
-            "prev_str": None,
-            "is_symbols": False,
-            "is_grant_via": False,
-        }
-    ]
+    stack: list[dict] = [_new_manifest_frame("root")]
     saw_package = False
     package_missing_caps = False
+    package_has_toolchain = False
     prev_tok: tuple[str, str] | None = None
     prev_prev_tok: tuple[str, str] | None = None
 
@@ -1741,79 +1971,125 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
         top = stack[-1]
 
         if kind == "PUNCT" and val == ":":
+            top["pending_source_dot"] = False
             if prev_tok is not None and prev_tok[0] == "IDENT" and prev_prev_tok != ("OTHER", "."):
                 field_name = prev_tok[1]
                 top["field"] = field_name
-                if field_name == "caps" and top["kind"] == "{" and top["tag"] == "Package":
-                    top["has_caps"] = True
+                if top["kind"] == "{" and top["tag"] == "Package":
+                    if field_name == "caps":
+                        top["has_caps"] = True
+                    elif field_name == "toolchain":
+                        top["has_toolchain"] = True
             else:
                 top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
         elif kind == "PUNCT" and val == "{":
+            top["pending_source_dot"] = False
             tag = prev_tok[1] if (prev_tok is not None and prev_tok[0] == "IDENT") else None
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
             if tag == "Package":
                 saw_package = True
-            stack.append(
-                {
-                    "kind": "{",
-                    "tag": tag,
-                    "field": None,
-                    "has_caps": False,
-                    "prev_str": None,
-                    "is_symbols": False,
-                    "is_grant_via": False,
-                }
-            )
+            stack.append(_new_manifest_frame("{", tag))
         elif kind == "PUNCT" and val == "[":
+            top["pending_source_dot"] = False
             is_symbols = top["field"] == "symbols"
             is_grant_via = top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "via"
+            is_allow_callbacks = top["kind"] == "{" and top["tag"] == "Dep" and top["field"] == "allow_callbacks"
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
             stack.append(
-                {
-                    "kind": "[",
-                    "tag": None,
-                    "field": None,
-                    "has_caps": False,
-                    "prev_str": None,
-                    "is_symbols": is_symbols,
-                    "is_grant_via": is_grant_via,
-                }
+                _new_manifest_frame(
+                    "[",
+                    is_symbols=is_symbols,
+                    is_grant_via=is_grant_via,
+                    is_allow_callbacks=is_allow_callbacks,
+                )
             )
         elif kind == "PUNCT" and val == "}":
+            top["pending_source_dot"] = False
             if len(stack) > 1 and stack[-1]["kind"] == "{":
                 popped = stack.pop()
-                if popped["tag"] == "Package" and not popped["has_caps"]:
-                    package_missing_caps = True
+                if popped["tag"] == "Package":
+                    if not popped["has_caps"]:
+                        package_missing_caps = True
+                    if popped["has_toolchain"]:
+                        package_has_toolchain = True
+                elif popped["tag"] == "Dep" and not popped["has_local_path"] and popped["dep_source_tag"] != ".Path":
+                    dep_name = popped["dep_name"]
+                    if dep_name == "ui":
+                        missing: list[str] = []
+                        if not popped["has_allow_ffi_true"]:
+                            missing.append("`allow_ffi: true`")
+                        if "blood_ui_live_relayout_cb" not in popped["allow_callbacks_vals"]:
+                            missing.append('`allow_callbacks: ["blood_ui_live_relayout_cb"]`')
+                        if missing:
+                            return (
+                                {
+                                    "decision": "ask",
+                                    "reason": (
+                                        f'Manifest edit to `{base}` declares `Dep {{ name: "ui" }}` missing '
+                                        f"{' and '.join(missing)}. Confirm this change?"
+                                    ),
+                                },
+                                saw_package,
+                                package_missing_caps,
+                                package_has_toolchain,
+                            )
+                    elif dep_name == "ui.app" and not popped["has_allow_ffi_true"]:
+                        return (
+                            {
+                                "decision": "ask",
+                                "reason": (
+                                    f'Manifest edit to `{base}` declares `Dep {{ name: "ui.app" }}` missing '
+                                    "`allow_ffi: true`. Confirm this change?"
+                                ),
+                            },
+                            saw_package,
+                            package_missing_caps,
+                            package_has_toolchain,
+                        )
             stack[-1]["field"] = None
             if stack[-1]["kind"] == "[":
                 stack[-1]["prev_str"] = None
         elif kind == "PUNCT" and val == "]":
+            top["pending_source_dot"] = False
             if len(stack) > 1 and stack[-1]["kind"] == "[":
                 stack.pop()
             stack[-1]["field"] = None
             if stack[-1]["kind"] == "[":
                 stack[-1]["prev_str"] = None
         elif kind == "STR":
+            top["pending_source_dot"] = False
             cur_field = top["field"]
-            # Check 2: Wildcard entry in balanced `symbols: [...]`
-            if top["kind"] == "[" and top["is_symbols"] and "*" in val:
+            # Check 2: Wildcard or @indirect entry in balanced `symbols: [...]`
+            if top["kind"] == "[" and top["is_symbols"] and ("*" in val or val == "@indirect"):
+                reason = (
+                    f"Manifest edit to `{base}` uses wildcard `ffi.symbols` entry `{val}`. "
+                    "Prefer an explicit symbol allowlist. Confirm this change?"
+                    if "*" in val
+                    else (
+                        f"Manifest edit to `{base}` enables `{val}` in `ffi.symbols`, which permits "
+                        "indirect C calls. Confirm this change?"
+                    )
+                )
                 return (
-                    {
-                        "decision": "ask",
-                        "reason": (
-                            f"Manifest edit to `{base}` uses wildcard `ffi.symbols` entry `{val}`. "
-                            "Prefer an explicit symbol allowlist. Confirm this change?"
-                        ),
-                    },
+                    {"decision": "ask", "reason": reason},
                     saw_package,
                     package_missing_caps,
+                    package_has_toolchain,
                 )
+            if top["kind"] == "{" and top["tag"] == "Dep":
+                if cur_field == "name":
+                    top["dep_name"] = val
+                elif cur_field == "path":
+                    top["has_local_path"] = True
+            if top["kind"] == "[" and top["is_allow_callbacks"] and len(stack) >= 2:
+                stack[-2]["allow_callbacks_vals"].add(val)
+
             # Check 1: Unaudited crypto/TLS reference
             check_unaudited = False
             if cur_field in _DEP_VALUE_FIELDS:
@@ -1822,29 +2098,52 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
                 check_unaudited = True
             elif cur_field == "via" and top["kind"] == "{" and top["tag"] == "Grant":
                 check_unaudited = True
-            elif ("/" in val) or ("\\" in val):
+            elif (
+                (("/" in val) or ("\\" in val))
+                and not any(ch.isspace() for ch in val)
+                and cur_field not in _PROSE_MANIFEST_FIELDS
+            ):
                 check_unaudited = True
 
             if check_unaudited and _is_unaudited_path(val):
-                return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps
+                return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps, package_has_toolchain
 
             if top["kind"] == "[" and top["is_grant_via"]:
                 if _is_unaudited_path(val):
-                    return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps
+                    return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps, package_has_toolchain
                 prev_s = top["prev_str"]
                 if isinstance(prev_s, str):
                     joined = f"{prev_s}/{val}"
                     if _is_unaudited_path(joined):
-                        return _unaudited_manifest_ask(base, joined), saw_package, package_missing_caps
+                        return _unaudited_manifest_ask(base, joined), saw_package, package_missing_caps, package_has_toolchain
                 top["prev_str"] = val
             elif top["kind"] == "[":
                 top["prev_str"] = None
 
             top["field"] = None
         elif kind == "PUNCT" and val == ",":
+            top["pending_source_dot"] = False
             top["field"] = None
             # Keep `prev_str` across commas inside `Grant { via: [...] }` lists.
+        elif kind == "IDENT":
+            if top["kind"] == "{" and top["tag"] == "Dep":
+                if top["field"] == "allow_ffi":
+                    top["has_allow_ffi_true"] = (val == "true")
+                elif top["pending_source_dot"]:
+                    top["dep_source_tag"] = f".{val}"
+                    if val == "Path":
+                        top["has_local_path"] = True
+                elif top["field"] == "source":
+                    top["dep_source_tag"] = val
+            top["pending_source_dot"] = False
+            top["field"] = None
+            if top["kind"] == "[":
+                top["prev_str"] = None
+        elif kind == "OTHER" and val == "." and top["kind"] == "{" and top["tag"] == "Dep" and top["field"] == "source":
+            top["pending_source_dot"] = True
+            top["field"] = None
         else:
+            top["pending_source_dot"] = False
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
@@ -1853,19 +2152,257 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
         prev_tok = (kind, val)
 
     for frame in stack[1:]:
-        if frame["kind"] == "{" and frame["tag"] == "Package" and not frame["has_caps"]:
-            package_missing_caps = True
+        if frame["kind"] == "{" and frame["tag"] == "Package":
+            if not frame["has_caps"]:
+                package_missing_caps = True
+            if frame["has_toolchain"]:
+                package_has_toolchain = True
 
-    return None, saw_package, package_missing_caps
+    return None, saw_package, package_missing_caps, package_has_toolchain
+
+
+def _reconstruct_edit_text(target_path: str, args: dict) -> str | None:
+    """Simulate applying edit_file Target/Replacement or Edits atomically to the original file."""
+    if not os.path.isfile(target_path):
+        return None
+    try:
+        with open(target_path, encoding="utf-8", errors="replace") as fh:
+            orig_text = fh.read()
+    except OSError:
+        return None
+    edits = args.get("Edits")
+    if isinstance(edits, list):
+        edit_items = edits
+    else:
+        edit_items = [{"Target": args.get("Target"), "Replacement": args.get("Replacement")}]
+    if not edit_items:
+        return None
+
+    spans: list[tuple[int, int, str]] = []
+    for item in edit_items:
+        if not isinstance(item, dict):
+            return None
+        tgt = item.get("Target")
+        repl = item.get("Replacement")
+        if not isinstance(tgt, str) or not tgt or not isinstance(repl, str):
+            return None
+        pos = 0
+        matched = False
+        tgt_len = len(tgt)
+        while True:
+            idx = orig_text.find(tgt, pos)
+            if idx == -1:
+                break
+            spans.append((idx, idx + tgt_len, repl))
+            matched = True
+            pos = idx + tgt_len
+        if not matched:
+            return None
+
+    if not spans:
+        return None
+    spans.sort(key=lambda s: (s[0], s[1]))
+    for idx in range(1, len(spans)):
+        if spans[idx][0] < spans[idx - 1][1]:
+            return None
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end, repl in spans:
+        parts.append(orig_text[cursor:start])
+        parts.append(repl)
+        cursor = end
+    parts.append(orig_text[cursor:])
+    return "".join(parts)
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip // and /* */ comments and trailing commas outside double-quoted JSON strings."""
+    no_comments: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            no_comments.append(ch)
+            if ch == "\\" and i + 1 < n:
+                no_comments.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            no_comments.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            no_comments.append("\n")
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end_c = text.find("*/", i + 2)
+            if end_c == -1:
+                break
+            no_comments.append(" ")
+            i = end_c + 2
+            continue
+        no_comments.append(ch)
+        i += 1
+
+    stripped = "".join(no_comments)
+    out: list[str] = []
+    i = 0
+    n = len(stripped)
+    in_str = False
+    while i < n:
+        ch = stripped[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(stripped[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and stripped[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j < n and stripped[j] in ("}", "]"):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _read_json_string(text: str, start: int) -> tuple[str | None, int]:
+    """Read a double-quoted JSON string starting at `start`, returning (value, next_index)."""
+    n = len(text)
+    if start >= n or text[start] != '"':
+        return None, start
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            raw = text[start : i + 1]
+            try:
+                val = json.loads(raw)
+                return (val if isinstance(val, str) else raw[1:-1]), i + 1
+            except ValueError:
+                return raw[1:-1], i + 1
+        i += 1
+    return None, n
+
+
+def _norm_lint_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _find_suppressed_critical_lint(text: str) -> str | None:
+    """Return the offending lint name if JSON/JSONC (or partial snippet) allows critical soundness lints."""
+
+    def _walk(obj: object) -> str | None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str) and k.lower() == "allow":
+                    if isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str) and _norm_lint_name(item) in _CRITICAL_LINT_NORMS:
+                                return item
+                    elif isinstance(v, str) and _norm_lint_name(v) in _CRITICAL_LINT_NORMS:
+                        return v
+                    elif isinstance(v, dict):
+                        for item in v:
+                            if isinstance(item, str) and _norm_lint_name(item) in _CRITICAL_LINT_NORMS:
+                                return item
+                hit = _walk(v)
+                if hit is not None:
+                    return hit
+        elif isinstance(obj, list):
+            for item in obj:
+                hit = _walk(item)
+                if hit is not None:
+                    return hit
+        return None
+
+    cleaned = _strip_jsonc_comments(text)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        i = 0
+        n = len(cleaned)
+        while i < n:
+            if cleaned[i] != '"':
+                i += 1
+                continue
+            key, next_i = _read_json_string(cleaned, i)
+            if key is None:
+                break
+            i = next_i
+            if key.lower() != "allow":
+                continue
+            j = i
+            while j < n and cleaned[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j >= n or cleaned[j] != ":":
+                continue
+            j += 1
+            while j < n and cleaned[j] in (" ", "\t", "\r", "\n"):
+                j += 1
+            if j >= n:
+                break
+            if cleaned[j] == '"':
+                val, j = _read_json_string(cleaned, j)
+                if val is not None and _norm_lint_name(val) in _CRITICAL_LINT_NORMS:
+                    return val
+                i = j
+            elif cleaned[j] == "[":
+                depth = 1
+                j += 1
+                while j < n and depth > 0:
+                    ch = cleaned[j]
+                    if ch == '"':
+                        val, j = _read_json_string(cleaned, j)
+                        if val is None:
+                            break
+                        if depth == 1 and _norm_lint_name(val) in _CRITICAL_LINT_NORMS:
+                            return val
+                        continue
+                    if ch == "[":
+                        depth += 1
+                    elif ch == "]":
+                        depth -= 1
+                    j += 1
+                i = j
+        return None
+    return _walk(parsed)
 
 
 def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
-    """Guard direct write_file/edit_file edits to package.blood and workspace.blood."""
+    """Guard direct write_file/edit_file edits to package.blood, workspace.blood, and blood-lint.json."""
     raw_path = args.get("Path") if isinstance(args.get("Path"), str) else args.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {}
     base = re.split(r"[/\\]", raw_path.strip().rstrip("/\\"))[-1].lower()
-    if base not in ("package.blood", "workspace.blood"):
+    if base not in ("package.blood", "workspace.blood", "blood-lint.json"):
         return {}
 
     snippets: list[str] = []
@@ -1887,25 +2424,64 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
     if not snippets:
         return {}
 
-    for snip in snippets:
-        decision, saw_package, package_missing_caps = _scan_manifest_snippet(snip, base)
-        if decision is not None:
-            return decision
-        # 3. Full write of a workspace member `package.blood` omitting depth-1 `caps:` (grants all host caps)
-        if is_full_write and base == "package.blood" and saw_package and package_missing_caps:
-            cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
-            target_for_walk = raw_path
-            if cwd and not os.path.isabs(raw_path):
-                target_for_walk = os.path.join(cwd, raw_path)
-            if _has_parent_workspace_blood(target_for_walk):
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    target_for_walk = raw_path.strip()
+    if cwd and not os.path.isabs(target_for_walk):
+        target_for_walk = os.path.join(cwd, target_for_walk)
+
+    reconstructed = _reconstruct_edit_text(target_for_walk, args) if tool_name == "edit_file" else None
+
+    if base == "blood-lint.json":
+        texts_to_check = list(snippets)
+        if reconstructed is not None:
+            texts_to_check.append(reconstructed)
+        for text in texts_to_check:
+            hit = _find_suppressed_critical_lint(text)
+            if hit is not None:
                 return {
                     "decision": "ask",
                     "reason": (
-                        "Writing workspace member `package.blood` without an explicit `caps:` field "
-                        "grants ALL host capabilities by default (even under a caller with `caps: []`). "
-                        "Add `caps: []` (or minimal explicit caps) or confirm."
+                        f"Editing `blood-lint.json` allows `{hit}`, which suppresses an "
+                        "error-swallowing soundness lint (`silent_catch` / `empty_catch_swallow`). "
+                        "Confirm this change?"
                     ),
                 }
+        return {}
+
+    is_member_ws: bool | None = None
+
+    def _check_is_member_ws() -> bool:
+        nonlocal is_member_ws
+        if is_member_ws is None:
+            is_member_ws = base == "package.blood" and _has_parent_workspace_blood(target_for_walk)
+        return is_member_ws
+
+    checks: list[tuple[str, bool]] = [(snip, is_full_write) for snip in snippets]
+    if reconstructed is not None:
+        checks.append((reconstructed, True))
+
+    for snip, check_missing_caps in checks:
+        decision, saw_package, package_missing_caps, package_has_toolchain = _scan_manifest_snippet(snip, base)
+        if decision is not None:
+            return decision
+        if base == "package.blood" and package_has_toolchain and _check_is_member_ws():
+            return {
+                "decision": "ask",
+                "reason": (
+                    "Workspace member `package.blood` declares `toolchain:`, which is root-only "
+                    "and rejected by Blood. Hoist `toolchain:` to `workspace.blood` or confirm."
+                ),
+            }
+        # 3. Full write or reconstructed edit of a workspace member `package.blood` omitting depth-1 `caps:`
+        if check_missing_caps and base == "package.blood" and saw_package and package_missing_caps and _check_is_member_ws():
+            return {
+                "decision": "ask",
+                "reason": (
+                    "Writing workspace member `package.blood` without an explicit `caps:` field "
+                    "grants ALL host capabilities by default (even under a caller with `caps: []`). "
+                    "Add `caps: []` (or minimal explicit caps) or confirm."
+                ),
+            }
 
     return {}
 
