@@ -1380,6 +1380,15 @@ def check_run_command(
             raw_seg=seg,
             base_cwd=effective_cwd,
         )
+        if target is None and _preserve_bs and "\\" in seg:
+            # On Windows, POSIX shells (Git Bash / MSYS2) still interpret `b\lood` escapes.
+            posix_tokens = _tokenize_segment(seg, preserve_bs=False)
+            target = _extract_command_target(
+                posix_tokens,
+                skip_env_opts=(_skip_env_opts and cur_seg_idx == 0),
+                raw_seg=seg,
+                base_cwd=effective_cwd,
+            )
         if target is None:
             continue
         kind, payload_arg, child_preserve_bs, cmd_cwd = target

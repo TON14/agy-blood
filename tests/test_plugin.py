@@ -834,7 +834,7 @@ class TestBloodProbeAndCoverage(unittest.TestCase):
                 os.environ["HOME"] = str(fake_home)
                 os.environ["USERPROFILE"] = str(fake_home)
                 bundle = blood_probe.resolve_share_bundle(blood_bin, "0.0.25")
-                self.assertEqual(bundle["share_dir"], str(bindir / "share"))
+                self.assertEqual(bundle["share_dir"], str((bindir / "share").resolve()))
                 self.assertIsNotNone(bundle["skill_md"])
                 self.assertIsNone(bundle["pkg_sig"])
                 self.assertEqual(bundle["share_skill_version"], "0.0.24")
@@ -2563,6 +2563,10 @@ class TestV060Upgrades(unittest.TestCase):
                     os.environ.pop("PATH", None)
                 else:
                     os.environ["PATH"] = old_path
+
+        # Windows preserve_bs mode still catches POSIX backslash obfuscation (e.g. Git Bash on Windows)
+        res_win_obf = blood_guard.check_run_command("b\\lood rewrite --pass flip-visibility", _preserve_bs=True)
+        self.assertEqual(res_win_obf.get("decision"), "deny", res_win_obf)
 
     def test_session_blood_dev_and_compiler_repo_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

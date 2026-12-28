@@ -2551,8 +2551,25 @@ def run_lsp_query(
                 pass
         # Terminate/kill the child BEFORE closing proc.stdout so the daemon reader
         # thread hits EOF and releases BufferedReader's internal lock immediately.
+        if not timed_out_flag and proc.poll() is None:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        if os.name == "nt" and proc.poll() is None:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5.0,
+                    check=False,
+                )
+            except Exception:
+                pass
         try:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
             proc.wait(timeout=1.5)
         except Exception:
             try:
@@ -2568,13 +2585,17 @@ def run_lsp_query(
                 pass
 
 
+def _locate_git() -> str:
+    return shutil.which("git") or "git"
+
+
 def git_status_porcelain_z(
     repo_root: Path,
     timeout: float | None = 5.0,
     pathspecs: tuple[str, ...] = (),
 ) -> tuple[int, list[tuple[str, str, str | None]], str]:
     """Run `git status --porcelain=v1 -z -uall` with bytes-safe decoding."""
-    cmd = ["git", "status", "--porcelain=v1", "-z", "-uall"]
+    cmd = [_locate_git(), "status", "--porcelain=v1", "-z", "-uall"]
     if pathspecs:
         cmd.extend(["--", *pathspecs])
     try:
@@ -3139,7 +3160,7 @@ def _format_cmd_section(title: str, rc: int, stdout: str, stderr: str) -> str:
 def _collect_untracked_section(cwd: Path) -> tuple[str, int]:
     try:
         proc = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+            [_locate_git(), "ls-files", "--others", "--exclude-standard", "-z", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
             cwd=str(cwd),
             env=_git_env(),
             capture_output=True,
@@ -3201,7 +3222,8 @@ def run_review_pack(
     ver_line = ver_out.splitlines()[0].strip() if ver_out.strip() else "unknown"
 
     git_env = _git_env()
-    gs_rc, gs_out, gs_err = run_capture(["git", "status", "-s", "--", "."], cwd=cwd, timeout=None, env=git_env)
+    git_bin = _locate_git()
+    gs_rc, gs_out, gs_err = run_capture([git_bin, "status", "-s", "--", "."], cwd=cwd, timeout=None, env=git_env)
     git_in_repo = gs_rc == 0
     untracked_section = ""
     untracked_count = 0
@@ -3211,7 +3233,7 @@ def run_review_pack(
             if base_ref.startswith("-"):
                 return {"ok": False, "error": f"invalid --base ref {base_ref!r}: must not start with '-'"}, 1
             ref_rc, ref_sha_out, ref_err = run_capture(
-                ["git", "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+                [git_bin, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
                 cwd=cwd,
                 timeout=5.0,
                 env=git_env,
@@ -3223,7 +3245,7 @@ def run_review_pack(
                 }, 1
             resolved_base = ref_sha_out.strip()
             mb_rc, mb_out, _ = run_capture(
-                ["git", "merge-base", resolved_base, "HEAD"], cwd=cwd, timeout=5.0, env=git_env
+                [git_bin, "merge-base", resolved_base, "HEAD"], cwd=cwd, timeout=5.0, env=git_env
             )
             if mb_rc == 0 and mb_out.strip():
                 diff_target = mb_out.strip()
@@ -3232,7 +3254,7 @@ def run_review_pack(
                 diff_target = resolved_base
                 diff_label = f"git diff {base_ref}..working-tree (untruncated source)"
             gd_rc, gd_out, gd_err = run_capture(
-                ["git", "diff", "--end-of-options", diff_target, "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                [git_bin, "diff", "--end-of-options", diff_target, "--", ".", *DIFF_EXCLUDE_PATHSPECS],
                 cwd=cwd,
                 timeout=None,
                 env=git_env,
@@ -3243,23 +3265,23 @@ def run_review_pack(
                     "error": f"git diff against --base {base_ref!r} failed (rc={gd_rc}): {gd_err.strip()}",
                 }, 1
         else:
-            head_rc, _, _ = run_capture(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, timeout=5.0, env=git_env)
+            head_rc, _, _ = run_capture([git_bin, "rev-parse", "--verify", "HEAD"], cwd=cwd, timeout=5.0, env=git_env)
             if head_rc == 0:
                 gd_rc, gd_out, gd_err = run_capture(
-                    ["git", "diff", "HEAD", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                    [git_bin, "diff", "HEAD", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
                     cwd=cwd,
                     timeout=None,
                     env=git_env,
                 )
             else:
                 gdc_rc, gdc_out, gdc_err = run_capture(
-                    ["git", "diff", "--cached", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                    [git_bin, "diff", "--cached", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
                     cwd=cwd,
                     timeout=None,
                     env=git_env,
                 )
                 gdu_rc, gdu_out, gdu_err = run_capture(
-                    ["git", "diff", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                    [git_bin, "diff", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
                     cwd=cwd,
                     timeout=None,
                     env=git_env,
