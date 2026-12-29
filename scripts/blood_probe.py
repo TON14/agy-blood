@@ -283,7 +283,7 @@ def _preferred_toolchain_dirs(blood_bin: Path | None, version: str | None = None
 def locate_blood_dev(blood_bin: Path | None = None, version: str | None = None) -> Path | None:
     """Locate sibling `blood-dev` utility bundled with Blood toolchains."""
     is_win = os.name == "nt" or sys.platform == "win32"
-    names = ("blood-dev.exe", "blood-dev") if is_win else ("blood-dev",)
+    names = ("blood-dev.exe", "blood-dev.cmd", "blood-dev.bat", "blood-dev") if is_win else ("blood-dev",)
 
     def _is_exec(p: Path) -> bool:
         return safe_is_file(p) and (is_win or os.access(p, os.X_OK))

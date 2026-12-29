@@ -2,7 +2,7 @@
 
 [Antigravity](https://antigravity.google) plugin for [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood)). Bridges live to your installed toolchain (`blood guide`, `blood map`, `blood show`, `share/skill/`) instead of vendoring stale snapshots.
 
-## Components (`v0.10.0`, Blood `0.0.26`)
+## Components (`v0.10.1`, Blood `0.0.26`)
 
 | Component | Purpose |
 |---|---|

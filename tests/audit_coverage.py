@@ -324,7 +324,7 @@ def _preferred_toolchain_dirs_independent(blood_bin: Path, version: str | None) 
 
 
 def _locate_blood_dev_independent(blood_bin: Path, version: str | None = None) -> Path | None:
-    names = ("blood-dev.exe", "blood-dev") if (os.name == "nt" or sys.platform == "win32") else ("blood-dev",)
+    names = ("blood-dev.exe", "blood-dev.cmd", "blood-dev.bat", "blood-dev") if (os.name == "nt" or sys.platform == "win32") else ("blood-dev",)
     for tc_dir in _preferred_toolchain_dirs_independent(blood_bin, version):
         for name in names:
             cand = tc_dir / name

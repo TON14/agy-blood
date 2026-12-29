@@ -11,12 +11,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   validate:
+    concurrency:
+      group: ci-validate-${{ github.ref }}
+      cancel-in-progress: true
     timeout-minutes: 5
     strategy:
       fail-fast: false
@@ -45,6 +44,9 @@ jobs:
 
   blood-drift:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: ci-drift-${{ github.ref }}
+      cancel-in-progress: false
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
