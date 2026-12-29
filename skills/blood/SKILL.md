@@ -33,6 +33,6 @@ Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closure
 - **`std.Storable` & deps:** `std.Storable` excludes capture-free `fn(...)`, `CancelToken`, `ScopeFrame`, `Task`, `BorrowedFd`; `SoA` refuses borrowed fields (`Field.may_borrow`). Rejects undeclared pkg refs (#8925), outside `internal/*` deps (#8533); dep `entry` is not a root (#8271).
 - `std.u64.MAX`, `.Some(x)`/`.None`/`.Ok(x)`/`.Err(e)`, `fail .Bad` (no `::`). `x.to_u64()` (no `as`): source signedness; float→int saturates (NaN→`0`).
 - `str.clear()` taints `Pure` tests to `HostEffectful` (`let s = ""` or `Bytes.clear()`). `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>`. Plain `<T>` requires `Discard` (`<T: ?Discard>` for linear).
-- `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `|x|`, capturing `fn(...)`). Tests: `assert false` or `std.test.{fail_msg,assert_msg,assert_eq}`.
+- `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `|x|`, capturing `fn(...)`). Tests: `test "ok" { assert false }` (no `@test fn`) or `std.test.{fail_msg,assert_msg,assert_eq}`.
 
 Essentials: `std.SecureMap`, `std.BTreeMap`, `std.VecDeque`, `std.mem.{Arena,take}`, `std.r#test.TempDir`, `std.sys.MemFs()`. Unaudited crypto/TLS: `rules/AGENTS.md`. Review via `blood-reviewer`.

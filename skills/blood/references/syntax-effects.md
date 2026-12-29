@@ -32,7 +32,7 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 
 - `Option<linear T>`: use `match move x` or `let .Some(v) = x else { return }` (`if x is .Some(v)` borrows unless `move x`). Note: non-`Copy` `Result` and some owned-enum payloads can still borrow under `match move`; read `Copy` fields into a `let` before moving the parent struct.
 - Indexed slot recycling (`move v[i]` is forbidden): use `std.Vec.replace(mut v, i, move x)` / `std.Vec.take(mut v, i)` (`fails { std.NotFound }`), or `std.mem.replace(mut v[i], move x)` for infallible in-bounds indices / `linear` (`?Discard`) elements.
-- Clone ladder: (1) `get_view`/`view_of()`/`: view str`, (2) `std.mem.{replace,swap,take}`, (3) `Vec.append_move`, (4) `Map.get_view`/`Map.push_entry`, (5) push + `truncate(saved)` scope guards, (6) `.to_owned()`/`.clone()`.
+- Clone ladder: (1) `get_view`/`view_of()`/`: view str`, (2) `std.mem.{replace,swap,take}`, (3) `Vec.append_move`, (4) `Map.get_view`/`Map.push_entry`, (5) push + `truncate(saved)` scope guards, (6) `.to_owned()` (views) / `.to_vec()` (slices) / `.clone()` (owners, incl. `str`).
 - Visibility & lint hygiene: bare `fn` is public (`unwired_export` flags test-only exports in binary pkgs — mark `priv fn`; sibling files in one `namespace` resolve free `priv fn`, not `priv fn Type.method`). Prefix cross-file assertion helpers with `assert`/`expect`/`check`/`verify` (`assertless_test`). **Do not stamp `// hand:` comments** on unavoidable clones.
 
 ## Contracts & Refined Types

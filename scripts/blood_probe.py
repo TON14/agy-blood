@@ -2282,6 +2282,11 @@ def search_deep_guides(
     return [entry for _rank, entry in scored[:limit]], warnings, dirty
 
 
+def _strip_raw_ident(sym: str) -> str:
+    """Strip Blood `r#` raw-identifier prefixes on path segments (e.g. `std.r#test.MemFs`)."""
+    return re.sub(r"(?<![A-Za-z0-9_])r#", "", sym)
+
+
 def _strip_sig_query_generics(sym: str) -> str:
     """Strip balanced generic `<...>` args and optional trailing `()` from a `--sig` symbol query."""
     s = sym.strip()
@@ -2383,33 +2388,37 @@ def run_sig(symbols: list[str], cwd: Path, limit: int = 12) -> tuple[dict, int]:
 
     results: list[dict] = []
     missing: list[str] = []
+    def _lookup_sig(q: str) -> tuple[list[tuple[str, str]], list[str]]:
+        if not q:
+            return [], []
+        q_low = q.lower()
+        exact = by_exact.get(q) or []
+        children = by_parent.get(q) or []
+        if exact or children:
+            return [*exact, *children], []
+        exact_ci = by_exact_low.get(q_low) or []
+        children_ci = by_parent_low.get(q_low) or []
+        if exact_ci or children_ci:
+            return [*exact_ci, *children_ci], []
+        dot_q = f".{q}"
+        dot_q_low = f".{q_low}"
+        suf_names = sorted(n for n in by_exact if n.endswith(dot_q))
+        if not suf_names:
+            suf_names = sorted(n for n in by_exact if n.lower().endswith(dot_q_low))
+        if len(suf_names) == 1:
+            canon = suf_names[0]
+            return [*(by_exact.get(canon) or []), *(by_parent.get(canon) or [])], []
+        if len(suf_names) > 1:
+            return [], suf_names[:limit]
+        return [], []
+
     for raw_sym in symbols:
         q = _strip_sig_query_generics(raw_sym)
-        q_low = q.lower()
-        hits: list[tuple[str, str]] = []
-        candidates: list[str] = []
-
-        if q:
-            exact = by_exact.get(q) or []
-            children = by_parent.get(q) or []
-            if exact or children:
-                hits = [*exact, *children]
-            else:
-                exact_ci = by_exact_low.get(q_low) or []
-                children_ci = by_parent_low.get(q_low) or []
-                if exact_ci or children_ci:
-                    hits = [*exact_ci, *children_ci]
-                else:
-                    dot_q = f".{q}"
-                    dot_q_low = f".{q_low}"
-                    suf_names = sorted(n for n in by_exact if n.endswith(dot_q))
-                    if not suf_names:
-                        suf_names = sorted(n for n in by_exact if n.lower().endswith(dot_q_low))
-                    if len(suf_names) == 1:
-                        canon = suf_names[0]
-                        hits = [*(by_exact.get(canon) or []), *(by_parent.get(canon) or [])]
-                    elif len(suf_names) > 1:
-                        candidates = suf_names[:limit]
+        hits, candidates = _lookup_sig(q)
+        if not hits and not candidates:
+            q_unraw = _strip_raw_ident(q)
+            if q_unraw != q:
+                hits, candidates = _lookup_sig(q_unraw)
 
         deduped: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()

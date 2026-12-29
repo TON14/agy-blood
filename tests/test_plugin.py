@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.10.2)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.10.3)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.10.2")
+        self.assertEqual(manifest["version"], "0.10.3")
         logo_rel = manifest["logo"]
         self.assertIsInstance(logo_rel, str)
         self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
@@ -6308,6 +6308,45 @@ class TestV0100Upgrades(_IsolatedCacheTestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_sig_normalizes_raw_ident_prefixes(self) -> None:
+        self.assertEqual(blood_probe._strip_raw_ident("std.r#test.MemFs"), "std.test.MemFs")
+        self.assertEqual(blood_probe._strip_raw_ident("r#type"), "type")
+        self.assertEqual(blood_probe._strip_raw_ident("foo_r#bar"), "foo_r#bar")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            bindir = t / "bin"
+            share_skill = bindir / "share" / "skill"
+            share_skill.mkdir(parents=True)
+            (share_skill / "std.sig").write_text(
+                "struct std.test.MemFs { tree: std.sim.MemTree }\n"
+                "fn std.test.MemFs.new() -> MemFs\n"
+                "layer std.sys.Random.Fixed: std.sys.Random\n",
+                encoding="utf-8",
+            )
+            (share_skill / "pkg.sig").write_text("", encoding="utf-8")
+            make_py_stub(bindir, "blood", 'print("blood 0.0.26")')
+            env = _with_win_sys_env({
+                "PATH": path_with(bindir, include_git=False),
+                "HOME": str(t / "nohome"),
+                "USERPROFILE": str(t / "nohome"),
+            })
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "blood_probe.py"), "--sig", "std.r#test.MemFs", "std.sys.Random.Fixed", "--cwd", str(t), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["missing"], [])
+            self.assertEqual(len(payload["results"]), 2)
+            self.assertTrue(any("std.test.MemFs.new()" in m for m in payload["results"][0]["matches"]))
+            self.assertIn("layer std.sys.Random.Fixed: std.sys.Random", payload["results"][1]["matches"])
 
 
 if __name__ == "__main__":

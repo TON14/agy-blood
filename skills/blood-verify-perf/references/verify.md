@@ -45,9 +45,9 @@ test "par matches seq" {
 
 ## 5. VM vs Native `std.Tape` Rules
 
-- Tests taking `(seed: u64, mut t: std.Tape)` run **only** on `--engine vm` (auto-selected on `--dev`); `blood test --release` refuses `std.Tape` test roots.
+- Tests taking `(seed: u64, mut t: std.Tape)` default to `--engine vm` (`--replay bt1_...`, shrinks failed `assert`); on Blood **`0.0.26+`**, they also run with `--engine native`/`--release` (`0.0.25` was VM-only and refused `--release`).
 - `blood test --replay bt1_...` requires an exact test root taking `(seed: u64)` (or `(seed: u64, mut t: std.Tape)`).
-- For release-runnable randomized properties, use `verify.property(seed:, trials:)` or `verify.check` inside a plain `test "..." { ... }` body (they construct their own tape internally and compile cleanly under `--release`).
+- For portable randomized properties across toolchains (including `0.0.25`), use `verify.property(seed:, trials:)` or `verify.check` inside a plain `test "..." { ... }` body (they construct their own tape internally).
 - Do **not** wrap `provide { std.tasks.PoolTasks }` (or other host-capability layers) inside a `verify.property { ... }` closure — wire it at `main` / `test` level (`needs` names the service, never the layer).
 - When a file mixes `Tasks.Deterministic`/`SimClock` (VM-only) and `PoolTasks` (native-only) tests, run bare `blood test` so Blood auto-routes each test (forcing `--engine vm` refuses `PoolTasks`, forcing `--engine native` refuses `Tasks.Deterministic`).
 - Deterministic concurrency (`std.tasks.Tasks.Deterministic` + `SimClock`) likewise requires `--engine vm`: natively, forks run inline so the first `race` arm can beat a shorter sleep and `SimClock` stays at zero.
