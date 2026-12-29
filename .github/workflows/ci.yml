@@ -14,7 +14,7 @@ permissions:
 jobs:
   validate:
     concurrency:
-      group: ci-validate-${{ github.ref }}
+      group: ci-validate-${{ github.ref }}-${{ matrix.os }}
       cancel-in-progress: true
     timeout-minutes: 5
     strategy:

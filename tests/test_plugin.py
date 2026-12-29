@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.10.1)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.10.2)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.10.1")
+        self.assertEqual(manifest["version"], "0.10.2")
         logo_rel = manifest["logo"]
         self.assertIsInstance(logo_rel, str)
         self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
@@ -1887,7 +1887,8 @@ class TestR1RegressionsAndEvalsCI(_IsolatedCacheTestCase):
         t0 = time.perf_counter()
         self.assertFalse(blood_guard._has_search_cue("blood " * 5000 + "nope"))
         cue_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertLess(cue_ms, 50.0, f"_has_search_cue took {cue_ms:.2f}ms")
+        # Allow headroom for shared Windows CI runners; catastrophic backtracking takes seconds.
+        self.assertLess(cue_ms, 250.0, f"_has_search_cue took {cue_ms:.2f}ms")
 
         self.assertFalse(blood_guard._has_search_cue("blood pressure std.deviation"))
         self.assertFalse(blood_guard._has_search_cue("blood count std.err"))
