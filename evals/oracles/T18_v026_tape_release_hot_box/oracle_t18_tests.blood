@@ -1,0 +1,47 @@
+namespace t18_v026_tape_release_hot_box
+
+test "oracle hot box lifecycle and invalid handles" {
+    assert counter_add(0u64, 1u64) is .None
+    assert counter_close(0u64) is .None
+    let .Some(h1) = counter_open(100u64) else { assert false; return }
+    let .Some(h2) = counter_open(1u64) else { assert false; return }
+    assert h1 != h2
+    assert counter_add(h1, 23u64) == .Some(123u64)
+    assert counter_add(h1, std.u64.MAX) == .Some(122u64)
+    assert counter_add(h2, 41u64) == .Some(42u64)
+    let .Some(s1) = counter_close(h1) else { assert false; return }
+    assert s1 == CounterState { total: 122u64, updates: 2u64 }
+    assert counter_add(h1, 1u64) is .None
+    assert counter_close(h1) is .None
+    let .Some(s2) = counter_close(h2) else { assert false; return }
+    assert s2 == CounterState { total: 42u64, updates: 1u64 }
+}
+
+test "oracle bitset roundtrip trims trailing zeros and preserves bits" {
+    let empty: Vec<u64> = []
+    assert bitset_roundtrip(move empty).is_empty()
+    let trailing: Vec<u64> = [0x0101u64, 0u64, 0u64]
+    let got_trim = bitset_roundtrip(move trailing)
+    assert got_trim.len() >= 1u64
+    assert got_trim[0] == 0x0101u64
+    for i in 1u64..got_trim.len() {
+        assert got_trim[i] == 0u64
+    }
+    let multi: Vec<u64> = [0u64, 0xCAFE_BABEu64, 0x8000_0000_0000_0001u64]
+    assert bitset_roundtrip(move multi) == [0u64, 0xCAFE_BABEu64, 0x8000_0000_0000_0001u64]
+}
+
+test "oracle bitset tape property" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(6u64)
+    let words: Vec<u64> = []
+    for _ in 0u64..n {
+        words.push(t.pick_any())
+    }
+    let expected = words.clone()
+    let got = bitset_roundtrip(move words)
+    assert got.len() <= expected.len()
+    for i in 0u64..expected.len() {
+        let w = if i < got.len() { got[i] } else { 0u64 }
+        assert w == expected[i]
+    }
+}

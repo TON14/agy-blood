@@ -1,0 +1,25 @@
+namespace t18_v026_tape_release_hot_box
+
+@derive(Copy, Eq, Show)
+pub struct CounterState {
+    pub total: u64
+    pub updates: u64
+}
+
+// Bug 1: stubbed handle lifecycle (should use std.hot opaque box).
+pub fn counter_open(initial: u64) -> Option<u64> {
+    .None
+}
+
+pub fn counter_add(handle: u64, delta: u64) -> Option<u64> {
+    .None
+}
+
+pub fn counter_close(handle: u64) -> Option<CounterState> {
+    .None
+}
+
+// Bug 2: drops words instead of round-tripping through std.BitSet.
+pub fn bitset_roundtrip(move words: Vec<u64>) -> Vec<u64> {
+    []
+}

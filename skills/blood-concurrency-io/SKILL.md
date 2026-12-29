@@ -28,7 +28,7 @@ On demand: `blood guide concurrency`, `blood guide bytes`, `blood guide perf`, o
 
 ## Portable SIMD & `std.SoA`
 
-- Vector types (`std.simd.*`): `f32x4`, `f32x8`, `f64x2`, `f64x4`, `f16x2`, `f16x4`, `f16x8`, `i32x4`, `i32x8`, `u32x4`, `u32x8`, `i16x8`, `i16x16`, `u16x16`, `i8x16`, `i8x32`, `i8x64`, `u8x16`, `u8x32`, `u8x64`.
+- Vector types (`std.simd.*`): `f32x{2,4,8}`, `f64x{2,4}`, `f16x{2,4,8}`, `i32x{4,8,16}`, `u32x{4,8,16}`, `u64x{2,4,8}`, `i16x{8,16}`, `u16x16`, `i8x{16,32,64}`, `u8x{16,32,64}` (masks `boolx{2,4,8,16,32,64}`).
 - Byte ops are methods on `u8x{16,32,64}` (not free `std.simd.*`): `load`/`store`, `load_slice`/`store_slice`, `load_tail`, `swizzle`, `alignr`, `wrapping_add`/`wrapping_sub`. Extra ops: `f32x4.{fma,clamp,to_f16,to_i32,to_u32}`, `u8x16.{udot,usdot,compress,in_range,to_ascii_lower}` (`u8x32`/`u8x64` lack `udot` — only `usdot`).
-- Masks: **`boolx32.bitmask()` with `u8x32`** (prefer two `u8x32` on `x86-64-v3`; `boolx64.bitmask()` with `u8x64`). AVX-512 probes: `std.cpu.has_avx512_{v4,vnni,vbmi2,bitalg}()`; avoid `pdep`/`pext` on Zen 1/2. `@inline(never)` on large SIMD loops; `@derive(std.SoA)`.
+- Masks: **`boolx32.bitmask()` with `u8x32`** (prefer two `u8x32` on `x86-64-v3`; `boolx64.bitmask()` with `u8x64`). CPU probes (`std.cpu.*`): `has_aes`, `has_vaes`, `has_avx512_{v4,vbmi,vnni,vbmi2,bitalg}`; avoid `pdep`/`pext` on Zen 1/2. `@inline(never)` on large SIMD loops; `@derive(std.SoA)`.
 - **NaN-swallowing trap:** `f32x4.min`/`max` lower to LLVM `minnum`/`maxnum` and swallow NaN — detect NaN/±Inf via `(x - x)` + `reduce_add`. On dedicated tuned-kernel files (`blood guide style`), add `// Kernel:`, `// Reference:`, `// Test:`.

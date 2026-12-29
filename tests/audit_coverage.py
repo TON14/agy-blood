@@ -130,6 +130,18 @@ LANGUAGE_FEATURES: list[tuple[str, str]] = [
     ("abi.Swift", r"\babi\.Swift\b"),
     ("bind.Pack", r"\bbind\.Pack\b"),
     ("std.simd", r"\bstd\.simd\b"),
+    ("r#test", r"r#test\b"),
+    ("for x in move", r"for\s+x\s+in\s+move\b"),
+    ("for x in mut", r"for\s+x\s+in\s+mut\b"),
+    ("@interior_mut", r"@interior_mut\b"),
+    ("@sealed", r"@sealed\b"),
+    ("@deriver", r"@deriver\b"),
+    ("std.Portable", r"\bstd\.Portable\b"),
+    ("std.Shareable", r"\bstd\.Shareable\b"),
+    ("std.Discard", r"\bstd\.Discard\b"),
+    ("CSize", r"\bCSize\b"),
+    ("union", r"`union`"),
+    ("forwarding layer", r"Forwarding layers"),
 ]
 
 STD_GEMS: list[tuple[str, str]] = [
@@ -156,7 +168,28 @@ STD_GEMS: list[tuple[str, str]] = [
     ("std.Worklist", r"\bstd\.Worklist\b"),
     ("std.compress", r"\bstd\.compress\b"),
     ("std.bytes.Reader", r"\bstd\.bytes\.Reader\b"),
-    ("std.bytes.Writer", r"\bstd\.bytes\.Writer\b"),
+    ("std.bytes.Bytes.with_vec", r"\bwith_vec\b"),
+    ("std.simd.u32x16", r"u32x\{[^}]*16[^}]*\}|\bu32x16\b"),
+    ("std.simd.u64x4", r"u64x\{[^}]*4[^}]*\}|\bu64x4\b"),
+    ("std.cpu.has_aes", r"\bhas_aes\b"),
+    ("std.NonEmptyVec", r"\bstd\.NonEmptyVec\b"),
+    ("std.Option.cloned", r"\bstd\.Option\.cloned\b"),
+    ("std.Vec.into_str_lossy", r"\bstd\.Vec\.into_str_lossy\b"),
+    ("std.BitSet.from_words", r"\bfrom_words\b"),
+    ("std.SecureMap.capacity_bytes", r"\bstd\.SecureMap\.capacity_bytes\b"),
+    ("is_power_of_two", r"\bis_power_of_two\b"),
+    ("blake3_derive_key_from_cv", r"\bblake3_derive_key_from_cv\b"),
+    ("ColorDepth", r"\bColorDepth\b"),
+    ("set_v6_only", r"\bset_v6_only\b"),
+    ("is_finished", r"\bis_finished\b"),
+    ("escape_term_hazards", r"\bescape_term_hazards\b"),
+    ("unpack_u8_span", r"\bunpack_u8_span\b"),
+    ("args_bytes", r"\bargs_bytes\b"),
+    ("ArgOptions", r"\bArgOptions\b"),
+    ("std.path.resolve", r"path\.\{[^}]*\bresolve\b|\bstd\.path\.resolve\b"),
+    ("format_pretty", r"\bformat_pretty\b"),
+    ("std.f32", r"\bstd\.f32\b"),
+    ("size_of", r"\bsize_of\b"),
     ("std.sys.Poll", r"\bstd\.sys\.Poll\b"),
     ("std.sys.Uring", r"\bstd\.sys\.Uring\b"),
     ("std.sys.caps_snapshot", r"\bstd\.sys\.caps_snapshot\b"),
@@ -786,9 +819,28 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
                 src, sout, serr = run_cmd([str(blood_dev_bin), "ci", ci_sub, "--help"])
                 if src == 0:
                     blood_dev_ci_flags[ci_sub] = set(re.findall(r"--[a-z][a-z0-9-]*", sout + "\n" + serr))
+    pkg_search_total: int | None = None
+    ps_rc, ps_out, _ = run_cmd([str(blood_bin), "pkg", "search", "--json"])
+    if ps_rc == 0 and ps_out.strip():
+        try:
+            ps_data = json.loads(ps_out)
+        except json.JSONDecodeError:
+            ps_data = {}
+        if isinstance(ps_data, dict) and ps_data.get("ok") is True and isinstance(ps_data.get("total"), int):
+            pkg_search_total = int(ps_data["total"])
+
     if share_dir is not None and (share_dir / "skill").is_dir():
         for md in sorted((share_dir / "skill").rglob("*.md")):
             extra_env_chunks.append(md.read_text(encoding="utf-8", errors="replace"))
+        for sig_f in (std_sig_file, pkg_sig_file):
+            if sig_f is not None:
+                extra_env_chunks.append(sig_f.read_text(encoding="utf-8", errors="replace"))
+    if share_dir is not None and (share_dir / "guide").is_dir():
+        for gf in sorted((share_dir / "guide").glob("*.md")):
+            extra_env_chunks.append(gf.read_text(encoding="utf-8", errors="replace"))
+    if share_dir is not None and (share_dir / "migrations").is_dir():
+        for mf in sorted((share_dir / "migrations").glob("*.md")):
+            extra_env_chunks.append(mf.read_text(encoding="utf-8", errors="replace"))
     live_env_vars = sorted(set(re.findall(r"\bBLOOD_[A-Z0-9_]+\b", "\n".join(extra_env_chunks))))
 
     std_sig_syms = extract_std_sig_symbols(std_sig_file)
@@ -803,6 +855,7 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
         "share_dir": share_dir,
         "share_skill_version": share_ver,
         "share_version_skew": share_skew,
+        "pkg_search_total": pkg_search_total,
         "std_sig": std_sig_file,
         "pkg_sig": pkg_sig_file,
         "std_sig_symbols": std_sig_syms,
@@ -1497,6 +1550,8 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
     checks.append(("catalog.test_flags_nonempty", len(cat.get("flags_by_verb", {}).get("test", [])) >= 15))
     checks.append(("catalog.topics_exact", [t["id"] for t in cat.get("topics", [])] == snap["topics"]))
     checks.append(("catalog.pkg_categories_exact", cat.get("pkg_categories") == snap["pkg_cats"]))
+    if snap.get("pkg_search_total") is not None:
+        checks.append(("catalog.pkg_count_exact", cat.get("pkg_count") == snap["pkg_search_total"]))
     checks.append(("catalog.rewrite_passes_exact", cat.get("rewrite_passes") == snap["rewrite_passes"]))
     checks.append(("catalog.share_skill_version_exact", cat.get("share_skill_version") == snap["share_skill_version"]))
     checks.append(("catalog.share_version_skew_exact", cat.get("share_version_skew") == snap["share_version_skew"]))

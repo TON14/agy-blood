@@ -21,8 +21,8 @@ Modes:
   --explain [CODE]   List all indexed codes, or decode a Blood checker error code,
                      runtime trap, CLI refusal, lint rule, or pasted diagnostic line
   --doctor           Single fast JSON preflight checking toolchain, blood-dev, pin,
-                     git dirtiness, BLOOD_DAEMON, Clang/ld.lld/wasm-ld/llvm-profdata,
-                     share files, rewrite passes, and Linux perf
+                     git dirtiness, BLOOD_DAEMON (removed in 0.0.26), Clang/ld.lld/wasm-ld/llvm-profdata,
+                     share files (incl. guide/), rewrite passes, and Linux perf
   --gate             Run `blood --json check` -> `blood --format=compact test` ->
                      `blood --json lint` with live inline --explain hints on failure
   --health           Workspace architecture health: `blood --json map --hotspots --smells --deps`
@@ -116,6 +116,7 @@ BLOOD_ENV_KEYS = [
     "BLOOD_DB",
     "BLOOD_IOS_SDK",
     "BLOOD_JOBS",
+    "BLOOD_LOG",
     "BLOOD_NO_VERDICT_CACHE",
     "BLOOD_OBJ_CACHE",
     "BLOOD_OFFLINE",
@@ -1642,6 +1643,54 @@ def _parse_pkg_guide_text(out: str) -> tuple[list[str], list[dict[str, str]], st
     return categories, packages, None
 
 
+def _get_cached_pkg_search(
+    blood_bin: Path,
+    cache: dict,
+    cwd: Path | None = None,
+) -> tuple[list[str], list[dict], int | None, bool]:
+    """Query `blood pkg search --json` (offline, zero-store) for exact catalog counts on Blood >= 0.0.26."""
+    cached = cache.get("pkg_search_catalog")
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("categories"), list)
+        and isinstance(cached.get("packages"), list)
+        and isinstance(cached.get("total"), int)
+    ):
+        return (
+            [str(c) for c in cached["categories"]],
+            list(cached["packages"]),
+            int(cached["total"]),
+            False,
+        )
+    rc, out = run_short([str(blood_bin), "pkg", "search", "--json"], cwd=cwd, timeout=5.0, merge_stderr=False)
+    if rc != 0 or not out.strip():
+        return [], [], None, False
+    try:
+        parsed = json.loads(out)
+    except json.JSONDecodeError:
+        return [], [], None, False
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return [], [], None, False
+    pkgs_raw = parsed.get("packages")
+    if not isinstance(pkgs_raw, list) or not pkgs_raw:
+        return [], [], None, False
+    categories: list[str] = []
+    packages: list[dict] = []
+    for item in pkgs_raw:
+        if not isinstance(item, dict):
+            continue
+        cat = str(item.get("category") or "").strip()
+        if cat and cat not in categories:
+            categories.append(cat)
+        packages.append(item)
+    if not categories or not packages:
+        return [], [], None, False
+    raw_total = parsed.get("total")
+    total = raw_total if isinstance(raw_total, int) and not isinstance(raw_total, bool) else len(packages)
+    cache["pkg_search_catalog"] = {"categories": categories, "packages": packages, "total": total}
+    return categories, packages, total, True
+
+
 def build_catalog(cwd: Path | None = None, *, no_cache: bool = False) -> dict:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -1673,13 +1722,17 @@ def build_catalog(cwd: Path | None = None, *, no_cache: bool = False) -> dict:
     if guide_err:
         return {"error": guide_err}
 
-    pkg_body, pkg_body_err, d4 = _get_cached_guide_body(blood_bin, "packages", cache, cwd=cwd)
-    cache_dirty = cache_dirty or d4
-    if pkg_body_err or not pkg_body:
-        return {"error": pkg_body_err or "blood guide packages failed"}
-    pkg_categories, packages, pkg_err = _parse_pkg_guide_text(pkg_body)
-    if pkg_err:
-        return {"error": pkg_err}
+    pkg_categories, packages, pkg_total, d4_search = _get_cached_pkg_search(blood_bin, cache, cwd=cwd)
+    cache_dirty = cache_dirty or d4_search
+    if pkg_total is None:
+        pkg_body, pkg_body_err, d4 = _get_cached_guide_body(blood_bin, "packages", cache, cwd=cwd)
+        cache_dirty = cache_dirty or d4
+        if pkg_body_err or not pkg_body:
+            return {"error": pkg_body_err or "blood guide packages failed"}
+        pkg_categories, packages, pkg_err = _parse_pkg_guide_text(pkg_body)
+        if pkg_err:
+            return {"error": pkg_err}
+        pkg_total = len(packages)
 
     cached_passes = cache.get("rewrite_passes")
     pass_err: str | None = None
@@ -1713,7 +1766,7 @@ def build_catalog(cwd: Path | None = None, *, no_cache: bool = False) -> dict:
         "rewrite_passes": rewrite_passes,
         "topics": topics,
         "pkg_categories": pkg_categories,
-        "pkg_count": len(packages),
+        "pkg_count": pkg_total,
         "std_namespaces": parse_sig_namespaces(std_sig),
         "pkg_namespaces": parse_sig_namespaces(pkg_sig, top_level_only=True),
         "has_std_sig": bool(std_sig),
@@ -3848,14 +3901,28 @@ def run_health(
     *,
     timeout: float = 30.0,
     include_deps: bool = False,
+    db: str | None = None,
+    slot: str | None = None,
+    store_branch: str | None = None,
+    entries: list[str] | None = None,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
         return {"ok": False, "cwd": str(cwd), "error": "blood CLI not found"}, 1
 
+    store_flags: list[str] = []
+    if db:
+        store_flags.extend(["--db", db])
+    if slot:
+        store_flags.extend(["--slot", slot])
+    if store_branch:
+        store_flags.extend(["--store-branch", store_branch])
+
     fetch_limit = limit if include_deps else min(200, max(limit * 5, 50))
-    map_cmd = [str(blood_bin), "--json", "map", "--hotspots", "--smells", "--deps", "--limit", str(fetch_limit)]
-    lint_cmd = [str(blood_bin), "--json", "lint", "--dead"]
+    map_cmd = [str(blood_bin), "--json", *store_flags, "map", "--hotspots", "--smells", "--deps", "--limit", str(fetch_limit)]
+    lint_cmd = [str(blood_bin), "--json", *store_flags, "lint", "--dead"]
+    for ent in entries or []:
+        lint_cmd.extend(["--entry", ent])
     daemon_parallel = os.environ.get("BLOOD_DAEMON") == "1"
     if daemon_parallel:
         vrc, vout = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=3.0)
@@ -4841,8 +4908,8 @@ def git_status_porcelain_z(
     return 0, parsed, stderr_s
 
 
-def inspect_git_status(target_dir: Path) -> dict:
-    rc, entries, stderr = git_status_porcelain_z(target_dir, timeout=5.0)
+def inspect_git_status(target_dir: Path, timeout: float = 5.0) -> dict:
+    rc, entries, stderr = git_status_porcelain_z(target_dir, timeout=timeout)
     if rc != 0:
         return {
             "in_repo": False,
@@ -4997,14 +5064,17 @@ def run_doctor(cwd: Path) -> dict:
     if not profdata_path:
         warnings.append("llvm-profdata not found (required for --pgo)")
     if blood_ok:
-        for label, val in (
+        share_checks = [
             ("std.sig", share_files["std_sig"]),
             ("pkg.sig", share_files["pkg_sig"]),
             ("SKILL.md", share_files["skill_md"]),
             ("UPGRADE.md", share_files["upgrade_md"]),
             ("api-diff.txt", share_files["api_diff_txt"]),
             ("examples", share_files["examples_dir"]),
-        ):
+        ]
+        if _version_at_least(active_ver, (0, 0, 26)):
+            share_checks.append(("guide", share_files["guide_dir"]))
+        for label, val in share_checks:
             if not val:
                 warnings.append(f"toolchain share file missing: {label}")
         if b["share_version_skew"]:
@@ -5559,8 +5629,12 @@ def run_check_wasm(
                 total_mems = imported_mems + defined_mems
                 total_globals = imported_globals + defined_globals
                 total_tags = imported_tags + defined_tags
+                seen_export_names: set[str] = set()
                 for _ in range(count):
                     ename, p = _read_wasm_name_strict(raw, p, sec_end)
+                    if ename in seen_export_names:
+                        raise ValueError(f"duplicate wasm export name: {ename!r}")
+                    seen_export_names.add(ename)
                     if p >= sec_end:
                         raise ValueError("truncated wasm export kind")
                     kind_b = raw[p]
@@ -5782,6 +5856,12 @@ def run_gate(
     release: bool = False,
     keep_going: bool = False,
     no_cache: bool = False,
+    offline: bool = False,
+    db: str | None = None,
+    slot: str | None = None,
+    store_branch: str | None = None,
+    engine: str | None = None,
+    entries: list[str] | None = None,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -5800,18 +5880,28 @@ def run_gate(
         )
 
     global_flags: list[str] = []
+    if db:
+        global_flags.extend(["--db", db])
+    if slot:
+        global_flags.extend(["--slot", slot])
     if all_errors:
         global_flags.append("--all-errors")
     if frozen:
         global_flags.append("--frozen")
     if read_only_store:
         global_flags.append("--read-only-store")
+    branch_flags: list[str] = ["--store-branch", store_branch] if store_branch else []
+    offline_flags: list[str] = ["--offline"] if offline else []
 
     steps: dict = {}
 
     # 1. check
     t0 = time.monotonic()
-    crc, c_out, c_err = run_capture([str(blood_bin), "--json", *global_flags, "check"], cwd=cwd, timeout=timeout)
+    crc, c_out, c_err = run_capture(
+        [str(blood_bin), "--json", *global_flags, *branch_flags, "check", *offline_flags],
+        cwd=cwd,
+        timeout=timeout,
+    )
     c_ms = int((time.monotonic() - t0) * 1000)
     if crc == 124:
         c_diags = [f"blood check timed out after {timeout}s"]
@@ -5883,9 +5973,11 @@ def run_gate(
     if skip_tests:
         steps["test"] = {"ok": True, "skipped": True, "rc": None, "elapsed_ms": 0, "summary": None}
     else:
-        test_cmd = [str(blood_bin), "--format=compact", *global_flags, "test"]
+        test_cmd = [str(blood_bin), "--format=compact", *global_flags, "test", *offline_flags]
         if release:
             test_cmd.append("--release")
+        if engine:
+            test_cmd.extend(["--engine", engine])
         for k in k_filters or []:
             test_cmd.append(f"-k={k}")
         if all_reaching:
@@ -5977,9 +6069,11 @@ def run_gate(
                 all_diags.extend(t_diags)
 
     # 3. lint (+ optional --dead)
-    lint_cmd = [str(blood_bin), "--json", *global_flags, "lint"]
+    lint_cmd = [str(blood_bin), "--json", *global_flags, *branch_flags, "lint"]
     if dead:
         lint_cmd.append("--dead")
+        for ent in entries or []:
+            lint_cmd.extend(["--entry", ent])
     t2 = time.monotonic()
     lrc, l_out, l_err = run_capture(lint_cmd, cwd=cwd, timeout=timeout)
     l_ms = int((time.monotonic() - t2) * 1000)
@@ -6293,6 +6387,10 @@ def run_review_pack(
     *,
     max_pack_bytes: int = _DEFAULT_MAX_PACK_BYTES,
     full_work: bool = False,
+    offline: bool = False,
+    db: str | None = None,
+    slot: str | None = None,
+    store_branch: str | None = None,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -6440,14 +6538,34 @@ def run_review_pack(
             return {"ok": False, "error": f"--base {base_ref!r} requires a git repository"}, 1
         gd_rc, gd_out, gd_err = gs_rc, "", gs_err
 
-    c_rc, c_out, c_err = run_capture([str(blood_bin), "--json", "check"], cwd=cwd, timeout=timeout)
-    l_rc, l_out, l_err = run_capture([str(blood_bin), "--json", "lint"], cwd=cwd, timeout=timeout)
+    base_flags: list[str] = []
+    if db:
+        base_flags.extend(["--db", db])
+    if slot:
+        base_flags.extend(["--slot", slot])
+    branch_flags: list[str] = ["--store-branch", store_branch] if store_branch else []
+    offline_flags: list[str] = ["--offline"] if offline else []
+
+    c_rc, c_out, c_err = run_capture(
+        [str(blood_bin), "--json", *base_flags, *branch_flags, "check", *offline_flags],
+        cwd=cwd,
+        timeout=timeout,
+    )
+    l_rc, l_out, l_err = run_capture(
+        [str(blood_bin), "--json", *base_flags, *branch_flags, "lint"],
+        cwd=cwd,
+        timeout=timeout,
+    )
     if skip_tests:
         t_rc: int | None = None
         t_out = ""
         t_err = ""
     else:
-        t_rc, t_out, t_err = run_capture([str(blood_bin), "--format=compact", "test"], cwd=cwd, timeout=timeout)
+        t_rc, t_out, t_err = run_capture(
+            [str(blood_bin), "--format=compact", *base_flags, "test", *offline_flags],
+            cwd=cwd,
+            timeout=timeout,
+        )
 
     c_display = _compact_check_json_for_review(c_out, full_work=full_work)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -6462,20 +6580,17 @@ def run_review_pack(
         f"- Diff excludes (generated blobs only): `{' '.join(DIFF_EXCLUDE_PATHSPECS)}`",
         "",
         _format_cmd_section("git status -s -- .", gs_rc, gs_out, gs_err),
-        _format_cmd_section(diff_label, gd_rc, gd_out, gd_err),
+        # Place check/lint/test before potentially large diffs so truncation never drops gate output.
+        _format_cmd_section("blood --json check", c_rc, c_display, c_err),
+        _format_cmd_section("blood --json lint", l_rc, l_out, l_err),
     ]
-    if untracked_section:
-        sections.append(untracked_section)
-    sections.extend(
-        [
-            _format_cmd_section("blood --json check", c_rc, c_display, c_err),
-            _format_cmd_section("blood --json lint", l_rc, l_out, l_err),
-        ]
-    )
     if skip_tests:
         sections.append("## blood --format=compact test\n\n(skipped via --skip-tests)\n")
     else:
         sections.append(_format_cmd_section("blood --format=compact test", int(t_rc or 0), t_out, t_err))
+    sections.append(_format_cmd_section(diff_label, gd_rc, gd_out, gd_err))
+    if untracked_section:
+        sections.append(untracked_section)
     raw_content = "\n".join(sections)
     content, truncated, original_bytes = _truncate_utf8_bytes(raw_content, max_pack_bytes)
 
@@ -6577,6 +6692,10 @@ def run_callers(
     *,
     kind: str | None = None,
     timeout: float = 30.0,
+    db: str | None = None,
+    slot: str | None = None,
+    store_branch: str | None = None,
+    show_all: bool = False,
 ) -> tuple[dict, int]:
     """Query reverse references/callers via `blood show --callers --json`."""
     if not sym.strip() or sym.strip().startswith("-"):
@@ -6584,7 +6703,16 @@ def run_callers(
     blood_bin = locate_blood()
     if blood_bin is None:
         return {"ok": False, "error": "missing_blood", "message": "blood CLI not found"}, 1
-    cmd = [str(blood_bin), "show", "--callers"]
+    cmd = [str(blood_bin)]
+    if db:
+        cmd.extend(["--db", db])
+    if slot:
+        cmd.extend(["--slot", slot])
+    if store_branch:
+        cmd.extend(["--store-branch", store_branch])
+    cmd.extend(["show", "--callers"])
+    if show_all:
+        cmd.append("--all")
     if kind:
         cmd.extend(["--kind", kind])
     cmd.extend(["--json", "--", sym])
@@ -7055,7 +7183,14 @@ def main() -> int:
     parser.add_argument("--col", type=int, help="1-based column number for --lsp hover|def")
     parser.add_argument("--query", default="", help="Symbol filter string for --lsp ws-symbols")
     parser.add_argument("--kind", choices=("calls", "types", "traits", "impls", "all"), default=None, help="Edge kind filter for --callers")
+    parser.add_argument("--all", dest="show_all", action="store_true", help="Pass --all to `blood show --callers`")
     parser.add_argument("--include-deps", action="store_true", help="Include vendored `.blood/pkgs/` entries in --health")
+    parser.add_argument("--entry", action="append", default=[], metavar="NAME", help="Pass --entry NAME to `blood lint --dead` in --gate/--health (repeatable)")
+    parser.add_argument("--offline", action="store_true", help="Pass --offline to `blood check`/`test` in --gate/--review-pack")
+    parser.add_argument("--db", metavar="DIR", help="Pass --db DIR to store-backed `blood` commands in --gate/--health/--review-pack/--callers")
+    parser.add_argument("--slot", metavar="NAME", help="Pass --slot NAME to store-backed `blood` commands in --gate/--health/--review-pack/--callers")
+    parser.add_argument("--store-branch", metavar="NAME", help="Pass --store-branch NAME to non-test `blood` commands in --gate/--health/--review-pack/--callers")
+    parser.add_argument("--engine", choices=("vm", "native"), default=None, help="Pass --engine vm|native to `blood test` in --gate")
     parser.add_argument("--zero-imports", action="store_true", help="Fail --check-wasm if the Wasm module declares any imports")
     parser.add_argument("--require-export", action="append", default=[], metavar="SYM", help="Require export symbol in --check-wasm (repeatable)")
     parser.add_argument("--max-bytes", type=int, default=None, metavar="N", help="Fail --check-wasm if raw byte size exceeds N")
@@ -7120,7 +7255,16 @@ def main() -> int:
         text = format_doctor(data)
         exit_code = 0 if data["ok"] else 1
     elif args.health:
-        data, exit_code = run_health(cwd, limit=limit, timeout=health_timeout, include_deps=args.include_deps)
+        data, exit_code = run_health(
+            cwd,
+            limit=limit,
+            timeout=health_timeout,
+            include_deps=args.include_deps,
+            db=args.db,
+            slot=args.slot,
+            store_branch=args.store_branch,
+            entries=args.entry,
+        )
         text = format_health(data)
     elif args.check_wasm is not None:
         wpath = Path(args.check_wasm).expanduser()
@@ -7135,7 +7279,16 @@ def main() -> int:
         )
         text = format_check_wasm(data)
     elif args.callers is not None:
-        data, exit_code = run_callers(args.callers, cwd=cwd, kind=args.kind, timeout=callers_timeout)
+        data, exit_code = run_callers(
+            args.callers,
+            cwd=cwd,
+            kind=args.kind,
+            timeout=callers_timeout,
+            db=args.db,
+            slot=args.slot,
+            store_branch=args.store_branch,
+            show_all=args.show_all,
+        )
         text = format_callers(data, limit=limit)
     elif args.lsp:
         data, exit_code = run_lsp_query(
@@ -7165,6 +7318,12 @@ def main() -> int:
             release=args.release,
             keep_going=args.keep_going,
             no_cache=args.no_cache,
+            offline=args.offline,
+            db=args.db,
+            slot=args.slot,
+            store_branch=args.store_branch,
+            engine=args.engine,
+            entries=args.entry,
         )
         text = format_gate(data)
     elif args.review_pack:
@@ -7176,6 +7335,10 @@ def main() -> int:
             timeout=review_timeout,
             max_pack_bytes=args.max_pack_bytes,
             full_work=args.full_work,
+            offline=args.offline,
+            db=args.db,
+            slot=args.slot,
+            store_branch=args.store_branch,
         )
         if data.get("ok"):
             trunc_s = ", truncated=true" if data.get("truncated") else ""

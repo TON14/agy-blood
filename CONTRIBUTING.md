@@ -19,6 +19,6 @@ Repo-level workflow for maintainers and coding agents (NOT bundled into the plug
    agy plugin validate --strict .
    ```
 2. **Eval before shipping behavior changes:** Run live isolated task trials (and full paired ABBA via `evals/run_ab.py` when headless `agy -p` is authenticated). Inspect transcripts for wasted `--search` loops and command errors.
-3. **Version, commit, tag, push:** Bump `plugin.json`, `README.md`, and `tests/test_plugin.py` together; commit on `main`, create annotated tag `vX.Y.Z`, and push `origin main vX.Y.Z`.
+3. **Version, commit, tag, push:** Use `<blood-version>-<plugin-version>` (e.g., `0.0.26-0.11.0`, matching `evals/tasks.json`'s `toolchain`). Bump `plugin.json`, `README.md`, and `tests/test_plugin.py` together; commit on `main`, create annotated tag `v<blood-ver>-<plugin-ver>`, and push `origin main v<blood-ver>-<plugin-ver>`.
 4. **Sync local installs:** Mirror repo (excluding `.git`, `__pycache__`, `*.pyc`) into `~/.gemini/config/plugins/agy-blood` (exact) and any workspace copy (keeping workspace `disabled: false`), then verify `agy plugin list` reports the new version.
 5. **Verify 3-OS CI & publish release:** Confirm `ubuntu-latest`, `macos-latest`, and `windows-latest` pass on GitHub Actions (`gh run list --repo TON14/agy-blood`), then publish the GitHub Release (`gh release create vX.Y.Z --generate-notes`).

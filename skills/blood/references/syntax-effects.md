@@ -18,7 +18,9 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 - **`std.Storable`:** borrow-free bound on 13 generic `std`/`pkg` fns (`Secret.from_mut`, `filter_map_fold`, `grpc`, `http`, `sql.each`, `ui.View`, `verify.Spec`); excludes capture-free `fn(...)`, `CancelToken`, `ScopeFrame`, `Task`, and `BorrowedFd`.
 - **Rule P / P′:** sole named variant field sits at position 0 (`Option.Some(x)`, `.Ok(v)`, `.Err(e)`, `.Tick(n)`). Multi-field variants use braces (`.Note { tag: "ok" }`). Bare `Some(x)`/`None` fail as expressions (valid in `match`/`is`/`let ... else`).
 - **No positional rest:** `Pt(a, ..)` is refused — write `Pt(a, _)`. `..` works only in braced patterns (`.Note { score, .. }`).
-- **Legacy reserved words:** `region` and `recur` remain keywords — escape identifiers as `r#region` / `r#recur`.
+- **Legacy reserved words:** `region`, `recur`, and `test` remain keywords — escape identifiers as `r#region` / `r#recur` / `r#test`.
+- **Call-site labeled struct shorthand:** trailing labels after positional args fill a single struct param (`list("ab", offset: 5)` ≡ `list("ab", .{ offset: 5 })`; labels never name params).
+- **Structural marker traits & unsupported features:** `.clone()` is built in — never `@derive(Clone)` or write explicit `impl` blocks for `std.Clone`, `std.Copy`, `std.Discard`, `std.Portable`, `std.Shareable`, or `std.Storable`. No trait objects (`dyn` fails `unsupported_type` — use `enum`, `<T: Trait>`, or `service` + `layer`). `@interior_mut` is `std`/compiler-realm only; `@sealed` (planned marker for sealed traits/services) and `@deriver` are compiler/trait-author attrs.
 - **Bodiless op lender elision:** on bodiless `trait` or non-foreign `service` ops, an explicit `from` row stays verbatim (empty `from` on a `view`/slice return is rejected). When omitted, a reference-returning op borrows nothing (0 candidates), the sole non-callable param (1 candidate), or the unique non-`move` `Self` param on a `trait` op; otherwise write `from { <param> }`.
 
 ## Pure-Library DI, `.None` & Middleware Order
@@ -27,9 +29,11 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 - Optional layers / empty fakes can use `S.None` (or explicit no-op layers); parameterized layers take `view`/`move` state (`mut`: `layer_captures_borrow`) and may declare `fails`, typed `let` steps (`let vault: T = ...` — untyped `let` is rejected), and `defer`/`errdefer` (one direct non-generic call; `errdefer` cannot fail).
 - `view str` cannot be interpolated directly in `"${v}"` (write via `Bytes`/slices, or own only when interpolation is required).
 - **Middleware order:** in one `provide`, Blood auto-sorts dependencies and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left-to-right above the base regardless of base position — `provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body.
+- **Forwarding layers:** `layer S.Wrap: S needs { S } { fn op(...) { ... } .. }` delegates omitted non-`priv` ops of a single non-foreign Blood service `S` to the outer `S` (never `priv` ops or `extern service` targets).
 
 ## Ownership, Linear, Views & Clone Ladder
 
+- **Loop iteration modes:** `for x in xs` borrows, `for x in mut xs` mutates in place (mutating/aliasing `xs` inside the loop fails `aliased_loop_source`; read-only sources fail `cannot_mutate_immutable_borrow`), and `for x in move xs` consumes a `Vec`.
 - `Option<linear T>`: use `match move x` or `let .Some(v) = x else { return }` (`if x is .Some(v)` borrows unless `move x`). Note: non-`Copy` `Result` and some owned-enum payloads can still borrow under `match move`; read `Copy` fields into a `let` before moving the parent struct.
 - Indexed slot recycling (`move v[i]` is forbidden): use `std.Vec.replace(mut v, i, move x)` / `std.Vec.take(mut v, i)` (`fails { std.NotFound }`), or `std.mem.replace(mut v[i], move x)` for infallible in-bounds indices / `linear` (`?Discard`) elements.
 - Clone ladder: (1) `get_view`/`view_of()`/`: view str`, (2) `std.mem.{replace,swap,take}`, (3) `Vec.append_move`, (4) `Map.get_view`/`Map.push_entry`, (5) push + `truncate(saved)` scope guards, (6) `.to_owned()` (views) / `.to_vec()` (slices) / `.clone()` (owners, incl. `str`).

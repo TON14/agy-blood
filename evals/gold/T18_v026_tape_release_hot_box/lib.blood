@@ -1,0 +1,28 @@
+namespace t18_v026_tape_release_hot_box
+
+@derive(Copy, Eq, Show)
+pub struct CounterState {
+    pub total: u64
+    pub updates: u64
+}
+
+pub fn counter_open(initial: u64) -> Option<u64> {
+    std.hot.try_box_new(CounterState { total: initial, updates: 0u64 }).ok()
+}
+
+pub fn counter_add(handle: u64, delta: u64) -> Option<u64> {
+    std.hot.try_with_box_mut<CounterState, u64>(handle) { mut st =>
+        st.total = st.total.wrapping_add(delta)
+        st.updates = st.updates.wrapping_add(1u64)
+        st.total
+    }
+}
+
+pub fn counter_close(handle: u64) -> Option<CounterState> {
+    std.hot.try_box_into_inner<CounterState>(handle)
+}
+
+pub fn bitset_roundtrip(move words: Vec<u64>) -> Vec<u64> {
+    let .Some(bs) = std.BitSet.from_words(move words) else { return [] }
+    bs.words().to_vec()
+}

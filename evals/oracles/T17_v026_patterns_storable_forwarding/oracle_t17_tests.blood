@@ -1,0 +1,29 @@
+namespace t17_v026_patterns_storable_forwarding
+
+test "is_magic_packet matches MAGIC_TAG constant not shadowed local" {
+    assert is_magic_packet(Packet { MAGIC_TAG: 7u64, r#test: 99u64 })
+    assert !is_magic_packet(Packet { MAGIC_TAG: 6u64, r#test: 99u64 })
+    assert !is_magic_packet(Packet { MAGIC_TAG: 0u64, r#test: 0u64 })
+    assert packet_payload(Packet { MAGIC_TAG: 7u64, r#test: 42u64 }) == 42u64
+}
+
+test "forwarding layer delegates omitted bonus op" {
+    assert score_boosted(5u64) == 25u64
+    assert score_boosted(0u64) == 10u64
+}
+
+test "decode_lossy preserves valid UTF-8 and replaces invalid bytes" {
+    let valid: Vec<u8> = b"hello"
+    assert decode_lossy(move valid) == "hello"
+    let bad: Vec<u8> = [0x61u8, 0xFFu8, 0x62u8]
+    assert decode_lossy(move bad) == "a\u{FFFD}b"
+}
+
+test "first_plus_last handles empty, single, and multi-element vecs" {
+    let empty: Vec<u64> = []
+    assert first_plus_last(move empty) is .None
+    let single: Vec<u64> = [9u64]
+    assert first_plus_last(move single) == .Some(18u64)
+    let many: Vec<u64> = [3u64, 10u64, 7u64]
+    assert first_plus_last(move many) == .Some(10u64)
+}

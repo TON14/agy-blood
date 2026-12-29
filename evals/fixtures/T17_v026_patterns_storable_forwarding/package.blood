@@ -1,0 +1,4 @@
+Package {
+    name: "t17_v026_patterns_storable_forwarding"
+    caps: []
+}

@@ -1,0 +1,52 @@
+namespace t17_v026_patterns_storable_forwarding
+
+pub const MAGIC_TAG: u64 = 7u64
+
+@derive(Copy, Eq)
+pub struct Packet {
+    pub MAGIC_TAG: u64
+    pub r#test: u64
+}
+
+// Bug 1: `{ MAGIC_TAG }` binds a local instead of matching `const MAGIC_TAG`.
+pub fn is_magic_packet(p: Packet) -> bool {
+    match p {
+        Packet { MAGIC_TAG, .. } => true
+        _ => false
+    }
+}
+
+pub fn packet_payload(p: Packet) -> u64 {
+    0u64
+}
+
+pub service Scorer {
+    fn base(x: u64) -> u64
+    fn bonus(x: u64) -> u64
+}
+
+pub layer Scorer.Plain: Scorer {
+    fn base(x: u64) -> u64 { x }
+    fn bonus(x: u64) -> u64 { x + 10u64 }
+}
+
+// Bug 2: missing forwarding `..` for omitted `bonus` op.
+pub layer Scorer.Boosted: Scorer needs { Scorer } {
+    fn base(x: u64) -> u64 { Scorer.base(x) * 2u64 }
+}
+
+pub fn score_boosted(x: u64) -> u64 {
+    provide { Scorer.Plain, Scorer.Boosted } {
+        Scorer.base(x) + Scorer.bonus(x)
+    }
+}
+
+// Bug 3: returns empty string instead of lossy UTF-8 decoding.
+pub fn decode_lossy(move raw: Vec<u8>) -> str {
+    ""
+}
+
+// Bug 4: returns .None instead of validating non-empty vec and returning first + last.
+pub fn first_plus_last(move xs: Vec<u64>) -> Option<u64> {
+    .None
+}

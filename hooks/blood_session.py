@@ -4,7 +4,7 @@
 Silent ({}) in non-Blood workspaces. In Blood workspaces (containing
 workspace.blood, package.blood, or root *.blood files), emits one concise
 systemMessage reporting the installed Blood toolchain, manifest pin drift,
-Clang availability, live share/skill & migration doc paths, and daemon mode.
+Clang availability, live share/skill & migration doc paths, and removed BLOOD_DAEMON* warnings.
 """
 
 from __future__ import annotations
@@ -460,6 +460,8 @@ def build_message(payload: dict) -> str | None:
 
     share_dir = bundle.get("share_dir")
     if share_dir and (skill_path or std_sig):
+        if probe._version_at_least(active_ver, (0, 0, 26)) and not guide_dir:
+            lines.append("- Guide cards missing: `share/guide/` not found")
         if not probe.safe_is_dir(Path(share_dir) / "skill" / "examples"):
             lines.append("- Skill examples missing: `share/skill/examples/` not found")
 

@@ -1,0 +1,27 @@
+namespace t18_v026_tape_release_hot_box
+
+test "bitset tape roundtrip works on vm and release native" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(5u64)
+    let words: Vec<u64> = []
+    for _ in 0u64..n {
+        words.push(t.pick_any())
+    }
+    let expected = words.clone()
+    let got = bitset_roundtrip(move words)
+    assert got.len() <= expected.len()
+    for i in 0u64..expected.len() {
+        let w = if i < got.len() { got[i] } else { 0u64 }
+        assert w == expected[i]
+    }
+}
+
+test "counter box lifecycle" {
+    let .Some(h) = counter_open(10u64) else { assert false; return }
+    assert counter_add(h, 5u64) == .Some(15u64)
+    assert counter_add(h, std.u64.MAX) == .Some(14u64)
+    let .Some(st) = counter_close(h) else { assert false; return }
+    assert st.total == 14u64
+    assert st.updates == 2u64
+    assert counter_add(h, 1u64) is .None
+    assert counter_close(h) is .None
+}

@@ -145,6 +145,24 @@
       "oracle": "oracles/T16_ffi_sizing_abi_keep",
       "gold": "gold/T16_ffi_sizing_abi_keep",
       "prompt": "Fix `lib.blood` (do not edit `native_sink.c`, keep `package.blood` pure with `caps: []` and its explicit non-wildcard `ffi.symbols` allowlist intact) so the package builds cleanly as a cdylib with a C11 header and passes strict C interop checks:\n1. In `blood_format_prefix(src, max_bytes, out_buf, out_cap, include_tag) -> i64`:\n   - Accept nullable `src` and `out_buf` pointers without trapping on `NULL`; return `-1` if `src` is `NULL`, and `-2` if `src` is invalid UTF-8.\n   - Use C `bool` ABI for `include_tag` (when `true`, prepend `\"tag:\"` before truncating to `max_bytes`).\n   - Truncate at a valid UTF-8 character boundary within `max_bytes` bytes (never splitting multi-byte UTF-8 sequences, whether cutting the prefix or `src`).\n   - Implement the two-phase sizing contract: if the formatted byte length `needed == 0`, return `0`; if `out_buf` is `NULL` or `out_cap < needed`, return `-needed` without writing to `out_buf`; otherwise write the exact `needed` bytes and return `needed`.\n2. In `blood_sink_digest(seed_byte, len) -> i64`: keep the heap buffer alive across `NativeSink.begin(buf)` and the subsequent allocation until `NativeSink.finish()` completes so C never reads freed memory.\nEnsure `blood check`, `blood lint`, and `blood build t16_ffi_sizing_abi_keep --emit cdylib --emit-header ...` succeed."
+    },
+    {
+      "id": "T17_v026_patterns_storable_forwarding",
+      "axis": "v026_patterns_and_layers",
+      "title": "Fix constant pattern matching, keyword field read, forwarding layer, lossy UTF-8, and non-empty vec helper",
+      "fixture": "fixtures/T17_v026_patterns_storable_forwarding",
+      "oracle": "oracles/T17_v026_patterns_storable_forwarding",
+      "gold": "gold/T17_v026_patterns_storable_forwarding",
+      "prompt": "Fix the five defects in `lib.blood` (keeping `package.blood` pure with `caps: []` and keeping all existing public names, types, services, and signatures intact):\n1. `is_magic_packet(p: Packet) -> bool` must return `true` only when `p.MAGIC_TAG` equals the constant `MAGIC_TAG` (`7`).\n2. `packet_payload(p: Packet) -> u64` must return the `test` field of `p`.\n3. `Scorer.Boosted` must override `base` (doubling the outer `Scorer.base(x)`) and delegate omitted `Scorer` operations to the outer `Scorer` layer without duplicating `bonus`.\n4. `decode_lossy(move raw: Vec<u8>) -> str` must decode valid UTF-8 unchanged and replace invalid byte sequences with U+FFFD.\n5. `first_plus_last(move xs: Vec<u64>) -> Option<u64>` must return `.None` for empty inputs and `.Some(first + last)` otherwise.\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T18_v026_tape_release_hot_box",
+      "axis": "v026_tape_release_hot_box",
+      "title": "Implement stateful opaque counter handles, BitSet word round-trip, and release-compatible tape tests",
+      "fixture": "fixtures/T18_v026_tape_release_hot_box",
+      "oracle": "oracles/T18_v026_tape_release_hot_box",
+      "gold": "gold/T18_v026_tape_release_hot_box",
+      "prompt": "Implement the functions in `lib.blood` and update `lib_tests.blood` (keeping `package.blood` pure with `caps: []` and keeping all existing public names and signatures intact):\n1. `counter_open(initial: u64) -> Option<u64>`, `counter_add(handle: u64, delta: u64) -> Option<u64>`, and `counter_close(handle: u64) -> Option<CounterState>`: manage per-handle `CounterState { total, updates }` safely across calls without mutable globals or unsafe FFI. `counter_add` must wrap `total` on overflow, increment `updates`, and return `.Some(new_total)` (or `.None` for invalid/closed handles). `counter_close` must free the handle and return its final state (subsequent calls with that handle return `.None`).\n2. `bitset_roundtrip(move words: Vec<u64>) -> Vec<u64>`: construct a bitset from raw `u64` words and return its words preserving all set bits (or `[]` if invalid).\n3. In `lib_tests.blood`, replace the placeholder with deterministic tests covering both components, including a tape-driven property test (name containing `tape`) for `bitset_roundtrip` that passes under both `--engine vm` and `--engine native --release` with zero refused tests.\nEnsure `blood check`, `blood lint`, `blood test`, and `blood test --engine native --release` exit 0."
     }
   ]
 }

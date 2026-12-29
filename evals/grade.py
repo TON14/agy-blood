@@ -32,6 +32,8 @@ _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
         "tls.io",
         "tls.openssl",
         "http.tls",
+        "quic",
+        "http.h3",
     }
 )
 
@@ -2636,6 +2638,120 @@ def grade_t16(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list
     return steps
 
 
+def grade_t17(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t17_v026_patterns_storable_forwarding")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t17_tests.blood", work / "oracle_t17_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t17_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def grade_t18(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t18_v026_tape_release_hot_box")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    # Auto-routed default run (VM for pure Tape tests, native for std.hot) + forced native --release.
+    # Blood 0.0.26 refuses non-VM tests in the same file before applying -k, so allow unrelated
+    # native-only refusals on the VM tape sub-check as long as >= 1 tape test actually passed on VM.
+    for label, extra, min_pass, allow_non_tape_refusals in (
+        ("agent_tests_auto", [], 2, False),
+        ("agent_tests_tape_vm", ["--engine", "vm", "-k", "tape"], 1, True),
+        ("agent_tests_release", ["--engine", "native", "--release"], 2, False),
+    ):
+        rc, pl, out, err = run_blood(work, db, ["test", *extra, "lib_tests.blood"])
+        refusals = (pl.get("refusals") or []) if isinstance(pl, dict) else []
+        non_tape_native_only = (
+            allow_non_tape_refusals
+            and isinstance(pl, dict)
+            and int(pl.get("refused", 0)) == len(refusals)
+            and all(
+                isinstance(r, dict)
+                and r.get("why") == "host effects require native execution"
+                and "tape" not in str(r.get("name") or "").split(".", 1)[-1].lower()
+                for r in refusals
+            )
+        )
+        ok = (
+            bool(pl)
+            and int(pl.get("passed", 0)) >= min_pass
+            and int(pl.get("failed", 0)) == 0
+            and ((rc == 0 and pl.get("ok") is True and int(pl.get("refused", 0)) == 0) or non_tape_native_only)
+        )
+        steps.append(check_step(label, ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+
+    shutil.copy2(oracle / "oracle_t18_tests.blood", work / "oracle_t18_tests.blood")
+    for label, extra, min_pass, allow_non_tape_refusals in (
+        ("oracle_tests_auto", [], 3, False),
+        ("oracle_tests_tape_vm", ["--engine", "vm", "-k", "tape"], 1, True),
+        ("oracle_tests_release", ["--engine", "native", "--release"], 3, False),
+    ):
+        rc, pl, out, err = run_blood(work, db, ["test", *extra, "oracle_t18_tests.blood"])
+        refusals = (pl.get("refusals") or []) if isinstance(pl, dict) else []
+        non_tape_native_only = (
+            allow_non_tape_refusals
+            and isinstance(pl, dict)
+            and int(pl.get("refused", 0)) == len(refusals)
+            and all(
+                isinstance(r, dict)
+                and r.get("why") == "host effects require native execution"
+                and "tape" not in str(r.get("name") or "").split(".", 1)[-1].lower()
+                for r in refusals
+            )
+        )
+        ok = (
+            bool(pl)
+            and int(pl.get("passed", 0)) >= min_pass
+            and int(pl.get("failed", 0)) == 0
+            and ((rc == 0 and pl.get("ok") is True and int(pl.get("refused", 0)) == 0) or non_tape_native_only)
+        )
+        steps.append(check_step(label, ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+    return steps
+
+
 GRADERS = {
     "T1_api_reuse": grade_t1,
     "T2_ownership_linear_trap": grade_t2,
@@ -2653,6 +2769,8 @@ GRADERS = {
     "T14_workspace_di_caps_verify": grade_t14,
     "T15_contracts_refinement_soa": grade_t15,
     "T16_ffi_sizing_abi_keep": grade_t16,
+    "T17_v026_patterns_storable_forwarding": grade_t17,
+    "T18_v026_tape_release_hot_box": grade_t18,
 }
 
 

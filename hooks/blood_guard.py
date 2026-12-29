@@ -17,12 +17,15 @@ import os
 import posixpath
 import re
 import sys
+import time
 import urllib.parse
 
-SINGLE_UNAUDITED_PKGS = frozenset({"bls", "crypto", "jwt", "kzg", "merkle", "secp256k1", "tls"})
-PAIR_UNAUDITED_PKGS = frozenset({("crypto", "openssl"), ("tls", "io"), ("tls", "openssl"), ("http", "tls")})
+HOOK_DEADLINE_SECS = 2.2
+
+SINGLE_UNAUDITED_PKGS = frozenset({"bls", "crypto", "jwt", "kzg", "merkle", "quic", "secp256k1", "tls"})
+PAIR_UNAUDITED_PKGS = frozenset({("crypto", "openssl"), ("tls", "io"), ("tls", "openssl"), ("http", "tls"), ("http", "h3")})
 UNAUDITED_CRYPTO_PKGS = SINGLE_UNAUDITED_PKGS | frozenset(
-    {"crypto.openssl", "crypto/openssl", "tls.io", "tls/io", "tls.openssl", "tls/openssl", "http.tls", "http/tls"}
+    {"crypto.openssl", "crypto/openssl", "tls.io", "tls/io", "tls.openssl", "tls/openssl", "http.tls", "http/tls", "http.h3", "http/h3"}
 )
 BLOOD_GLOBAL_VALUE_FLAGS = frozenset(
     {
@@ -82,6 +85,9 @@ HYPHEN_UNAUDITED_PKGS = frozenset(
                 "http-tls",
                 "http_tls",
                 "http.tls",
+                "http-h3",
+                "http_h3",
+                "http.h3",
             }
         )
     )
@@ -126,7 +132,7 @@ DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
 REL_WIN_PREFIX_RE = re.compile(r"^\.\.?\\$")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^/]*(/.*)?$")
 SCP_GIT_RE = re.compile(r"^[^/@\s]+@[^:/\s]+:(.+)$")
-WIN_PKG_PREFIXES = frozenset({"pkg", "http", "tls", "bls", "crypto", "jwt", "kzg", "merkle", "secp256k1"})
+WIN_PKG_PREFIXES = frozenset({"pkg", "http", "tls", "bls", "crypto", "jwt", "kzg", "merkle", "quic", "secp256k1"})
 BLOOD_WORD_RE = re.compile(r"\bblood\b")
 BLOOD_CMD_RE = re.compile(
     r"\bblood\s+(?:v?\d+\.\d+(?:\.\d+)?|cli|new|check|test|build|run|lint|map|show|profile|bench|pkg|toolchain|rewrite|load|cache|update|daemon|lsp|guide)\b"
@@ -1510,15 +1516,24 @@ def _load_blood_probe():
         return None
 
 
+def _remaining_timeout(deadline: float | None, cap: float) -> float:
+    if deadline is None:
+        return cap
+    return max(0.1, min(cap, deadline - time.monotonic()))
+
+
 def _is_rewrite_pass_enabled(
     pass_name: str,
     cwd: str | None = None,
     env_overrides: dict[str, str | None] | None = None,
+    deadline: float | None = None,
 ) -> bool:
     """Query live `blood rewrite --list`; returns False (fail-safe deny) if missing/failed."""
     import subprocess
     from pathlib import Path
 
+    if deadline is not None and time.monotonic() >= deadline - 0.15:
+        return False
     probe = _load_blood_probe()
     if probe is None:
         return False
@@ -1544,7 +1559,7 @@ def _is_rewrite_pass_enabled(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=2.0,
+            timeout=_remaining_timeout(deadline, 1.5),
             check=False,
         )
         if proc.returncode != 0:
@@ -1560,17 +1575,23 @@ def _is_rewrite_pass_enabled(
         return False
 
 
-def _is_git_tree_dirty(cwd: str | None) -> bool:
+def _is_git_tree_dirty(cwd: str | None, deadline: float | None = None) -> bool:
     """Return True if cwd is inside a git repo with modified or untracked files (fails open)."""
     from pathlib import Path
 
     if not cwd:
         return False
+    if deadline is not None and time.monotonic() >= deadline - 0.15:
+        return False
     probe = _load_blood_probe()
     if probe is None:
         return False
     try:
-        info = probe.inspect_git_status(Path(cwd))
+        git_timeout = _remaining_timeout(deadline, 0.8)
+        try:
+            info = probe.inspect_git_status(Path(cwd), timeout=git_timeout)
+        except TypeError:
+            info = probe.inspect_git_status(Path(cwd))
         return bool(info.get("in_repo")) and int(info.get("total_changed", 0)) > 0
     except Exception:
         return False
@@ -1621,7 +1642,11 @@ def _update_cwd_state(
     return resolved, current_cwd
 
 
-def _any_lint_target_dirty(effective_cwd: str | None, operands: list[str]) -> bool:
+def _any_lint_target_dirty(
+    effective_cwd: str | None,
+    operands: list[str],
+    deadline: float | None = None,
+) -> bool:
     import glob
 
     checked: set[str] = set()
@@ -1645,10 +1670,12 @@ def _any_lint_target_dirty(effective_cwd: str | None, operands: list[str]) -> bo
                 if parent and os.path.isdir(parent):
                     dirs_to_check.append(parent)
     for d in dirs_to_check:
+        if deadline is not None and time.monotonic() >= deadline - 0.15:
+            break
         if d in checked:
             continue
         checked.add(d)
-        if _is_git_tree_dirty(d):
+        if _is_git_tree_dirty(d, deadline=deadline):
             return True
     return False
 
@@ -1660,7 +1687,10 @@ def check_run_command(
     _cwd: str | None = None,
     _skip_env_opts: bool = False,
     _env_overrides: dict[str, str | None] | None = None,
+    _deadline: float | None = None,
 ) -> dict:
+    if _deadline is None:
+        _deadline = time.monotonic() + HOOK_DEADLINE_SECS
     if _depth > 5:
         if "blood" in cmd.lower() or _has_obfuscation_chars(cmd):
             return {
@@ -1727,6 +1757,7 @@ def check_run_command(
                 _cwd=cmd_cwd,
                 _skip_env_opts=(kind == "env_s"),
                 _env_overrides=cmd_env or None,
+                _deadline=_deadline,
             )
             if inner_res.get("decision") == "deny":
                 return inner_res
@@ -1772,7 +1803,7 @@ def check_run_command(
                     j += 2
                     continue
                 j += 1
-            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", cmd_cwd, cmd_env or None):
+            if has_flip_visibility and not _is_rewrite_pass_enabled("flip-visibility", cmd_cwd, cmd_env or None, deadline=_deadline):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -1796,7 +1827,7 @@ def check_run_command(
                     "reason": (
                         f"Unaudited pre-alpha Blood crypto/TLS package (`{hit}`): Blood's crypto and TLS "
                         "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `crypto`, `crypto.openssl`, `jwt`, `kzg`, "
-                        "`merkle`, `secp256k1`, `tls`, `tls.io`, `tls.openssl`, `http.tls`) are unaudited and "
+                        "`merkle`, `secp256k1`, `tls`, `tls.io`, `tls.openssl`, `http.tls`, `quic`, `http.h3`) are unaudited and "
                         "not for production. Confirm adding it."
                     ),
                 }
@@ -1853,7 +1884,7 @@ def check_run_command(
                         continue
                 lint_operands.append(tok)
                 j += 1
-            if has_fix and not has_dry_run and _any_lint_target_dirty(cmd_cwd, lint_operands):
+            if has_fix and not has_dry_run and _any_lint_target_dirty(cmd_cwd, lint_operands, deadline=_deadline):
                 ask_result = {
                     "decision": "ask",
                     "reason": (
@@ -1886,7 +1917,7 @@ def check_run_command(
                         continue
                 test_operands.append(tok)
                 j += 1
-            if has_update and _any_lint_target_dirty(cmd_cwd, test_operands):
+            if has_update and _any_lint_target_dirty(cmd_cwd, test_operands, deadline=_deadline):
                 ask_result = {
                     "decision": "ask",
                     "reason": (
@@ -2167,7 +2198,7 @@ def _unaudited_manifest_ask(base: str, lit: str) -> dict:
         "reason": (
             f"Manifest edit to `{base}` references `{lit}` — Blood crypto/TLS packages "
             "(pkg/crypto, pkg/crypto/openssl, pkg/tls, pkg/tls/io, pkg/tls/openssl, pkg/http/tls, "
-            "pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, pkg/secp256k1) are unaudited and not for "
+            "pkg/quic, pkg/http/h3, pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, pkg/secp256k1) are unaudited and not for "
             "production use. Confirm this change?"
         ),
     }
@@ -2956,17 +2987,17 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
 
     orig_text: str | None = None
     reconstructed: str | None = None
-    if tool_name == "edit_file" and os.path.isfile(target_for_walk):
+    if os.path.isfile(target_for_walk) and (tool_name == "edit_file" or (tool_name == "write_file" and is_full_write)):
         try:
             with open(target_for_walk, encoding="utf-8", errors="replace") as fh:
                 orig_text = fh.read()
         except OSError:
             orig_text = None
         if orig_text is not None:
-            reconstructed = _reconstruct_edit_text(target_for_walk, args)
+            reconstructed = _reconstruct_edit_text(target_for_walk, args) if tool_name == "edit_file" else snippets[0]
 
     if base == "blood-lint.json":
-        if orig_text is not None and reconstructed is not None:
+        if tool_name == "edit_file" and orig_text is not None and reconstructed is not None:
             orig_norms = {_norm_lint_name(h) for h in _find_suppressed_critical_lints(orig_text)}
             for hit in _find_suppressed_critical_lints(reconstructed):
                 if _norm_lint_name(hit) not in orig_norms:
@@ -3002,7 +3033,7 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
 
     ws_ui_grants = _collect_workspace_ui_grants(target_for_walk) if base == "package.blood" else {}
 
-    if tool_name == "edit_file" and orig_text is not None and reconstructed is not None:
+    if orig_text is not None and reconstructed is not None:
         orig_res = _scan_manifest_findings(orig_text, base, workspace_ui_grants=ws_ui_grants)
         new_res = _scan_manifest_findings(reconstructed, base, workspace_ui_grants=ws_ui_grants)
         for key, decision in new_res["findings"].items():
@@ -3011,7 +3042,7 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
         if (
             base == "package.blood"
             and new_res["package_has_toolchain"]
-            and not orig_res["package_has_toolchain"]
+            and (not orig_res["package_has_toolchain"] or (tool_name == "write_file" and is_full_write))
             and _check_is_member_ws()
         ):
             return {
@@ -3029,6 +3060,20 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
                         "reason": (
                             "Editing `package.blood` removes the explicit `caps:` field, which "
                             "grants ALL host capabilities by default. Confirm this change?"
+                        ),
+                    }
+                if (
+                    tool_name == "write_file"
+                    and is_full_write
+                    and not new_pkg["has_caps"]
+                    and _check_is_member_ws()
+                ):
+                    return {
+                        "decision": "ask",
+                        "reason": (
+                            "Writing workspace member `package.blood` without an explicit `caps:` field "
+                            "grants ALL host capabilities by default (even under a caller with `caps: []`). "
+                            "Add `caps: []` (or minimal explicit caps) or confirm."
                         ),
                     }
                 if orig_pkg["has_caps"] and new_pkg["has_caps"]:

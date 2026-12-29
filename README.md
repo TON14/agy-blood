@@ -2,12 +2,14 @@
 
 [Antigravity](https://antigravity.google) plugin for [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood)). Bridges live to your installed toolchain (`blood guide`, `blood map`, `blood show`, `share/skill/`) instead of vendoring stale snapshots.
 
-## Components (`v0.10.4`, Blood `0.0.26`)
+## Components (`v0.0.26-0.11.0`, Blood `0.0.26`)
+
+Plugin versions follow `<blood-version>-<plugin-version>` so the targeted Blood toolchain is always first.
 
 | Component | Purpose |
 |---|---|
 | `rules/AGENTS.md` | Lean (`< 2 KB`) Blood-only rule: live truth, `blood_probe.py` (`--sig SYM...`, `--callers`, `--lsp diagnostics\|folding\|hover\|def\|doc-symbols\|ws-symbols\|capabilities`, `--check-wasm`, `--explain [CODE]`), `test`/`run` vs `build` defaults, `--update` caution, finish gate, `std`/`pkg` reuse, crypto warning. |
-| `scripts/blood_probe.py` | Zero-daemon probe/search/LSP/Wasm bridge (with `PLUGIN_DATA`-aware toolchain-fingerprinted cache): `--env` (incl. `blood-dev`), `--catalog`, `--sig SYM...` (zero-store untruncated `std.sig`/`pkg.sig` lookup), multi-token ranked `--search` (with partial-match fallback & `--scope all\|cli\|guide\|std\|pkg\|refs\|examples`, `--deep-guides`), `--examples [Q]`, enriched `--explain [CODE]` (list mode when omitted; normalized `snake_case`/`CamelCase` lint & error rules), `--callers SYM [--kind calls\|types\|traits\|impls\|all]`, `--doctor`, `--gate [--k SUBSTR\|--all-reaching\|--keep-going\|--release\|--frozen\|--read-only-store\|--all-errors\|--skip-tests\|--dead]` (inline `--explain` hints), `--health [--include-deps]`, `--lsp diagnostics\|folding\|hover\|def\|doc-symbols\|ws-symbols\|capabilities [--overlay PATH]`, `--check-wasm [--max-bytes N --max-gzip-bytes N]`, `--review-pack [--base REF] [--max-pack-bytes N]`, `--json`. |
+| `scripts/blood_probe.py` | Zero-daemon probe/search/LSP/Wasm bridge (with `PLUGIN_DATA`-aware toolchain-fingerprinted cache): `--env` (incl. `blood-dev`), `--catalog` (via `blood pkg search --json` on `0.0.26+`), `--sig SYM...` (zero-store untruncated `std.sig`/`pkg.sig` lookup), multi-token ranked `--search` (with partial-match fallback & `--scope all\|cli\|guide\|std\|pkg\|refs\|examples`, `--deep-guides`), `--examples [Q]`, enriched `--explain [CODE]` (list mode when omitted; normalized `snake_case`/`CamelCase` lint & error rules), `--callers SYM [--kind calls\|types\|traits\|impls\|all] [--all]`, `--doctor`, `--gate [--k SUBSTR\|--all-reaching\|--keep-going\|--release\|--engine vm\|native\|--frozen\|--read-only-store\|--offline\|--all-errors\|--skip-tests\|--dead [--entry NAME]]` (inline `--explain` hints), `--health [--include-deps] [--entry NAME]`, `--lsp diagnostics\|folding\|hover\|def\|doc-symbols\|ws-symbols\|capabilities [--overlay PATH]`, `--check-wasm [--zero-imports --require-export SYM --max-bytes N --max-gzip-bytes N]`, `--review-pack [--base REF] [--max-pack-bytes N] [--offline]` (`check`/`lint`/`test` placed before large diffs), `--db`/`--slot`/`--store-branch`, `--json`. |
 | `skills/blood` | Core router, store model & `--json` shapes (`check`, `lint`, `test --list` plan-only, `build`, `show --expanded --json`), `Host` omitted services, `{ CONST }` pattern trap (`#7118`), `std.Storable`/`SoA`, `Bytes.*` vs `Vec<u8>`, `assert false` / `std.test.*`, plus `references/syntax-effects.md` and `references/std-gems.md` (all 91 `pkg.sig` prefixes). |
 | `skills/blood-verify-perf` | Live `blood test` flags (`--update`, `--guard=underflow`, plan-only `--list`), `test "name" { ... }` syntax, `std.test.*` + `TrapChild` caveat, `std.Tape` (`0.0.26` native/`--release`, `0.0.25` VM-only) & clean-return skip, `std.sys.Random.Fixed`, `std.sim.SimHost`, `pkg/verify`, `std.perf.stats`, `blood-dev` (incl. `gen-packages`), `bench --compare` exit `1` on `0` hits, tightened `profile`, `@budget`, plus `references/verify.md` and `references/perf.md`. |
 | `skills/blood-concurrency-io` | Concurrency (`for_n_bounded`, `Tasks.Deterministic` + `SimClock` VM requirement), Wasm fallback & `Channel.{recv,close}`, `Shared` `try_unwrap*`/`try_with_mutex`, stateful-layer linear cleanup, `Net.try_sendfile_os`/`send_from`, `Bytes.consume`/`with_vec`, `Vec<u8>` byte writers, `std.sys.AccessAdvice`, `std.compress.deflate.Bits`, `NonEmptyVec`, `std.simd`, `std.cpu.has_avx512_*`. |
@@ -18,13 +20,13 @@
 | `hooks/blood_session.py` | `SessionStart` hook (silent `{}` outside Blood): version (`+ blood-dev`), compiler-repo detection, monorepo child & sibling-member scan, pin check, Clang 16+, `BLOOD_WASM_LD`, `blood-lint.json`, live probe paths (incl. `--sig`, `--callers`, `--lsp ...\|capabilities`). |
 | `hooks/blood_guard.py` | `PreToolUse` guard (`run_command\|search_web\|write_file\|edit_file`, with `cd`-aware shell parser): blocks disabled `flip-visibility`, prompts `ask` on `rewrite --apply --allow-dirty`, `cache prune` without `--dry-run`, `lint --fix` / `test --update` on a dirty git tree, `pkg add` of unaudited crypto/TLS (incl. `blood-*.git`, dry-run allowed), diff-based manifest & `blood-lint.json` guards (new violations only, `caps:` broaden/remove, non-UI `allow_ffi`, wildcard `ffi.symbols`/`allow_callbacks`, `ui` workspace `Grant`, member `caps:`/`toolchain:`, soundness suppressions incl. dict fallback), and precision-filtered Blood `search_web`. |
 | `hooks/blood_finish_check.py` | Opt-in `Stop` hook (`"enabled": false` in `hooks.json`): checks `fullyIdle`, runs `blood --json check` on dirty `.blood` files (`BLOOD_FINISH_LINT=1` adds `blood lint`) with timeout notice and live inline `--explain` fix hints. |
-| `evals/` | 16-task non-circular evaluation suite (`T1`–`T16`) + `evals/grade.py --selftest` + `evals/run_ab.py` (`config.json` precedence, `agy-blood-eval-b` isolation, `SessionStart` contamination check). |
+| `evals/` | 18-task non-circular evaluation suite (`T1`–`T18`) + `evals/grade.py --selftest` + `evals/run_ab.py` (`config.json` precedence, `agy-blood-eval-b` isolation, `SessionStart` contamination check). |
 
 No MCP server: the `blood` CLI speaks `--json`/`--format=compact` directly and `blood_probe.py --lsp` bridges `blood lsp` on demand with zero Turn-1 token tax and zero background processes outside Blood workspaces.
 
 ## Measured ABBA Benchmarks (`v0.6.0`–`v0.7.0`)
 
-Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, zero oracle/gold file access, `0` `search_web` calls). `v0.9.2` full paired ABBA sweeps have not yet been run (headless `agy -p` requires `agy login`):
+Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, zero oracle/gold file access, `0` `search_web` calls). `v0.0.26-0.11.0` full paired ABBA sweeps have not yet been run (headless `agy -p` requires `agy login`):
 
 | Sweep | Comparison | Scope | Baseline | Treatment | Delta |
 |---|---|---|---:|---:|---:|
@@ -64,6 +66,6 @@ CI runs `python -m unittest discover -s tests -v` across Linux, macOS, and Windo
 
 ## Notes & License
 
-Pre-alpha: no back-compat before `1.0`. Unaudited crypto/TLS — not for production: `std.crypto`, `std.hash` BLAKE3, `pkg/crypto`, `pkg/crypto/openssl`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io`, `pkg/tls/openssl`, `pkg/http/tls`.
+Pre-alpha: no back-compat before `1.0`. Unaudited crypto/TLS — not for production: `std.crypto`, `std.hash` BLAKE3, `pkg/crypto`, `pkg/crypto/openssl`, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`, `pkg/tls`, `pkg/tls/io`, `pkg/tls/openssl`, `pkg/http/tls`, `pkg/quic`, `pkg/http/h3`.
 
 MIT ([LICENSE](LICENSE)). Logo from [`anomalyco/blood`](https://github.com/anomalyco/blood) (MIT; [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)).
