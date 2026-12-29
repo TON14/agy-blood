@@ -20,7 +20,8 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 ## Pure-Library DI, `.None` & Middleware Order
 
 - Services are open interfaces for pure code too (`needs { S }`; any package can define a `layer`).
-- Optional layers / empty fakes can use `S.None` (or explicit no-op layers); parameterized layers take `view`/`move` state (`mut`: `layer_captures_borrow`) and may declare `fails`, `let` steps, and `defer`/`errdefer` (one direct non-generic call; `errdefer` cannot fail).
+- Optional layers / empty fakes can use `S.None` (or explicit no-op layers); parameterized layers take `view`/`move` state (`mut`: `layer_captures_borrow`) and may declare `fails`, typed `let` steps (`let vault: T = ...` — untyped `let` is rejected), and `defer`/`errdefer` (one direct non-generic call; `errdefer` cannot fail).
+- `view str` cannot be interpolated directly in `"${v}"` (write via `Bytes`/slices, or own only when interpolation is required).
 - **Middleware order:** in one `provide`, Blood auto-sorts dependencies and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left-to-right above the base regardless of base position — `provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body.
 
 ## Ownership, Linear, Views & Clone Ladder

@@ -2,7 +2,7 @@
 
 [Antigravity](https://antigravity.google) plugin for [Blood](https://blood-lang.org/) ([`anomalyco/blood`](https://github.com/anomalyco/blood)). Bridges live to your installed toolchain (`blood guide`, `blood map`, `blood show`, `share/skill/`) instead of vendoring stale snapshots.
 
-## Components (`v0.9.0`)
+## Components (`v0.9.1`)
 
 | Component | Purpose |
 |---|---|
@@ -24,7 +24,7 @@ No MCP server: the `blood` CLI speaks `--json`/`--format=compact` directly and `
 
 ## Measured ABBA Benchmarks (`v0.6.0`–`v0.7.0`)
 
-Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, zero oracle/gold file access, `0` `search_web` calls). `v0.9.0` ABBA sweeps have not yet been run:
+Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, fresh `--db` per trial, zero oracle/gold file access, `0` `search_web` calls). `v0.9.1` full paired ABBA sweeps have not yet been run (headless `agy -p` requires `agy login`):
 
 | Sweep | Comparison | Scope | Baseline | Treatment | Delta |
 |---|---|---|---:|---:|---:|
@@ -34,6 +34,17 @@ Measured with isolated ABBA runs (`A, B, B, A` per task, `gemini-helium-xhigh`, 
 | `v0.6.0` (32 runs) | Clean no-plugin Arm A vs `v0.6.0` | Turn-1 cold token tax / Pass rate | `14.9k` / `100%` | `16.2k` (`+1,293`) / `100%` | zero regressions |
 | `v0.7.0` paired (12 runs) | Global `v0.6.0` (skills only, `probe=0`) vs full `v0.7.0` | `T8` / `T9` / `T10` mean total tokens | `225k` / `405k` / `690k` | `214k` / `359k` / `604k` | **`-4.9%` / `-11.5%` / `-12.4%`** |
 | `v0.7.0` paired (12 runs) | Global `v0.6.0` (skills only) vs full `v0.7.0` | `T8` / `T9` / `T10` mean cmd errors | `0.5` / `2.0` / `2.5` | `0.0` / `0.5` / `1.0` | **`-100%` / `-75%` / `-60%`** |
+
+### `v0.9.0` Live Arm B Smoke Eval (`T13`–`T16`, `gemini-helium-xhigh`, unpaired)
+
+Isolated `/tmp` fixture copies, zero oracle/gold access, graded by `evals/grade.py`, scored by `evals/run_ab.py score --transcript` (Arm B only — no clean Arm A pair):
+
+| Task | Pass | Total Tokens | Turns | Err Cmds | `search_web` | Skills | Probe Calls | Hook Asks/Denies |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `T13_stateful_layer_linear_cleanup` | `1/1` | `634k` | `18` | `1` | `0` | `2` | `2` | `0/0` |
+| `T14_workspace_di_caps_verify` | `1/1` | `1,172k` | `23` | `6` | `0` | `4` | `6` | `0/0` |
+| `T15_contracts_refinement_soa` | `1/1` | `663k` | `18` | `0` | `0` | `2` | `7` | `0/0` |
+| `T16_ffi_sizing_abi_keep` | `1/1` | `623k` | `16` | `2` | `0` | `2` | `3` | `0/0` |
 
 `evals/run_ab.py score` fails closed (exit `2`, overridable via `--allow-contaminated-a`) if any Arm A transcript shows `agy-blood` skill reads, `blood_probe.py` invocations, or `PreToolUse` hook asks/denials (note: passive rule or `SessionStart` injection alone is not detected without one of those signals).
 

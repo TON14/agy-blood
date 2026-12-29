@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.0)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.1)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.9.0")
+        self.assertEqual(manifest["version"], "0.9.1")
         logo_rel = manifest["logo"]
         self.assertIsInstance(logo_rel, str)
         self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
