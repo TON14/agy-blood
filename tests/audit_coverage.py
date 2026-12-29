@@ -57,6 +57,10 @@ Axes:
                         examples, version parity across plugin.json/README.md/
                         test_plugin.py, evals/tasks.json toolchain & README
                         task-count parity.
+ 17. skill_snippets:    Every ` ```blood ` fenced code block across
+                        `skills/**/*.md` compiles cleanly with
+                        `blood check --db <tmp>/db` in a fresh scratch package
+                        (fails loudly if 0 blocks are parsed or any block fails).
 
 The authoring coverage corpus intentionally excludes agents/blood-reviewer.md
 (only rules/ + skills/**/SKILL.md + skills/**/references/*.md).
@@ -1501,6 +1505,33 @@ def check_live_probe(snap: dict, pkg_ws: Path) -> dict:
     mt_rc, mt_out, _ = run_cmd([sys.executable, str(probe), "--search", "write text", "--scope", "std", "--json"])
     checks.append(("search.multi_token(write text)", mt_rc == 0 and any("write_text" in x for x in json.loads(mt_out).get("std", []))))
 
+    # --sig (v0.9.2 zero-store lookup) & smart partial-match --search fallback
+    sig_rc, sig_out, _ = run_cmd([sys.executable, str(probe), "--sig", "verify.TrialOptions", "--json"])
+    sig_data = json.loads(sig_out) if sig_out.strip() else {}
+    sig_res = (sig_data.get("results") or [{}])[0] if isinstance(sig_data, dict) else {}
+    checks.append(
+        (
+            "sig.verify_TrialOptions",
+            sig_rc == 0
+            and sig_data.get("ok") is True
+            and sig_res.get("source") == "pkg"
+            and any("struct verify.TrialOptions" in m for m in (sig_res.get("matches") or [])),
+        )
+    )
+    pm_rc, pm_out, _ = run_cmd(
+        [sys.executable, str(probe), "--search", "SlotMap nonexistent_tok_zzz", "--scope", "std", "--json"]
+    )
+    pm_data = json.loads(pm_out) if pm_out.strip() else {}
+    checks.append(
+        (
+            "search.partial_fallback",
+            pm_rc == 0
+            and pm_data.get("partial") is True
+            and "slotmap" in (pm_data.get("partial_matched_tokens") or [])
+            and any("SlotMap" in h for h in (pm_data.get("std") or [])),
+        )
+    )
+
     # --examples (list, show, and --scope examples)
     ex_dir = (snap["share_dir"] / "skill" / "examples") if snap.get("share_dir") else None
     oracle_examples: list[str] = []
@@ -2375,6 +2406,78 @@ def check_ghost_flags(
     }
 
 
+def extract_skill_blood_snippets(files: list[tuple[str, str]] | None = None) -> list[tuple[str, int, str]]:
+    """Extract every ```blood fenced code block across skills/**/*.md as (rel_path, line, code)."""
+    snippets: list[tuple[str, int, str]] = []
+    source_files = skill_corpus_files() if files is None else files
+    for rel, text in source_files:
+        for fm in FENCE_RE.finditer(text):
+            info = fm.group(1).strip()
+            lang = info.split(maxsplit=1)[0].lower() if info else ""
+            if lang == "blood":
+                lineno = text[: fm.start()].count("\n") + 1
+                snippets.append((rel, lineno, fm.group(2)))
+    return snippets
+
+
+def check_skill_snippets(blood_bin: Path, files: list[tuple[str, str]] | None = None) -> dict:
+    """Compile-check every ```blood fenced block in skills/**/*.md via `blood check --db <tmp>/db`."""
+    snippets = extract_skill_blood_snippets(files)
+    if not snippets:
+        return {
+            "found": 0,
+            "total": 0,
+            "pct": 0.0,
+            "missing": ["skill_snippets: parsed 0 ```blood blocks"],
+        }
+
+    lock_src = ROOT / "evals" / "gold" / "T14_workspace_di_caps_verify" / "package.lock"
+    missing: list[str] = []
+    for rel, lineno, code in snippets:
+        with tempfile.TemporaryDirectory() as snip_tmp:
+            snip_dir = Path(snip_tmp)
+            uses_verify = bool(re.search(r"\bverify\.", code))
+            pkg_lines = ["Package {", '  name: "skill_snippet"', "  caps: []"]
+            if uses_verify:
+                pkg_lines.append('  test_deps: [Dep { name: "verify", source: .Blood }]')
+            pkg_lines.append("}")
+            (snip_dir / "package.blood").write_text("\n".join(pkg_lines) + "\n", encoding="utf-8")
+            if uses_verify and lock_src.is_file():
+                shutil.copy2(lock_src, snip_dir / "package.lock")
+
+            parts: list[str] = []
+            # verify.md draws u32 elements (`t.vec(64) { mut t => t.draw<u32>() }`), yielding [u32] / Vec<u32>.
+            if (
+                rel == "skills/blood-verify-perf/references/verify.md"
+                and re.search(r"\bfast_sum\s*\(", code)
+                and re.search(r"\bseq_sum\s*\(", code)
+            ):
+                parts.append(
+                    "fn fast_sum(xs: [u32]) -> u64 { seq_sum(xs) }\n"
+                    "fn seq_sum(xs: [u32]) -> u64 { 0u64 }"
+                )
+            parts.append(code.rstrip())
+            (snip_dir / "main.blood").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+
+            rc, out, err = run_cmd(
+                [str(blood_bin), "check", "--db", str(snip_dir / "db")],
+                cwd=snip_dir,
+                timeout=60.0,
+            )
+            if rc != 0:
+                detail_lines = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
+                detail = detail_lines[0] if detail_lines else "check failed"
+                missing.append(f"{rel}:{lineno}: rc={rc} {detail}")
+
+    found = len(snippets) - len(missing)
+    return {
+        "found": found,
+        "total": len(snippets),
+        "pct": round((found / len(snippets)) * 100.0, 1),
+        "missing": missing,
+    }
+
+
 def evaluate(blood_bin: Path) -> dict:
     snap = collect_live_snapshot(blood_bin)
     author_corpus = authoring_corpus()
@@ -2432,6 +2535,7 @@ def evaluate(blood_bin: Path) -> dict:
             ),
             "lsp_parity": check_lsp_parity(pkg_ws),
             "doc_hygiene": check_doc_hygiene(doc_hygiene_files(), snap["version"]),
+            "skill_snippets": check_skill_snippets(blood_bin),
         }
 
     macro_pct = round(sum(a["pct"] for a in axes.values()) / len(axes), 1)

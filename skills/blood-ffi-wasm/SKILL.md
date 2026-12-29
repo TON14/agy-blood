@@ -11,7 +11,7 @@ On demand: `blood guide ffi`, `blood guide packages`, or `blood_probe.py --searc
 
 - `extern service`, `@export`, `@c_fn`, `std.os.Libc` (not in `std.sys.Host`) require manifest `ffi` allowlist: `Package { name: "foo", caps: [], ffi: Ffi { symbols: ["sym1", "sym2"] } }` (or `.Some { value: Ffi { ... } }`); list Obj-C selectors, `"_Block_copy"` (`@objc_block`), and `"@indirect"` (unmatched by `*`). Keep `std.Unsafe` local (`std.ffi.{Ptr, MutPtr}`).
 - Slices: `x: [T]` → `(ptr, size_t)`; **`@ptr x: [T]` is non-null `T *`** — use **`@ptr x: Option<[T]>`** when nullable (`NULL` = `.None`). `@repr(C)`: `s: S` → `const S *`, `mut s: S` → `S *`, `move s: S` → by value; `@repr(transparent)` by value unless `mut`.
-- **Lifetime trap:** pin C-retained buffers with `defer keep(v)` (`priv fn keep<T>(_v: T) {}`). `CStr`: `c"..."` static; `from_str`/`from_bytes` need `Arena` (fail `Malformed` on NUL). Handles: `Option<H>` for nullable. `fails { std.os.Errno }` maps `< 0`.
+- **Lifetime trap:** pin C-retained buffers with `defer keep(v)` (local `priv fn keep<T>(_v: T) {}`, not a `std` builtin). `CStr`: `c"..."` static; `from_str`/`from_bytes` need `Arena` (fail `Malformed` on NUL). Handles: `Option<H>` for nullable. `fails { std.os.Errno }` maps `< 0`.
 - **`@objc_block("once"|"repeatable")`:** returns linear `objc.ObjcBlock` or `objc.OnceBlock` (no `fails`); release via `objc.block_release`/`once_block_release` with `objc.BlockRuntime`, `objc.DarwinBlockRuntime`, `objc.BlockSys` (`"once"` traps on reuse). Captures copyable values (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
 
 ## Exports, `abi.*` & Native Builds

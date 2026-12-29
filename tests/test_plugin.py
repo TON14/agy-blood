@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.1)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.2)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.9.1")
+        self.assertEqual(manifest["version"], "0.9.2")
         logo_rel = manifest["logo"]
         self.assertIsInstance(logo_rel, str)
         self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
@@ -1471,13 +1471,31 @@ class TestBloodProbeAndCoverage(_IsolatedCacheTestCase):
         )
         self.assertTrue(json.loads(flag_proc.stdout)["cli"])
 
+        audit_env = os.environ.copy()
+        if not audit_env.get("BLOOD_CACHE_DIR"):
+            orig_xdg = self._saved_cache_env.get("XDG_CACHE_HOME")
+            orig_local = self._saved_cache_env.get("LOCALAPPDATA")
+            cache_cands: list[Path] = []
+            if orig_xdg:
+                cache_cands.append(Path(orig_xdg) / "blood")
+            if orig_local:
+                cache_cands.append(Path(orig_local) / "blood")
+            cache_cands.append(Path.home() / ".cache" / "blood")
+            if sys.platform == "darwin":
+                cache_cands.append(Path.home() / "Library" / "Caches" / "blood")
+            for cand in cache_cands:
+                if cand.is_dir():
+                    audit_env["BLOOD_CACHE_DIR"] = str(cand)
+                    break
+
         audit_proc = subprocess.run(
             [sys.executable, str(self.AUDIT), "--json"],
+            env=audit_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=45,
+            timeout=90,
             check=False,
         )
         report = json.loads(audit_proc.stdout)
@@ -5477,6 +5495,440 @@ class TestV090Upgrades(_IsolatedCacheTestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+
+class TestV092Upgrades(_IsolatedCacheTestCase):
+    """Cross-OS unit and live tests for v0.9.2 --sig, partial-match --search, aliases, and hints."""
+
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+
+    def _make_stub_env(
+        self,
+        t: Path,
+        *,
+        with_sigs: bool = True,
+        std_sig_text: str = "",
+        pkg_sig_text: str = "",
+    ) -> tuple[Path, dict[str, str]]:
+        bindir = t / "bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        make_py_stub(
+            bindir,
+            "blood",
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']: print('blood 0.0.25'); sys.exit(0)\n"
+            "if args == ['--help-all']:\n"
+            "    print('usage: blood\\n  blood check\\n  blood guide')\n"
+            "    sys.exit(0)\n"
+            "if len(args) == 2 and args[1] == '-h':\n"
+            "    print('usage: blood ' + args[0] + '\\nglobal: --json')\n"
+            "    sys.exit(0)\n"
+            "if args == ['guide', 'list']:\n"
+            "    print('  syntax  Blood syntax overview')\n"
+            "    sys.exit(0)\n"
+            "if args == ['guide', 'packages']:\n"
+            "    print('# Blood packages\\n## Core\\n  verify  Property verification\\n')\n"
+            "    sys.exit(0)\n"
+            "if len(args) == 2 and args[0] == 'guide':\n"
+            "    print('# ' + args[1] + '\\nguide body')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+        )
+        if with_sigs:
+            skill_dir = bindir / "share" / "skill"
+            skill_dir.mkdir(parents=True, exist_ok=True)
+            (skill_dir / "std.sig").write_text(std_sig_text, encoding="utf-8")
+            (skill_dir / "pkg.sig").write_text(pkg_sig_text, encoding="utf-8")
+        env = self._iso_env(
+            {
+                "PATH": path_with(bindir, include_git=False),
+                "HOME": str(t / "nohome"),
+                "USERPROFILE": str(t / "nohome"),
+            }
+        )
+        return bindir, env
+
+    def test_sig_stub_lookup_matching_ambiguity_limit_and_errors(self) -> None:
+        long_fields = ", ".join(f"field_{i:02d}: u64" for i in range(40))
+        long_struct = f"struct verify.LongProof<A> {{ {long_fields} }}"
+        self.assertGreater(len(long_struct), 400)
+        std_sig = "\n".join(
+            [
+                "fn std.sync.Channel.unique_close_drain<T>(move ch: Channel<T>) -> u64",
+                "struct std.alpha.SharedItem { val: u64 }",
+                "struct std.gamma.SharedItem { val: u8 }",
+            ]
+        ) + "\n"
+        pkg_sig = "\n".join(
+            [
+                "enum verify.Proof<A> { Proved, Violated }",
+                "fn verify.Proof.assert_ok<A>(proof: Proof<A>)",
+                "fn verify.Proof.assert_proved<A>(proof: Proof<A>)",
+                "fn verify.Proof.assert_violated<A>(proof: Proof<A>)",
+                "fn verify.Proof.assert_bounded<A>(proof: Proof<A>)",
+                "fn verify.Proof.assert_sampled<A>(proof: Proof<A>)",
+                "fn verify.Proof.inner.deep_grandchild()",
+                long_struct,
+                "struct pkg.beta.SharedItem { name: str }",
+            ]
+        ) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _bindir, env = self._make_stub_env(t, with_sigs=True, std_sig_text=std_sig, pkg_sig_text=pkg_sig)
+
+            # Exact + direct children (excluding grandchild), generic stripping, case-insensitive, unambiguous suffix.
+            p_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(self.PROBE),
+                    "--sig",
+                    "verify.Proof<A>",
+                    "verify.proof",
+                    "unique_close_drain",
+                    "verify.LongProof<str>()",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            data = json.loads(p_ok.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["version"], "0.0.25")
+            self.assertEqual(data["missing"], [])
+
+            by_q = {r["query"]: r for r in data["results"]}
+            proof_res = by_q["verify.Proof<A>"]
+            self.assertEqual(proof_res["source"], "pkg")
+            self.assertEqual(len(proof_res["matches"]), 6)
+            self.assertTrue(any(m.startswith("enum verify.Proof<A>") for m in proof_res["matches"]))
+            self.assertTrue(any("fn verify.Proof.assert_ok" in m for m in proof_res["matches"]))
+            self.assertFalse(any("deep_grandchild" in m for m in proof_res["matches"]))
+
+            ci_res = by_q["verify.proof"]
+            self.assertEqual(ci_res["source"], "pkg")
+            self.assertEqual(ci_res["matches"], proof_res["matches"])
+
+            suf_res = by_q["unique_close_drain"]
+            self.assertEqual(suf_res["source"], "std")
+            self.assertEqual(len(suf_res["matches"]), 1)
+            self.assertIn("std.sync.Channel.unique_close_drain", suf_res["matches"][0])
+
+            # Long struct/enum lines must NOT be truncated.
+            long_res = by_q["verify.LongProof<str>()"]
+            self.assertEqual(long_res["matches"], [long_struct])
+
+            # Ambiguous suffix returns missing + ambiguous: true + sorted candidates; --limit caps matches & sets metadata.
+            p_amb = subprocess.run(
+                [sys.executable, str(self.PROBE), "--sig", "verify.Proof", "SharedItem", "no_such_sym", "--limit", "2", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_amb.returncode, 0, p_amb.stdout + p_amb.stderr)
+            d_amb = json.loads(p_amb.stdout)
+            self.assertTrue(d_amb["ok"])
+            self.assertEqual(d_amb["missing"], ["SharedItem", "no_such_sym"])
+            amb_by_q = {r["query"]: r for r in d_amb["results"]}
+            self.assertEqual(len(amb_by_q["verify.Proof"]["matches"]), 2)
+            self.assertIs(amb_by_q["verify.Proof"]["truncated"], True)
+            self.assertEqual(amb_by_q["verify.Proof"]["total_matches"], 6)
+            self.assertIs(amb_by_q["SharedItem"]["ambiguous"], True)
+            self.assertEqual(
+                amb_by_q["SharedItem"]["candidates"],
+                ["pkg.beta.SharedItem", "std.alpha.SharedItem"],
+            )
+            self.assertNotIn("ambiguous", amb_by_q["no_such_sym"])
+
+            # Verify format_sig text output covers hit, truncation, ambiguous, and missing sections.
+            txt = blood_probe.format_sig(d_amb)
+            self.assertIn("Signature lookup (v0.0.25):", txt)
+            self.assertIn("[pkg] verify.Proof (2)", txt)
+            self.assertIn("(showing 2 of 6; pass --limit N for more)", txt)
+            self.assertIn("[missing] SharedItem", txt)
+            self.assertIn("(ambiguous in std.sig/pkg.sig; candidates: pkg.beta.SharedItem, std.alpha.SharedItem)", txt)
+            self.assertIn("[missing] no_such_sym", txt)
+            self.assertIn("(not found in std.sig/pkg.sig)", txt)
+
+            # All-miss exits 1.
+            p_miss = subprocess.run(
+                [sys.executable, str(self.PROBE), "--sig", "does_not_exist_1", "does_not_exist_2", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_miss.returncode, 1)
+            d_miss = json.loads(p_miss.stdout)
+            self.assertFalse(d_miss["ok"])
+            self.assertEqual(d_miss["missing"], ["does_not_exist_1", "does_not_exist_2"])
+
+            # Missing share dir exits 1.
+            t_noshare = t / "noshare"
+            t_noshare.mkdir()
+            _bin_ns, env_ns = self._make_stub_env(t_noshare, with_sigs=False)
+            p_ns = subprocess.run(
+                [sys.executable, str(self.PROBE), "--sig", "verify.Proof", "--json"],
+                env=env_ns,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_ns.returncode, 1)
+            d_ns = json.loads(p_ns.stdout)
+            self.assertFalse(d_ns["ok"])
+            self.assertIn("std.sig and pkg.sig not found", d_ns["error"])
+            self.assertEqual(len(d_ns.get("warnings") or []), 2)
+
+            # Missing blood binary exits 1.
+            p_nb = subprocess.run(
+                [sys.executable, str(self.PROBE), "--sig", "verify.Proof", "--json"],
+                env=self._iso_env(missing_blood_env(t)),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_nb.returncode, 1)
+            d_nb = json.loads(p_nb.stdout)
+            self.assertFalse(d_nb["ok"])
+            self.assertEqual(d_nb["error"], "blood CLI not found")
+
+    def test_search_partial_fallback_and_aliases_stub(self) -> None:
+        common_lines = [f"fn std.util.common_fn_{i:02d}(x: u64) -> u64 // common_tok" for i in range(12)]
+        std_sig = "\n".join(
+            [
+                *common_lines,
+                "fn std.rare.special_fn() -> u64 // rare_tok",
+                "fn std.pair.both_fn() -> u64 // alpha_tok beta_tok",
+                "fn std.test.expect_trap(run: () -> ()) needs { std.test.TrapChild, std.test.Asserts }",
+                "fn std.test.TempDir.keep(move t: std.test.TempDir) -> str",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _bindir, env = self._make_stub_env(t, with_sigs=True, std_sig_text=std_sig, pkg_sig_text="")
+
+            # 1. Partial fallback triggers on >= 2 distinct tokens when strict AND == 0; rare token outranks common token.
+            p_part = subprocess.run(
+                [sys.executable, str(self.PROBE), "--search", "common_tok rare_tok", "--scope", "std", "--limit", "5", "--no-cache", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_part.returncode, 0, p_part.stdout + p_part.stderr)
+            d_part = json.loads(p_part.stdout)
+            self.assertIs(d_part.get("partial"), True)
+            self.assertEqual(d_part.get("partial_token_count"), 2)
+            self.assertEqual(set(d_part.get("partial_matched_tokens") or []), {"common_tok", "rare_tok"})
+            self.assertTrue(d_part["std"])
+            self.assertIn("rare_tok", d_part["std"][0])
+            txt_part = blood_probe.format_search(d_part)
+            self.assertIn("[partial match — no single line matched all 2 tokens; showing best matches]", txt_part)
+            self.assertIn("matched:", txt_part)
+
+            # 2. NOT triggered when strict AND finds hits.
+            p_and = subprocess.run(
+                [sys.executable, str(self.PROBE), "--search", "alpha_tok beta_tok", "--scope", "std", "--no-cache", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_and.returncode, 0)
+            d_and = json.loads(p_and.stdout)
+            self.assertFalse(d_and.get("partial"))
+            self.assertEqual(len(d_and["std"]), 1)
+            self.assertIn("both_fn", d_and["std"][0])
+
+            # 3. NOT triggered for single-token or duplicated-single-token misses (including case variants).
+            for q in ("no_such_tok_xyz", "no_such_tok_xyz no_such_tok_xyz", "No_Such_Tok_XYZ no_such_tok_xyz"):
+                p_no = subprocess.run(
+                    [sys.executable, str(self.PROBE), "--search", q, "--scope", "std", "--no-cache", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(p_no.returncode, 0, q)
+                d_no = json.loads(p_no.stdout)
+                self.assertFalse(d_no.get("partial"), q)
+                self.assertEqual(d_no["std"], [], q)
+
+            # 4. Verify new _SEARCH_ALIASES mappings directly and via stub --search.
+            expected_aliases = {
+                "should_trap": ("expect_trap",),
+                "expect_panic": ("expect_trap",),
+                "assert_panics": ("expect_trap",),
+                "assert_trap": ("expect_trap",),
+                "keep_alive": ("keep",),
+            }
+            for alias_key, targets in expected_aliases.items():
+                self.assertEqual(blood_probe._SEARCH_ALIASES.get(alias_key), targets, alias_key)
+                p_al = subprocess.run(
+                    [sys.executable, str(self.PROBE), "--search", alias_key, "--scope", "std", "--no-cache", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(p_al.returncode, 0, alias_key)
+                d_al = json.loads(p_al.stdout)
+                self.assertFalse(d_al.get("partial"), alias_key)
+                self.assertTrue(
+                    any(targets[0] in hit for hit in d_al.get("std", [])),
+                    f"alias {alias_key} missed {targets[0]}: {d_al}",
+                )
+
+    def test_session_hook_emits_sig_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "app"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "app", caps: [] }\n', encoding="utf-8")
+            bindir, _env = self._make_stub_env(t, with_sigs=True, std_sig_text="", pkg_sig_text="")
+            make_py_stub(bindir, "clang", "print('clang version 18.0.0')")
+            sess_env = self._iso_env(
+                {
+                    "HOME": str(t / "nohome"),
+                    "USERPROFILE": str(t / "nohome"),
+                    "PATH": str(bindir),
+                }
+            )
+            out = run_hook(
+                HOOK_SCRIPT_SESSION,
+                {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                env_extra=sess_env,
+                env_unset=("BLOOD_CC", "BLOOD_DAEMON", "LOCALAPPDATA"),
+            )
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("--sig SYM", msg)
+
+    @unittest.skipIf(blood_probe.locate_blood() is None, "blood CLI not installed")
+    def test_sig_live(self) -> None:
+        env = self._iso_env(os.environ.copy())
+        syms = [
+            "verify.breaks",
+            "verify.TrialOptions",
+            "verify.Proof",
+            "verify.FailureKind",
+            "std.sync.Channel.close_drain",
+        ]
+        p = subprocess.run(
+            [sys.executable, str(self.PROBE), "--sig", *syms, "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        data = json.loads(p.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["missing"], [])
+        by_q = {r["query"]: r for r in data["results"]}
+        for sym in syms:
+            self.assertIn(sym, by_q)
+            self.assertTrue(by_q[sym]["matches"], sym)
+            expected_src = "std" if sym.startswith("std.") else "pkg"
+            self.assertEqual(by_q[sym]["source"], expected_src, sym)
+        self.assertTrue(any("fn verify.breaks<A>" in m for m in by_q["verify.breaks"]["matches"]))
+        self.assertTrue(any("struct verify.TrialOptions" in m for m in by_q["verify.TrialOptions"]["matches"]))
+        proof_enum = [m for m in by_q["verify.Proof"]["matches"] if m.startswith("enum verify.Proof<A>")]
+        self.assertTrue(proof_enum and proof_enum[0].endswith("}"), proof_enum)
+        fk_enum = [m for m in by_q["verify.FailureKind"]["matches"] if m.startswith("enum verify.FailureKind")]
+        self.assertTrue(fk_enum and fk_enum[0].endswith("}"), fk_enum)
+        self.assertTrue(any("std.sync.Channel.close_drain" in m for m in by_q["std.sync.Channel.close_drain"]["matches"]))
+
+        p_txt = subprocess.run(
+            [sys.executable, str(self.PROBE), "--sig", "verify.TrialOptions"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_txt.returncode, 0, p_txt.stdout + p_txt.stderr)
+        self.assertIn("[pkg] verify.TrialOptions", p_txt.stdout)
+        self.assertIn("struct verify.TrialOptions", p_txt.stdout)
+
+        p_miss = subprocess.run(
+            [sys.executable, str(self.PROBE), "--sig", "nonexistent_sym_xyz", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_miss.returncode, 1)
+        d_miss = json.loads(p_miss.stdout)
+        self.assertFalse(d_miss["ok"])
+        self.assertEqual(d_miss["missing"], ["nonexistent_sym_xyz"])
+
+    @unittest.skipIf(blood_probe.locate_blood() is None, "blood CLI not installed")
+    def test_search_partial_and_aliases_live(self) -> None:
+        env = self._iso_env(os.environ.copy())
+
+        p_part = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search", "SlotMap nonexistent_tok_zzz", "--scope", "std", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_part.returncode, 0, p_part.stdout + p_part.stderr)
+        d_part = json.loads(p_part.stdout)
+        self.assertIs(d_part.get("partial"), True)
+        self.assertEqual(d_part.get("partial_matched_tokens"), ["slotmap"])
+        self.assertTrue(any("SlotMap" in h for h in d_part.get("std", [])))
+
+        p_and = subprocess.run(
+            [sys.executable, str(self.PROBE), "--search", "write text", "--scope", "std", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p_and.returncode, 0)
+        d_and = json.loads(p_and.stdout)
+        self.assertFalse(d_and.get("partial"))
+        self.assertTrue(any("write_text" in h for h in d_and.get("std", [])))
+
+        for q in ("nonexistent_tok_zzz", "nonexistent_tok_zzz nonexistent_tok_zzz"):
+            p_no = subprocess.run(
+                [sys.executable, str(self.PROBE), "--search", q, "--scope", "std", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_no.returncode, 0, q)
+            d_no = json.loads(p_no.stdout)
+            self.assertFalse(d_no.get("partial"), q)
+            self.assertEqual(d_no.get("std"), [], q)
+
+        for alias_q, expect_sub in (
+            ("should_trap", "expect_trap"),
+            ("expect_panic", "expect_trap"),
+            ("assert_panics", "expect_trap"),
+            ("assert_trap", "expect_trap"),
+            ("keep_alive", "TempDir.keep"),
+        ):
+            p_al = subprocess.run(
+                [sys.executable, str(self.PROBE), "--search", alias_q, "--scope", "std", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_al.returncode, 0, alias_q)
+            d_al = json.loads(p_al.stdout)
+            self.assertTrue(
+                any(expect_sub in h for h in d_al.get("std", [])),
+                f"live alias {alias_q} missed {expect_sub}: {d_al}",
+            )
 
 
 if __name__ == "__main__":

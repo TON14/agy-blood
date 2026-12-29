@@ -22,9 +22,11 @@ TASKS_FILE = EVALS_DIR / "tasks.json"
 BLOOD_PROBE_MODES = (
     "--env",
     "--catalog",
+    "--sig",
     "--search",
     "--examples",
     "--explain",
+    "--callers",
     "--doctor",
     "--gate",
     "--health",

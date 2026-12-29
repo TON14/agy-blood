@@ -34,7 +34,7 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 ## Contracts & Refined Types
 
 - `requires cond` / `ensures { r => cond }` (`ensures {}` rejected): pure, total `bool` runtime entry/exit checks on free functions (**unsupported on trait/impl, service/layer, and intrinsic ops**). Feed the bounds prover and LLVM optimizer.
-- Failing `requires` traps `requires_violation` (blaming caller); failing `ensures` (skipped on `fail`) traps `ensures_violation` (blaming callee).
+- Failing `requires` traps `requires_violation` (blaming caller); failing `ensures` (skipped on `fail`) traps `ensures_violation` (blaming callee). Assert contract/refinement traps on POSIX via `std.test.expect_trap_kind` (see `skills/blood-verify-perf/references/verify.md` §4).
 - Refined types: `type Percent = u64 where self <= 100`. Path-guarded unsigned values prove statically; otherwise `Percent(n)` traps and `Percent.check(n)` returns `Option<Percent>`.
 
 ## `@derive(std.SoA)` Generated API

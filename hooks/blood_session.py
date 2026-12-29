@@ -547,7 +547,7 @@ def build_message(payload: dict) -> str | None:
     if probe.safe_is_file(probe_script):
         quoted = subprocess.list2cmdline([str(probe_script)]) if os.name == "nt" else shlex.quote(str(probe_script))
         lines.append(
-            f"- Probe: `python3 {quoted} --search TERM|--examples [Q]|--explain CODE|--callers|--lsp diagnostics|folding|hover|def|doc-symbols|ws-symbols|capabilities|--check-wasm|--env`"
+            f"- Probe: `python3 {quoted} --sig SYM|--search TERM|--examples [Q]|--explain CODE|--callers|--lsp diagnostics|folding|hover|def|doc-symbols|ws-symbols|capabilities|--check-wasm|--env`"
         )
     return "\n".join(lines)
 

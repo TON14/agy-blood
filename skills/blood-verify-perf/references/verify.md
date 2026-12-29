@@ -6,7 +6,8 @@ Companion to `skills/blood-verify-perf/SKILL.md`. Confirm signatures live with `
 
 - Keep a plain sequential reference alongside any parallel or SIMD kernel.
 - Use `verify.compare` (asserts `.Proved`/`.Sampled`) or `verify.check_compare` (returns `Proof<A>` — call `.assert_ok()`).
-- Verify your check actually catches bugs with `verify.breaks(mutant, proof, .{}).assert_caught()` or `verify.assert_all_break(checks)`.
+- Verify your check actually catches bugs with `verify.breaks("mutant", proof, .{ op: .Some("compare"), kind: .Some(.DiffDiverge) }).assert_caught()` or `verify.assert_all_break(checks)`.
+- `verify.TrialOptions`: `{ seed, trials, shrink_replays, replay, regress, name }`. Pull full untruncated signatures (even before locking `verify`) via `blood_probe.py --sig verify.breaks verify.TrialOptions verify.Proof verify.FailureKind`.
 - Always track non-vacuity (`ok_hits > 0`) when the input generator can reject cases via `.Err(_)`.
 
 ```blood

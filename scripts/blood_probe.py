@@ -11,6 +11,8 @@ Modes:
   --search TERM      Multi-token ranked search across CLI help, guides, pkg list,
                      std.sig, pkg.sig, upstream refs/migrations, and examples/*.blood
                      (use --search=--flag for flags)
+  --sig SYM [SYM...] Zero-store instant untruncated signature lookup from live
+                     std.sig and pkg.sig (exact, direct children, unambiguous suffix/CI)
   --examples [Q]     List or inspect live compiling `share/skill/examples/*.blood`
                      recipes (pass filename stem like `memfs` or search query)
   --deep-guides      Also search full bodies of all `blood guide <topic>` outputs
@@ -170,6 +172,10 @@ TEST_RERUN_RE = re.compile(r"^\s*rerun:\s*(blood\s+test\s+.+)$", re.M)
 DECL_NS_RE = re.compile(
     r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(?:fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
     r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)"
+)
+SIG_DECL_NAME_RE = re.compile(
+    r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(?:fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
 )
 IMPL_TARGET_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
 
@@ -1648,7 +1654,27 @@ _SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
     "priorityqueue": ("binaryheap",),
     "priority_queue": ("binaryheap",),
     "deque": ("vecdeque",),
+    "should_trap": ("expect_trap",),
+    "shouldtrap": ("expect_trap",),
+    "expect_panic": ("expect_trap",),
+    "expectpanic": ("expect_trap",),
+    "assert_panics": ("expect_trap",),
+    "assertpanics": ("expect_trap",),
+    "assert_trap": ("expect_trap",),
+    "asserttrap": ("expect_trap",),
+    "keep_alive": ("keep",),
+    "keepalive": ("keep",),
 }
+_SEARCH_HIT_KEYS: tuple[str, ...] = (
+    "cli",
+    "guide",
+    "guide_deep",
+    "refs",
+    "examples",
+    "packages",
+    "std",
+    "pkg",
+)
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 
 
@@ -2168,6 +2194,423 @@ def search_deep_guides(
     return [entry for _rank, entry in scored[:limit]], warnings, dirty
 
 
+def _strip_sig_query_generics(sym: str) -> str:
+    """Strip balanced generic `<...>` args and optional trailing `()` from a `--sig` symbol query."""
+    s = sym.strip()
+    if s.endswith("()"):
+        s = s[:-2].strip()
+    out: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    if depth != 0:
+        return s
+    return "".join(out).strip()
+
+
+def _load_sig_index(
+    sig_sources: list[tuple[str, Path]],
+) -> tuple[
+    dict[str, list[tuple[str, str]]],
+    dict[str, list[tuple[str, str]]],
+    dict[str, list[tuple[str, str]]],
+    dict[str, list[tuple[str, str]]],
+    list[str],
+]:
+    """Load std.sig/pkg.sig once into exact, case-insensitive, and direct-parent lookup maps."""
+    by_exact: dict[str, list[tuple[str, str]]] = {}
+    by_exact_low: dict[str, list[tuple[str, str]]] = {}
+    by_parent: dict[str, list[tuple[str, str]]] = {}
+    by_parent_low: dict[str, list[tuple[str, str]]] = {}
+    warnings: list[str] = []
+    for source, path in sig_sources:
+        try:
+            with path.open(encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    raw = line.rstrip("\r\n")
+                    if not raw or raw.startswith("#"):
+                        continue
+                    m = SIG_DECL_NAME_RE.match(raw)
+                    if not m:
+                        continue
+                    decl = m.group(1)
+                    decl_low = decl.lower()
+                    item = (source, raw)
+                    by_exact.setdefault(decl, []).append(item)
+                    by_exact_low.setdefault(decl_low, []).append(item)
+                    if "." in decl:
+                        parent = decl.rsplit(".", 1)[0]
+                        by_parent.setdefault(parent, []).append(item)
+                        by_parent_low.setdefault(parent.lower(), []).append(item)
+        except OSError as exc:
+            warnings.append(f"failed to read {source}.sig ({path}): {exc}")
+    return by_exact, by_exact_low, by_parent, by_parent_low, warnings
+
+
+def run_sig(symbols: list[str], cwd: Path, limit: int = 12) -> tuple[dict, int]:
+    """Zero-store instant untruncated signature lookup directly from live std.sig and pkg.sig."""
+    blood_bin = locate_blood()
+    if blood_bin is None:
+        return {
+            "ok": False,
+            "version": None,
+            "results": [],
+            "missing": list(symbols),
+            "error": "blood CLI not found",
+        }, 1
+    rc, ver_out = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=3.0)
+    version: str | None = None
+    if rc == 0 and ver_out:
+        m = VER_RE.search(ver_out.splitlines()[0])
+        if m:
+            version = m.group(1)
+    bundle = resolve_share_bundle(blood_bin, version, cwd=cwd)
+    warnings: list[str] = []
+    sig_sources: list[tuple[str, Path]] = []
+    for src, key in (("std", "std_sig"), ("pkg", "pkg_sig")):
+        raw_p = bundle.get(key)
+        if raw_p:
+            p = Path(raw_p)
+            if safe_is_file(p):
+                sig_sources.append((src, p))
+                continue
+        warnings.append(f"{src}.sig not found under toolchain share/skill/")
+    if not sig_sources:
+        return {
+            "ok": False,
+            "version": version,
+            "results": [],
+            "missing": list(symbols),
+            "error": "toolchain std.sig and pkg.sig not found",
+            "warnings": warnings,
+        }, 1
+
+    by_exact, by_exact_low, by_parent, by_parent_low, load_warns = _load_sig_index(sig_sources)
+    warnings.extend(load_warns)
+
+    results: list[dict] = []
+    missing: list[str] = []
+    for raw_sym in symbols:
+        q = _strip_sig_query_generics(raw_sym)
+        q_low = q.lower()
+        hits: list[tuple[str, str]] = []
+        candidates: list[str] = []
+
+        if q:
+            exact = by_exact.get(q) or []
+            children = by_parent.get(q) or []
+            if exact or children:
+                hits = [*exact, *children]
+            else:
+                exact_ci = by_exact_low.get(q_low) or []
+                children_ci = by_parent_low.get(q_low) or []
+                if exact_ci or children_ci:
+                    hits = [*exact_ci, *children_ci]
+                else:
+                    dot_q = f".{q}"
+                    dot_q_low = f".{q_low}"
+                    suf_names = sorted(n for n in by_exact if n.endswith(dot_q))
+                    if not suf_names:
+                        suf_names = sorted(n for n in by_exact if n.lower().endswith(dot_q_low))
+                    if len(suf_names) == 1:
+                        canon = suf_names[0]
+                        hits = [*(by_exact.get(canon) or []), *(by_parent.get(canon) or [])]
+                    elif len(suf_names) > 1:
+                        candidates = suf_names[:limit]
+
+        deduped: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in hits:
+            if item not in seen:
+                seen.add(item)
+                deduped.append(item)
+
+        if not deduped:
+            missing.append(raw_sym)
+            entry: dict = {"query": raw_sym, "source": None, "matches": []}
+            if candidates:
+                entry["ambiguous"] = True
+                entry["candidates"] = candidates
+            results.append(entry)
+            continue
+
+        total = len(deduped)
+        kept = deduped[:limit]
+        sources = sorted({src for src, _raw in kept}, key=lambda x: 0 if x == "std" else 1)
+        entry = {
+            "query": raw_sym,
+            "source": "+".join(sources),
+            "matches": [raw for _src, raw in kept],
+        }
+        if total > len(kept):
+            entry["truncated"] = True
+            entry["total_matches"] = total
+        results.append(entry)
+
+    ok = any(bool(r["matches"]) for r in results)
+    payload: dict = {
+        "ok": ok,
+        "version": version,
+        "results": results,
+        "missing": missing,
+    }
+    if warnings:
+        payload["warnings"] = warnings
+    return payload, (0 if ok else 1)
+
+
+def _distinct_token_specs(raw_tokens: list[str]) -> list[tuple[str, str, tuple[list[str], ...]]]:
+    """Return deduplicated (tok_low, raw_tok, subgroups) specs preserving query order."""
+    specs: list[tuple[str, str, tuple[list[str], ...]]] = []
+    seen: set[str] = set()
+    for rt in raw_tokens:
+        low = rt.lower()
+        if not low or low in seen:
+            continue
+        seen.add(low)
+        specs.append((low, rt, _token_subgroups(rt)))
+    return specs
+
+
+def _matched_token_names(
+    line_low: str,
+    tok_specs: list[tuple[str, str, tuple[list[str], ...]]],
+) -> list[str]:
+    """Return distinct query tokens matching line_low using existing alias/split/stem/norm rules."""
+    matched: list[str] = []
+    chunks: list[str] | None = None
+    for tok, _rt, alts in tok_specs:
+        if tok in line_low:
+            matched.append(tok)
+            continue
+        if any(all(sub in line_low for sub in grp) for grp in alts):
+            matched.append(tok)
+            continue
+        if tok.startswith("-"):
+            continue
+        nt = _norm_ident(tok)
+        if len(nt) < 4 or nt[:4] not in line_low:
+            continue
+        if chunks is None:
+            chunks = _chunk_norms(line_low)
+        if chunks and any(nt in ch for ch in chunks):
+            matched.append(tok)
+    return matched
+
+
+def _run_partial_search_fallback(
+    *,
+    scope: str,
+    limit: int,
+    deep_guides: bool,
+    tok_specs: list[tuple[str, str, tuple[list[str], ...]]],
+    help_all: str | None,
+    verb_helps: dict[str, str],
+    topics: list[dict[str, str]],
+    pkgs: list[dict[str, str]],
+    bundle: dict,
+    blood_bin: Path | None,
+    cache: dict,
+    cwd: Path | None,
+    result: dict,
+) -> None:
+    """Populate result with bounded partial matches when strict multi-token AND finds zero hits."""
+    per_scope_cap = min(limit, 5) if scope == "all" else limit
+    per_file_cap = min(3, limit)
+    # (scope_key, file_key, matched_tuple) -> bounded list of (text_len, order_idx, entry, is_sig)
+    buckets: dict[tuple[str, str, tuple[str, ...]], list[tuple[int, int, str, bool]]] = {}
+    global_tok_freq: dict[str, int] = {tok: 0 for tok, _rt, _alts in tok_specs}
+    order = 0
+
+    def _record(
+        scope_key: str,
+        file_key: str,
+        line_low: str,
+        entry: str,
+        *,
+        text_len: int | None = None,
+        is_sig: bool = False,
+    ) -> None:
+        nonlocal order
+        matched = _matched_token_names(line_low, tok_specs)
+        if not matched:
+            return
+        for tok in matched:
+            global_tok_freq[tok] += 1
+        mkey = tuple(matched)
+        bkey = (scope_key, file_key, mkey)
+        keep_k = per_file_cap if file_key else per_scope_cap
+        cand = (text_len if text_len is not None else len(entry), order, entry, is_sig)
+        order += 1
+        items = buckets.setdefault(bkey, [])
+        if len(items) < keep_k:
+            items.append(cand)
+            if len(items) == keep_k:
+                items.sort(key=lambda item: (item[0], item[1]))
+        elif (cand[0], cand[1]) < (items[-1][0], items[-1][1]):
+            items[-1] = cand
+            items.sort(key=lambda item: (item[0], item[1]))
+
+    if scope in ("all", "cli") and help_all:
+        seen_cli: set[str] = set()
+        seen_cli_body: set[str] = set()
+        for line in help_all.splitlines():
+            entry = line.strip()
+            if not entry or entry in seen_cli:
+                continue
+            low = entry.lower()
+            matched = _matched_token_names(low, tok_specs)
+            if not matched:
+                continue
+            seen_cli.add(entry)
+            seen_cli_body.add(entry)
+            _record("cli", "", low, entry)
+        for v in sorted(verb_helps):
+            out = verb_helps.get(v, "")
+            for line in out.splitlines():
+                stripped_line = line.strip()
+                if not stripped_line:
+                    continue
+                low = stripped_line.lower()
+                if not _matched_token_names(low, tok_specs):
+                    continue
+                if stripped_line.startswith("global:"):
+                    if stripped_line in seen_cli_body:
+                        continue
+                    seen_cli_body.add(stripped_line)
+                    entry = stripped_line
+                else:
+                    entry = f"[{v}] {stripped_line}"
+                if entry not in seen_cli:
+                    seen_cli.add(entry)
+                    _record("cli", "", low, entry, text_len=len(stripped_line))
+
+    if scope in ("all", "guide"):
+        for t in topics:
+            combined = f"{t['id']}: {t['summary']}"
+            _record("guide", "", combined.lower(), combined)
+        if (deep_guides or not result["guide"]) and blood_bin is not None:
+            for t in topics:
+                topic_id = t["id"]
+                body, _err, _d = _get_cached_guide_body(blood_bin, topic_id, cache, cwd=cwd)
+                if not body:
+                    continue
+                for lineno, line in enumerate(body.splitlines(), start=1):
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    _record("guide_deep", topic_id, stripped.lower(), f"{topic_id}:{lineno}: {stripped}", text_len=len(stripped))
+
+    if scope in ("all", "refs") or (deep_guides and scope == "guide"):
+        for label, path in iter_ref_files(bundle):
+            try:
+                with path.open(encoding="utf-8", errors="replace") as f:
+                    for lineno, line in enumerate(f, start=1):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        _record("refs", label, stripped.lower(), f"{label}:{lineno}: {stripped}", text_len=len(stripped))
+            except OSError:
+                continue
+
+    if scope in ("all", "examples") or (deep_guides and scope == "refs"):
+        for label, path in iter_example_files(bundle):
+            rel_posix = label[len("examples/") :] if label.startswith("examples/") else path.name
+            stem_low = (rel_posix[:-6] if rel_posix.endswith(".blood") else rel_posix).lower()
+            try:
+                with path.open(encoding="utf-8", errors="replace") as f:
+                    for lineno, line in enumerate(f, start=1):
+                        stripped = line.strip()
+                        if not stripped:
+                            continue
+                        _record(
+                            "examples",
+                            label,
+                            f"{stem_low} {stripped.lower()}",
+                            f"{label}:{lineno}: {stripped}",
+                            text_len=len(stripped),
+                        )
+            except OSError:
+                continue
+
+    if scope in ("all", "pkg"):
+        for p in pkgs:
+            combined = f"[{p['category']}] {p['entry']}"
+            _record("packages", "", combined.lower(), combined, text_len=len(p["entry"]))
+        pkg_sig = Path(bundle["pkg_sig"]) if bundle.get("pkg_sig") else None
+        if pkg_sig is not None and safe_is_file(pkg_sig):
+            try:
+                with pkg_sig.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("#"):
+                            continue
+                        clean = line.rstrip()
+                        if clean:
+                            _record("pkg", "", clean.lower(), clean, is_sig=True)
+            except OSError:
+                pass
+
+    if scope in ("all", "std"):
+        std_sig = Path(bundle["std_sig"]) if bundle.get("std_sig") else None
+        if std_sig is not None and safe_is_file(std_sig):
+            try:
+                with std_sig.open(encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("#"):
+                            continue
+                        clean = line.rstrip()
+                        if clean:
+                            _record("std", "", clean.lower(), clean, is_sig=True)
+            except OSError:
+                pass
+
+    if not buckets:
+        return
+
+    # Score every candidate: higher distinct token count first, then rarer matched token,
+    # then shorter line length, then deterministic scan order.
+    by_scope_file: dict[tuple[str, str], list[tuple[tuple[int, int, int, int], tuple[str, ...], str, bool]]] = {}
+    for (scope_key, file_key, mkey), items in buckets.items():
+        min_freq = min(global_tok_freq.get(t, 1) for t in mkey)
+        dest = by_scope_file.setdefault((scope_key, file_key), [])
+        for text_len, ord_idx, entry, is_sig in items:
+            rank = (-len(mkey), min_freq, text_len, ord_idx)
+            dest.append((rank, mkey, entry, is_sig))
+
+    by_scope: dict[str, list[tuple[tuple[int, int, int, int], tuple[str, ...], str, bool]]] = {}
+    for (scope_key, file_key), items in by_scope_file.items():
+        items.sort(key=lambda item: item[0])
+        kept_file = items[:per_file_cap] if file_key else items
+        by_scope.setdefault(scope_key, []).extend(kept_file)
+
+    global_pool: list[tuple[tuple[int, int, int, int], str, tuple[str, ...], str, bool]] = []
+    for scope_key, items in by_scope.items():
+        items.sort(key=lambda item: item[0])
+        for rank, mkey, entry, is_sig in items[:per_scope_cap]:
+            global_pool.append((rank, scope_key, mkey, entry, is_sig))
+
+    global_pool.sort(key=lambda item: item[0])
+    chosen = global_pool[:limit]
+    if not chosen:
+        return
+
+    matched_set: set[str] = set()
+    for _rank, scope_key, mkey, entry, is_sig in chosen:
+        matched_set.update(mkey)
+        if is_sig:
+            entry = _smart_cap_sig_line(entry, mkey[0], list(mkey))
+        result[scope_key].append(entry)
+
+    result["partial"] = True
+    result["partial_token_count"] = len(tok_specs)
+    result["partial_matched_tokens"] = [tok for tok, _rt, _alts in tok_specs if tok in matched_set]
+
+
 def run_search(
     term: str,
     scope: str,
@@ -2197,6 +2640,10 @@ def run_search(
 
     warnings: list[str] = []
     missing_requested_scope = False
+    help_all_cached: str | None = None
+    verb_helps_cached: dict[str, str] = {}
+    topics_cached: list[dict[str, str]] = []
+    pkgs_cached: list[dict[str, str]] = []
     result: dict = {
         "query": term,
         "scope": scope,
@@ -2216,6 +2663,7 @@ def run_search(
         cache_dirty = cache_dirty or d1
         if herr or not help_all:
             return {"error": herr or "blood --help-all failed"}
+        help_all_cached = help_all
         cli_scored: list[tuple[tuple[int, int, int], str]] = []
         seen_cli: set[str] = set()
         seen_cli_body: set[str] = set()
@@ -2230,6 +2678,7 @@ def run_search(
                     order += 1
         verbs = sorted(set(VERB_RE.findall(help_all)))
         verb_helps, vh_warns, d2 = _get_cached_verb_helps(blood_bin, verbs, cache, cwd=cwd)
+        verb_helps_cached = verb_helps
         cache_dirty = cache_dirty or d2
         warnings.extend(vh_warns)
         for v in verbs:
@@ -2256,6 +2705,7 @@ def run_search(
         cache_dirty = cache_dirty or d3
         if gerr:
             return {"error": gerr}
+        topics_cached = topics
         for t in topics:
             combined = f"{t['id']}: {t['summary']}"
             if _line_matches(combined.lower(), needle, tokens, raw_tokens=raw_tokens):
@@ -2292,6 +2742,7 @@ def run_search(
         _, pkgs, perr = _parse_pkg_guide_text(pkg_body)
         if perr:
             return {"error": perr}
+        pkgs_cached = pkgs
         pkg_scored: list[tuple[tuple[int, int, int], str]] = []
         for idx, p in enumerate(pkgs):
             combined = f"[{p['category']}] {p['entry']}"
@@ -2315,6 +2766,24 @@ def run_search(
                 missing_requested_scope = True
         else:
             result["std"] = search_sig_file(std_sig, raw_needle, limit)
+
+    tok_specs = _distinct_token_specs(raw_tokens)
+    if len(tok_specs) >= 2 and not any(result[k] for k in _SEARCH_HIT_KEYS):
+        _run_partial_search_fallback(
+            scope=scope,
+            limit=limit,
+            deep_guides=deep_guides,
+            tok_specs=tok_specs,
+            help_all=help_all_cached,
+            verb_helps=verb_helps_cached,
+            topics=topics_cached,
+            pkgs=pkgs_cached,
+            bundle=bundle,
+            blood_bin=blood_bin,
+            cache=cache,
+            cwd=cwd,
+            result=result,
+        )
 
     if cache_dirty:
         _save_probe_cache(blood_bin, raw_ver, cache, no_cache=no_cache, share_dir=bundle.get("share_dir"))
@@ -6067,17 +6536,57 @@ def format_catalog(data: dict) -> str:
     return "\n".join(lines)
 
 
+def format_sig(data: dict) -> str:
+    if data.get("error"):
+        return f"error: {data['error']}"
+    ver = f" (v{data['version']})" if data.get("version") else ""
+    lines = [f"Signature lookup{ver}:"]
+    for item in data.get("results") or []:
+        query = item["query"]
+        matches = item.get("matches") or []
+        if matches:
+            src = item.get("source") or "?"
+            lines.append(f"\n[{src}] {query} ({len(matches)})")
+            for sig_line in matches:
+                lines.append(f"  {sig_line}")
+            if item.get("truncated"):
+                lines.append(
+                    f"  (showing {len(matches)} of {item.get('total_matches')}; pass --limit N for more)"
+                )
+        elif item.get("candidates"):
+            cands = ", ".join(item["candidates"])
+            lines.append(f"\n[missing] {query}")
+            lines.append(f"  (ambiguous in std.sig/pkg.sig; candidates: {cands})")
+        else:
+            lines.append(f"\n[missing] {query}")
+            lines.append("  (not found in std.sig/pkg.sig)")
+    if data.get("warnings"):
+        lines.append("\n[warnings]")
+        for w in data["warnings"]:
+            lines.append(f"  * {w}")
+    return "\n".join(lines)
+
+
 def format_search(data: dict) -> str:
     if "error" in data:
         return f"error: {data['error']}"
     lines = [f"Search '{data['query']}' (scope={data['scope']}):"]
-    for key in ("cli", "guide", "guide_deep", "refs", "examples", "packages", "std", "pkg"):
+    if data.get("partial"):
+        tok_count = data.get("partial_token_count") or len(_distinct_token_specs(_raw_query_tokens(data.get("query", ""))))
+        matched_toks = data.get("partial_matched_tokens") or []
+        tok_note = f" (matched: {', '.join(matched_toks)})" if matched_toks else ""
+        lines.append(
+            f"  [partial match — no single line matched all {tok_count} tokens; showing best matches]{tok_note}"
+        )
+    has_hits = False
+    for key in _SEARCH_HIT_KEYS:
         hits = data.get(key) or []
         if hits:
+            has_hits = True
             lines.append(f"\n[{key}] ({len(hits)})")
             for h in hits:
                 lines.append(f"  {h}")
-    if len(lines) == 1:
+    if not has_hits:
         lines.append("  (no hits)")
     if data.get("warnings"):
         lines.append("\n[warnings]")
@@ -6399,6 +6908,7 @@ def main() -> int:
     mode.add_argument("--env", action="store_true", help="Inspect Blood toolchain (+ blood-dev), nearest manifest, BLOOD_* env, and host tools")
     mode.add_argument("--catalog", action="store_true", help="Summarize live verbs, flags, guide topics, pkg categories, and std/pkg indexes")
     mode.add_argument("--search", metavar="TERM", help="Multi-token ranked search (use --search=--flag for leading dashes)")
+    mode.add_argument("--sig", nargs="+", metavar="SYM", help="Zero-store instant untruncated signature lookup from live std.sig and pkg.sig")
     mode.add_argument("--examples", nargs="?", const="", metavar="QUERY", help="List, inspect by name, or search live share/skill/examples/*.blood")
     mode.add_argument("--explain", nargs="?", const="", metavar="CODE_OR_DIAG", help="List all indexed codes, or decode a Blood error code, runtime trap, CLI refusal, or diagnostic line")
     mode.add_argument("--doctor", action="store_true", help="Run single fast preflight check and report actionable warnings")
@@ -6456,7 +6966,11 @@ def main() -> int:
     lsp_timeout = args.timeout if args.timeout is not None else 10.0
     callers_timeout = args.timeout if args.timeout is not None else 30.0
 
-    raw_limit = args.limit if args.limit is not None else (120 if args.examples is not None else 15)
+    raw_limit = (
+        args.limit
+        if args.limit is not None
+        else (120 if args.examples is not None else (12 if args.sig is not None else 15))
+    )
     limit = max(1, min(raw_limit, 400 if args.examples is not None else 200))
     cwd = Path(args.cwd).resolve()
     exit_code = 0
@@ -6467,6 +6981,9 @@ def main() -> int:
         data = build_catalog(cwd=cwd, no_cache=args.no_cache)
         text = format_catalog(data)
         exit_code = 1 if "error" in data else 0
+    elif args.sig is not None:
+        data, exit_code = run_sig(args.sig, cwd=cwd, limit=limit)
+        text = format_sig(data)
     elif args.examples is not None:
         data, exit_code = run_examples(args.examples, cwd=cwd, limit=limit)
         text = format_examples(data)
