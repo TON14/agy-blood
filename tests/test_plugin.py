@@ -108,6 +108,15 @@ def parse_frontmatter(path: Path) -> dict[str, str]:
     return meta
 
 
+def _with_win_sys_env(env: dict[str, str]) -> dict[str, str]:
+    """Preserve essential Windows runtime vars so .cmd stubs and CreateProcessW work in stripped envs."""
+    if os.name == "nt":
+        for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "TEMP", "TMP", "NUMBER_OF_PROCESSORS"):
+            if key not in env and key in os.environ:
+                env[key] = os.environ[key]
+    return env
+
+
 class _IsolatedCacheTestCase(unittest.TestCase):
     """Redirect XDG_CACHE_HOME/LOCALAPPDATA to a private temp dir so fake-bin tests never pollute ~/.cache."""
 
@@ -137,7 +146,7 @@ class _IsolatedCacheTestCase(unittest.TestCase):
         super().tearDown()
 
     def _iso_env(self, env: dict[str, str]) -> dict[str, str]:
-        out = dict(env)
+        out = _with_win_sys_env(dict(env))
         out["XDG_CACHE_HOME"] = str(self._cache_xdg)
         out.pop("PLUGIN_DATA", None)
         if os.name == "nt":
@@ -3600,12 +3609,12 @@ class TestV080Upgrades(_IsolatedCacheTestCase):
                 "        break\n"
             )
             make_py_stub(bindir, "blood", stub_body)
-            env = {
+            env = self._iso_env({
                 "PATH": path_with(bindir, include_git=False),
                 "HOME": str(t / "nohome"),
                 "USERPROFILE": str(t / "nohome"),
                 "AGY_BLOOD_NO_CACHE": "1",
-            }
+            })
             p_diag = subprocess.run(
                 [sys.executable, str(self.PROBE), "--lsp", "diagnostics", "--cwd", str(ws), "--file", "main.blood", "--json"],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -3701,12 +3710,12 @@ class TestV080Upgrades(_IsolatedCacheTestCase):
                 encoding="utf-8",
             )
             make_py_stub(bindir, "blood", "print('blood 0.0.25')")
-            env = {
+            env = self._iso_env({
                 "PATH": path_with(bindir, include_git=False),
                 "HOME": str(t / "nohome"),
                 "USERPROFILE": str(t / "nohome"),
                 "AGY_BLOOD_NO_CACHE": "1",
-            }
+            })
             p_list = subprocess.run(
                 [sys.executable, str(self.PROBE), "--explain", "--json"],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -4535,12 +4544,12 @@ class TestV080Upgrades(_IsolatedCacheTestCase):
                 "        break\n"
             )
             make_py_stub(bindir, "blood", stub_body)
-            env = {
+            env = self._iso_env({
                 "PATH": path_with(bindir, include_git=False),
                 "HOME": str(t / "nohome"),
                 "USERPROFILE": str(t / "nohome"),
                 "AGY_BLOOD_NO_CACHE": "1",
-            }
+            })
             p = subprocess.run(
                 [sys.executable, str(self.PROBE), "--lsp", "diagnostics", "--cwd", str(ws), "--file", "good.blood", "--json"],
                 env=env, capture_output=True, text=True, timeout=15,
