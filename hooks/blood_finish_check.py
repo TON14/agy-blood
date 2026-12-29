@@ -14,7 +14,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -119,6 +118,8 @@ def format_diagnostics(
 def check_workspace(payload: dict) -> dict:
     if payload.get("continuationActive"):
         return ALLOW_OUT
+    if payload.get("fullyIdle") is False:
+        return ALLOW_OUT
     if payload.get("terminationReason") != "NO_TOOL_CALL":
         return ALLOW_OUT
 
@@ -133,76 +134,74 @@ def check_workspace(payload: dict) -> dict:
     run_lint = os.environ.get("BLOOD_FINISH_LINT") == "1"
     deadline = time.monotonic() + HOOK_BUDGET_SECS
     failures: list[str] = []
+    timeouts: list[str] = []
     check_failed = False
     lint_failed = False
     first_failed_root: Path | None = None
     for root in find_manifest_roots(candidates, probe):
         remaining = deadline - time.monotonic()
-        if remaining < 1.0:
+        if remaining < 0.5:
             break
         if not dirty_blood_files(root, remaining, probe=probe, include_lint_cfg=run_lint):
             continue
         remaining = deadline - time.monotonic()
-        if remaining < 1.0:
+        if remaining < 0.5:
             break
-        try:
-            proc = subprocess.run(
-                [str(blood_bin), "--json", "check"],
-                cwd=str(root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=remaining,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
+        rc, stdout, stderr = probe.run_capture(
+            [str(blood_bin), "--json", "check"],
+            cwd=root,
+            timeout=remaining,
+        )
+        if rc == 124:
+            timeouts.append(f"{root.name}: `blood --json check` timed out")
+            continue
+        if rc == 127 and not stdout:
             continue
         c_info = probe.parse_lint_diagnostics(
-            proc.stdout,
-            proc.stderr,
+            stdout,
+            stderr,
             ("diagnostics", "errors"),
             label="blood check",
         )
         ok = (
-            proc.returncode == 0
+            rc == 0
             and c_info["json_ok"]
             and c_info["schema_error"] is None
             and c_info["ok_field"] is not False
+            and c_info["errors"] == 0
         )
         if not ok:
             check_failed = True
             if first_failed_root is None:
                 first_failed_root = root
-            summary = format_diagnostics(proc.stdout, proc.stderr, info=c_info, label="blood check")
+            summary = format_diagnostics(stdout, stderr, info=c_info, label="blood check")
             failures.append(f"{root.name}:\n{summary}")
             continue
 
         if run_lint:
             remaining = deadline - time.monotonic()
-            if remaining < 1.0:
+            if remaining < 0.5:
                 break
-            try:
-                lproc = subprocess.run(
-                    [str(blood_bin), "--json", "lint"],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=remaining,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
+            if remaining < 1.0:
+                continue
+            lrc, lstdout, lstderr = probe.run_capture(
+                [str(blood_bin), "--json", "lint"],
+                cwd=root,
+                timeout=remaining,
+            )
+            if lrc == 124:
+                timeouts.append(f"{root.name}: `blood --json lint` timed out")
+                continue
+            if lrc == 127 and not lstdout:
                 continue
             l_info = probe.parse_lint_diagnostics(
-                lproc.stdout,
-                lproc.stderr,
+                lstdout,
+                lstderr,
                 ("findings", "diagnostics", "errors"),
                 label="blood lint",
             )
             lint_ok = (
-                lproc.returncode == 0
+                lrc == 0
                 and l_info["json_ok"]
                 and l_info["schema_error"] is None
                 and l_info["ok_field"] is not False
@@ -214,8 +213,8 @@ def check_workspace(payload: dict) -> dict:
                 if first_failed_root is None:
                     first_failed_root = root
                 lsummary = format_diagnostics(
-                    lproc.stdout,
-                    lproc.stderr,
+                    lstdout,
+                    lstderr,
                     list_keys=("findings", "diagnostics", "errors"),
                     label="blood lint",
                     info=l_info,
@@ -223,6 +222,11 @@ def check_workspace(payload: dict) -> dict:
                 failures.append(f"{root.name} (lint):\n{lsummary}")
 
     if not failures:
+        if timeouts:
+            return {
+                "decision": "allow",
+                "reason": f"Blood finish check timed out ({'; '.join(timeouts)}); allowing stop.",
+            }
         return ALLOW_OUT
 
     # Best-effort live diagnostic hints from toolchain share/skill/references.
@@ -253,7 +257,8 @@ def check_workspace(payload: dict) -> dict:
     else:
         heading = "Blood files changed and `blood --json check` failed:\n"
         rerun_hint = "re-run `blood check` (and `blood lint` if finishing)"
-    reason = heading + "\n\n".join(failures) + hints_block + f"\nFix these diagnostics and {rerun_hint}."
+    timeout_block = ("\nTimed out:\n" + "\n".join(f"- {t}" for t in timeouts)) if timeouts else ""
+    reason = heading + "\n\n".join(failures) + hints_block + timeout_block + f"\nFix these diagnostics and {rerun_hint}."
     return {"decision": "continue", "reason": reason}
 
 

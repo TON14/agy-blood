@@ -1,0 +1,56 @@
+namespace t15_contracts_refinement_soa
+
+// BUG 1: unrefined type allows values > 100.
+pub type Pct = u64
+
+// BUG 2: missing @derive(std.SoA) layout.
+pub struct ScoreRow {
+    pub label: str
+    pub raw: u64
+    pub weight: Pct
+}
+
+// BUG 3: clamps out-of-range values instead of rejecting them with .None.
+pub fn parse_pct(n: u64) -> Option<Pct> {
+    if n > 100u64 {
+        .Some(100u64)
+    } else {
+        .Some(n)
+    }
+}
+
+// BUG 4: missing `requires raw <= 1_000_000u64` and `ensures { r => r <= raw }` contracts.
+pub fn weighted_score(raw: u64, weight: Pct) -> u64 {
+    (raw * weight) / 100u64
+}
+
+// BUG 5: returns cloned owned `str` instead of zero-copy `view str`, allocating on >23-byte labels.
+pub fn label_at_view(tbl: ScoreRow.SoA, idx: u64) -> Option<str> {
+    if idx >= tbl.len() {
+        return .None
+    }
+    .Some(tbl.label[idx].clone())
+}
+
+pub fn total_weighted(tbl: ScoreRow.SoA) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..tbl.len() {
+        let r = tbl.raw[i]
+        let w = tbl.weight[i]
+        if r <= 1_000_000u64 {
+            sum += weighted_score(r, w)
+        }
+    }
+    sum
+}
+
+// BUG 6: allocates a temporary Vec<u8> copy instead of zero-alloc `std.slice.copy_bytes`.
+pub fn label_bytes_into(tbl: ScoreRow.SoA, idx: u64, mut dst: [u8]) -> Option<u64> {
+    let .Some(lbl) = label_at_view(tbl, idx) else { return .None }
+    let tmp: Vec<u8> = std.bytes.of_str(lbl)
+    let n = if dst.len() < tmp.len() { dst.len() } else { tmp.len() }
+    for i in 0u64..n {
+        dst[i] = tmp[i]
+    }
+    .Some(n)
+}

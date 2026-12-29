@@ -45,6 +45,27 @@ PKG_ADD_VALUE_FLAGS = frozenset(
     }
 ) | BLOOD_GLOBAL_VALUE_FLAGS
 REWRITE_VALUE_FLAGS = frozenset({"--in", "--from", "--to"}) | BLOOD_GLOBAL_VALUE_FLAGS
+TEST_VALUE_FLAGS = frozenset(
+    {
+        "-k",
+        "--tag",
+        "--skip-tag",
+        "--seed",
+        "--seeds",
+        "--fuzz",
+        "--replay",
+        "--trials",
+        "--shrink-probes",
+        "--engine",
+        "--timeout",
+        "--slowest",
+    }
+) | BLOOD_GLOBAL_VALUE_FLAGS
+HYPHEN_UNAUDITED_PKGS = frozenset(
+    f"{pfx}{pkg}"
+    for pfx in ("blood-", "blood_")
+    for pkg in (SINGLE_UNAUDITED_PKGS | frozenset({"tls-io", "tls_io", "http-tls", "http_tls", "tls.io", "http.tls"}))
+)
 WRAPPER_CMDS = frozenset({"env", "command", "exec", "sudo", "time", "nice", "nohup", "setsid", "stdbuf", "xargs", "chrt", "taskset"})
 WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-a", "--argv0"}),
@@ -93,7 +114,7 @@ BLOOD_CMD_RE = re.compile(
 BLOOD_IDENT_RE = re.compile(
     r"\.blood\b"
     r"|\bblood[-_](?:lang|lint|pkg|std|cli|toolchain|rewrite)\b"
-    r"|\bblood_(?:ui|last_trap_code|cdylib_last_trap|alloc|free|thread_enter)\b"
+    r"|\bblood_(?:ui|last_trap_code|cdylib_last_trap|alloc|free|thread_enter)[a-z0-9_]*\b"
     r"|\bblood\.pkg\b"
     r"|\b(?:live_view|moved_read_param|region_escape_return|view_escapes|callee_facts)\b"
     r"|\bstd\.(?:slotmap|securemap|orderedmap|btreemap|vecdeque|bitmatrix|worklist|mmaptable|sharedreadwritemap|nonzerou64|nonmaxu64|redacted|soa|jsonschema|sim|perf\.stats|bytes\.(?:bytes|reader|writer|byteset)|tasks\.tasks|sys\.(?:host|memfs|poll|uring|atomicfile|caps_snapshot))\b"
@@ -101,17 +122,44 @@ BLOOD_IDENT_RE = re.compile(
     r"|\b(?:needs|fails)\s*\{\s*(?:std\.|pkg\.)"
 )
 BLOOD_MEDICAL_RE = re.compile(
-    r"\bblood\s+(?:donor|donation|pressure|sugar|glucose|count|bank|type|clot|cell|vessel|stream|transfusion)\b"
+    r"\bblood\s+(?:moon|marathon|netflix|hulu|disney|spotify|movie|series|episode|season|song|album|lyrics|game|novel|book|comic|manga|anime|cast|muscles|cholesterol|panel|donor|donation|pressure|sugar|glucose|count|bank|type|clot|cell|vessel|stream|transfusion|clinic|lab|labs|testosterone|vitamin|oxygen|alcohol|work|results|york|cost|price|fees|brother|brothers|money|oath|pact|line|feud|sport|diamond|orange|red|blue|cold|bad|good|true|first)\b"
+)
+BLOOD_TEST_MEDICAL_RE = re.compile(
+    r"\bblood\s+(?:"
+    r"tests?\s+(?:results?|panel|labs?|cholesterol|glucose|sugar|fasting|cost|price|fees)"
+    r"|show\s+(?:netflix|hulu|disney|spotify|movie|series|episode|season|song|album|lyrics|game|novel|book|comic|manga|anime|cast)"
+    r"|new\s+(?:york|moon|blood|brother|brothers|movie|series|season|episode|book|novel|comic|manga|anime|game|song|album)"
+    r")\b"
+)
+BLOOD_EXTERNAL_WEB_RE = re.compile(
+    r"\b(?:release\s+notes|changelog|blog|announcement|roadmap|hacker\s+news|youtube|reddit|discussion)\b"
+    r"|github\.com/anomalyco/blood/releases"
+    r"|\bissue\s*#\d*"
 )
 BLOOD_PARTNER_RE = re.compile(
     r"\bstd\.(?!deviation\b|dev\b|err\b|error\b|normal\b|mean\b|var\b|variance\b)[a-z_]"
     r"|\bpkg/[a-z0-9_-]+"
     r"|\b(?:needs|fails)\s*\{"
 )
+BLOOD_LOCAL_API_RE = re.compile(
+    r"\bstd\.(?!deviation\b|dev\b|err\b|error\b|normal\b|mean\b|var\b|variance\b)[a-z_]"
+    r"|\bpkg/[a-z0-9_-]+"
+    r"|\b(?:needs|fails)\s*\{\s*(?:std\.|pkg\.)"
+    r"|\bblood_[a-z0-9_]+\b"
+)
 
 
-def _has_search_cue(query: str) -> bool:
+def _has_search_cue(query: str, domain: str = "") -> bool:
     ql = query.lower()
+    dl = domain.lower()
+    has_local_api = (
+        ("std." in ql or "pkg/" in ql or "{" in ql or "blood_" in ql)
+        and bool(BLOOD_LOCAL_API_RE.search(ql))
+    )
+    if (BLOOD_EXTERNAL_WEB_RE.search(ql) or BLOOD_EXTERNAL_WEB_RE.search(dl)) and not has_local_api:
+        return False
+    if "blood-lang" in dl or "anomalyco/blood" in dl:
+        return True
     if (
         ".blood" in ql
         or "blood-" in ql
@@ -126,16 +174,30 @@ def _has_search_cue(query: str) -> bool:
         return True
     if "blood" not in ql:
         return False
+    is_medical = bool(BLOOD_MEDICAL_RE.search(ql)) or (
+        bool(BLOOD_TEST_MEDICAL_RE.search(ql)) and not has_local_api and "--" not in ql and ".blood" not in ql
+    )
+    if is_medical:
+        return False
     if BLOOD_CMD_RE.search(ql):
         return True
     if (
         ("std." in ql or "pkg/" in ql or "{" in ql)
-        and not BLOOD_MEDICAL_RE.search(ql)
         and BLOOD_WORD_RE.search(ql)
         and BLOOD_PARTNER_RE.search(ql)
     ):
         return True
     return False
+
+
+def _has_blood_subseq(text_low: str) -> bool:
+    idx = 0
+    for ch in "blood":
+        pos = text_low.find(ch, idx)
+        if pos == -1:
+            return False
+        idx = pos + 1
+    return True
 
 
 def _has_obfuscation_chars(text: str) -> bool:
@@ -1300,6 +1362,10 @@ def _unquote_bounded(val: str) -> str:
     return cur
 
 
+def _matches_unaudited_token(tok: str) -> bool:
+    return tok in SINGLE_UNAUDITED_PKGS or tok in ("tls.io", "http.tls") or tok in HYPHEN_UNAUDITED_PKGS
+
+
 def _is_unaudited_path(val: str, *, _check_query: bool = True) -> bool:
     raw_low = val.strip().lower().replace("\\", "/")
     # Inspect explicit path-like query parameters (e.g. ?subdir=pkg%2Ftls or ?a=1?path=tls/io)
@@ -1317,20 +1383,23 @@ def _is_unaudited_path(val: str, *, _check_query: bool = True) -> bool:
     if not norm:
         return False
     stripped = norm[4:] if norm.startswith("pkg/") else norm
-    if stripped in UNAUDITED_CRYPTO_PKGS:
+    if stripped in UNAUDITED_CRYPTO_PKGS or stripped in HYPHEN_UNAUDITED_PKGS:
         return True
     parts = [p for p in norm.split("/") if p and p != "."]
     if not parts:
         return False
-    if parts[-1] in SINGLE_UNAUDITED_PKGS or parts[-1] in ("tls.io", "http.tls"):
+    if _matches_unaudited_token(parts[-1]):
         return True
     if len(parts) >= 2 and (parts[-2], parts[-1]) in PAIR_UNAUDITED_PKGS:
         return True
+    if not norm.startswith("/") and len(parts) >= 2 and (parts[0], parts[1]) in PAIR_UNAUDITED_PKGS:
+        return True
     for idx, part in enumerate(parts):
-        if part in SINGLE_UNAUDITED_PKGS or part in ("tls.io", "http.tls"):
-            return True
-        if idx + 1 < len(parts) and (part, parts[idx + 1]) in PAIR_UNAUDITED_PKGS:
-            return True
+        if part == "pkg" and idx + 1 < len(parts):
+            if _matches_unaudited_token(parts[idx + 1]):
+                return True
+            if idx + 2 < len(parts) and (parts[idx + 1], parts[idx + 2]) in PAIR_UNAUDITED_PKGS:
+                return True
     return False
 
 
@@ -1339,6 +1408,8 @@ def _find_unaudited_pkg(rest: list[str]) -> str | None:
     n = len(rest)
     saw_add = False
     after_double_dash = False
+    has_dry_run = False
+    first_hit: str | None = None
     pending_path_hit: str | None = None
     while i < n:
         tok = rest[i]
@@ -1347,19 +1418,25 @@ def _find_unaudited_pkg(rest: list[str]) -> str | None:
                 after_double_dash = True
                 i += 1
                 continue
+            if tok == "--dry-run":
+                has_dry_run = True
+                i += 1
+                continue
             if tok == "--path":
                 if i + 1 < n and _is_unaudited_path(rest[i + 1]):
-                    if saw_add:
-                        return rest[i + 1]
-                    pending_path_hit = rest[i + 1]
+                    if saw_add and first_hit is None:
+                        first_hit = rest[i + 1]
+                    elif not saw_add and pending_path_hit is None:
+                        pending_path_hit = rest[i + 1]
                 i += 2
                 continue
             if tok.startswith("--path="):
                 val = tok.split("=", 1)[1]
                 if _is_unaudited_path(val):
-                    if saw_add:
-                        return val
-                    pending_path_hit = val
+                    if saw_add and first_hit is None:
+                        first_hit = val
+                    elif not saw_add and pending_path_hit is None:
+                        pending_path_hit = val
                 i += 1
                 continue
             if tok in PKG_ADD_VALUE_FLAGS:
@@ -1372,14 +1449,16 @@ def _find_unaudited_pkg(rest: list[str]) -> str | None:
             if tok != "add":
                 return None
             saw_add = True
-            if pending_path_hit is not None:
-                return pending_path_hit
+            if pending_path_hit is not None and first_hit is None:
+                first_hit = pending_path_hit
             i += 1
             continue
-        if _is_unaudited_path(tok):
-            return tok
+        if first_hit is None and _is_unaudited_path(tok):
+            first_hit = tok
         i += 1
-    return None
+    if has_dry_run:
+        return None
+    return first_hit
 
 
 _PROBE_CACHE: object | None = None
@@ -1523,6 +1602,8 @@ def _update_cwd_state(
 
 
 def _any_lint_target_dirty(effective_cwd: str | None, operands: list[str]) -> bool:
+    import glob
+
     checked: set[str] = set()
     dirs_to_check: list[str] = []
     if effective_cwd:
@@ -1531,10 +1612,18 @@ def _any_lint_target_dirty(effective_cwd: str | None, operands: list[str]) -> bo
         resolved = _resolve_dir(op, effective_cwd)
         if not resolved:
             continue
-        if os.path.isdir(resolved):
-            dirs_to_check.append(resolved)
-        elif os.path.isfile(resolved):
-            dirs_to_check.append(os.path.dirname(resolved))
+        expanded = glob.glob(resolved) if any(ch in resolved for ch in ("*", "?", "[")) else [resolved]
+        for item in expanded:
+            if os.path.isdir(item):
+                dirs_to_check.append(item)
+            elif os.path.isfile(item):
+                dirs_to_check.append(os.path.dirname(item))
+            else:
+                parent = os.path.dirname(item)
+                while parent and parent != os.path.dirname(parent) and not os.path.isdir(parent):
+                    parent = os.path.dirname(parent)
+                if parent and os.path.isdir(parent):
+                    dirs_to_check.append(parent)
     for d in dirs_to_check:
         if d in checked:
             continue
@@ -1558,6 +1647,8 @@ def check_run_command(
                 "decision": "ask",
                 "reason": "Command nesting exceeds guard inspection depth while referencing `blood`. Confirm running it.",
             }
+        return {}
+    if len(cmd) > 10240 and not _has_blood_subseq(cmd.lower()):
         return {}
     ask_result: dict | None = None
     effective_cwd = _cwd
@@ -1750,6 +1841,38 @@ def check_run_command(
                         "`blood lint --fix --dry-run`."
                     ),
                 }
+        elif sub == "test" and ask_result is None:
+            has_update = False
+            test_operands: list[str] = []
+            after_dd = False
+            j = 0
+            while j < len(rest):
+                tok = rest[j]
+                if not after_dd:
+                    if tok == "--":
+                        after_dd = True
+                        j += 1
+                        continue
+                    if tok == "--update":
+                        has_update = True
+                        j += 1
+                        continue
+                    if tok in TEST_VALUE_FLAGS:
+                        j += 2
+                        continue
+                    if tok.startswith("-"):
+                        j += 1
+                        continue
+                test_operands.append(tok)
+                j += 1
+            if has_update and _any_lint_target_dirty(cmd_cwd, test_operands):
+                ask_result = {
+                    "decision": "ask",
+                    "reason": (
+                        "`blood test --update` rewrites files in place, and the git working tree has "
+                        "uncommitted changes. Confirm, or commit/stash changes first."
+                    ),
+                }
 
     return ask_result or {}
 
@@ -1794,6 +1917,7 @@ def check_search_web(query: str, payload: dict) -> dict:
 
 _DEP_VALUE_FIELDS = frozenset({"path", "git", "url", "subdir", "source", "pkg", "package"})
 _PROSE_MANIFEST_FIELDS = frozenset({"desc", "description", "summary", "readme", "homepage", "license", "author"})
+_NON_DEP_PATH_FIELDS = _PROSE_MANIFEST_FIELDS | frozenset({"c_sources", "libs", "include_dirs"})
 _MANIFEST_PUNCT = frozenset({"{", "}", "[", "]", ":", ","})
 _CRITICAL_LINT_NORMS = frozenset({"silentcatch", "emptycatchswallow"})
 
@@ -1898,8 +2022,8 @@ def _tokenize_manifest(text: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _has_parent_workspace_blood(manifest_path: str) -> bool:
-    """Return True if an ancestor directory above `manifest_path`'s parent contains `workspace.blood`."""
+def _find_parent_workspace_blood(manifest_path: str) -> str | None:
+    """Return the nearest ancestor `workspace.blood` path above `manifest_path`'s parent, or None."""
     from pathlib import Path
 
     try:
@@ -1908,12 +2032,112 @@ def _has_parent_workspace_blood(manifest_path: str) -> bool:
         p = Path(manifest_path)
     pkg_dir = p.parent
     for anc in pkg_dir.parents:
+        ws_file = anc / "workspace.blood"
         try:
-            if (anc / "workspace.blood").is_file():
-                return True
+            if ws_file.is_file():
+                return str(ws_file)
         except OSError:
             continue
-    return False
+    return None
+
+
+def _has_parent_workspace_blood(manifest_path: str) -> bool:
+    """Return True if an ancestor directory above `manifest_path`'s parent contains `workspace.blood`."""
+    return _find_parent_workspace_blood(manifest_path) is not None
+
+
+def _merge_ui_grant(
+    grants: dict[tuple[str, str], tuple[bool, set[str]]],
+    via_vals: list[str],
+    allow_ffi: bool,
+    callbacks: set[str],
+) -> None:
+    if len(via_vals) < 2:
+        return
+    target = via_vals[-1]
+    if target not in ("ui", "ui.app"):
+        return
+    key = (via_vals[0], target)
+    prev_ffi, prev_cbs = grants.get(key, (False, set()))
+    grants[key] = (prev_ffi or allow_ffi, prev_cbs | callbacks)
+
+
+def _extract_ui_grants_from_text(text: str) -> dict[tuple[str, str], tuple[bool, set[str]]]:
+    """Extract `Grant` allow_ffi/allow_callbacks entries targeting `ui` or `ui.app`."""
+    grants: dict[tuple[str, str], tuple[bool, set[str]]] = {}
+    tokens = _tokenize_manifest(text)
+    stack: list[dict] = [_new_manifest_frame("root")]
+    prev_tok: tuple[str, str] | None = None
+    prev_prev_tok: tuple[str, str] | None = None
+    for kind, val in tokens:
+        top = stack[-1]
+        if kind == "PUNCT" and val == ":":
+            if prev_tok is not None and prev_tok[0] == "IDENT" and prev_prev_tok != ("OTHER", "."):
+                top["field"] = prev_tok[1]
+            else:
+                top["field"] = None
+        elif kind == "PUNCT" and val == "{":
+            tag = prev_tok[1] if (prev_tok is not None and prev_tok[0] == "IDENT") else None
+            top["field"] = None
+            stack.append(_new_manifest_frame("{", tag))
+        elif kind == "PUNCT" and val == "[":
+            is_grant_via = top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "via"
+            is_allow_callbacks = top["field"] == "allow_callbacks"
+            list_field = top["field"]
+            top["field"] = None
+            stack.append(
+                _new_manifest_frame(
+                    "[",
+                    list_field=list_field,
+                    is_grant_via=is_grant_via,
+                    is_allow_callbacks=is_allow_callbacks,
+                )
+            )
+        elif kind == "PUNCT" and val == "}":
+            if len(stack) > 1 and stack[-1]["kind"] == "{":
+                popped = stack.pop()
+                if popped["tag"] == "Grant" and len(popped["grant_via_vals"]) >= 2:
+                    _merge_ui_grant(
+                        grants,
+                        popped["grant_via_vals"],
+                        popped["has_allow_ffi_true"],
+                        popped["allow_callbacks_vals"],
+                    )
+            stack[-1]["field"] = None
+        elif kind == "PUNCT" and val == "]":
+            if len(stack) > 1 and stack[-1]["kind"] == "[":
+                stack.pop()
+            stack[-1]["field"] = None
+        elif kind == "STR":
+            if top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "via":
+                top["grant_via_vals"].append(val)
+            elif top["kind"] == "[" and top["is_grant_via"] and len(stack) >= 2:
+                stack[-2]["grant_via_vals"].append(val)
+            if top["kind"] == "[" and top["is_allow_callbacks"] and len(stack) >= 2:
+                stack[-2]["allow_callbacks_vals"].add(val)
+            top["field"] = None
+        elif kind == "IDENT":
+            if top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "allow_ffi":
+                top["has_allow_ffi_true"] = (val == "true")
+            top["field"] = None
+        elif kind == "PUNCT" and val == ",":
+            top["field"] = None
+        else:
+            top["field"] = None
+        prev_prev_tok = prev_tok
+        prev_tok = (kind, val)
+    return grants
+
+
+def _collect_workspace_ui_grants(manifest_path: str) -> dict[tuple[str, str], tuple[bool, set[str]]]:
+    ws_path = _find_parent_workspace_blood(manifest_path)
+    if not ws_path:
+        return {}
+    try:
+        with open(ws_path, encoding="utf-8", errors="replace") as fh:
+            return _extract_ui_grants_from_text(fh.read())
+    except OSError:
+        return {}
 
 
 def _unaudited_manifest_ask(base: str, lit: str) -> dict:
@@ -1931,61 +2155,120 @@ def _new_manifest_frame(
     kind: str,
     tag: str | None = None,
     *,
+    list_field: str | None = None,
     is_symbols: bool = False,
     is_grant_via: bool = False,
     is_allow_callbacks: bool = False,
+    is_pkg_caps: bool = False,
+    is_pkg_test_caps: bool = False,
 ) -> dict:
     return {
         "kind": kind,
         "tag": tag,
         "field": None,
+        "list_field": list_field,
+        "pkg_name": None,
         "has_caps": False,
+        "caps_vals": set(),
+        "has_test_caps": False,
+        "test_caps_vals": set(),
         "has_toolchain": False,
         "dep_name": None,
-        "has_local_path": False,
+        "has_path_field": False,
+        "dep_path_val": None,
+        "has_git_field": False,
+        "dep_git_val": None,
+        "has_url_field": False,
+        "dep_url_val": None,
         "dep_source_tag": None,
         "pending_source_dot": False,
+        "pending_cap_dot": False,
         "has_allow_ffi_true": False,
         "allow_callbacks_vals": set(),
+        "grant_via_vals": [],
         "prev_str": None,
         "is_symbols": is_symbols,
         "is_grant_via": is_grant_via,
         "is_allow_callbacks": is_allow_callbacks,
+        "is_pkg_caps": is_pkg_caps,
+        "is_pkg_test_caps": is_pkg_test_caps,
     }
 
 
-def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, bool, bool]:
-    """Walk tokenized manifest snippet once.
+def _propagate_dep_overrides(parent: dict, child: dict) -> None:
+    if parent["kind"] != "{" or parent["tag"] != "Dep":
+        return
+    if child["has_path_field"]:
+        parent["has_path_field"] = True
+        if not parent["dep_path_val"] and child["dep_path_val"]:
+            parent["dep_path_val"] = child["dep_path_val"]
+    if child["has_git_field"]:
+        parent["has_git_field"] = True
+        if not parent["dep_git_val"] and child["dep_git_val"]:
+            parent["dep_git_val"] = child["dep_git_val"]
+    if child["has_url_field"]:
+        parent["has_url_field"] = True
+        if not parent["dep_url_val"] and child["dep_url_val"]:
+            parent["dep_url_val"] = child["dep_url_val"]
 
-    Returns `(ask_decision_or_none, saw_package, package_missing_caps, package_has_toolchain)`.
-    """
+
+def _scan_manifest_findings(
+    snip: str,
+    base: str,
+    *,
+    workspace_ui_grants: dict[tuple[str, str], tuple[bool, set[str]]] | None = None,
+) -> dict:
+    """Walk tokenized manifest snippet once and return structured findings + package metadata."""
     tokens = _tokenize_manifest(snip)
     stack: list[dict] = [_new_manifest_frame("root")]
+    findings: dict[tuple, dict] = {}
+    packages: list[dict] = []
+    collected_deps: list[dict] = []
+    collected_grants: list[dict] = []
+    local_ui_grants: dict[tuple[str, str], tuple[bool, set[str]]] = {}
     saw_package = False
     package_missing_caps = False
     package_has_toolchain = False
     prev_tok: tuple[str, str] | None = None
     prev_prev_tok: tuple[str, str] | None = None
 
+    def _add_finding(key: tuple, decision: dict) -> None:
+        if key not in findings:
+            findings[key] = decision
+
     for kind, val in tokens:
         top = stack[-1]
 
         if kind == "PUNCT" and val == ":":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             if prev_tok is not None and prev_tok[0] == "IDENT" and prev_prev_tok != ("OTHER", "."):
                 field_name = prev_tok[1]
                 top["field"] = field_name
                 if top["kind"] == "{" and top["tag"] == "Package":
                     if field_name == "caps":
                         top["has_caps"] = True
+                    elif field_name == "test_caps":
+                        top["has_test_caps"] = True
                     elif field_name == "toolchain":
                         top["has_toolchain"] = True
+                elif top["kind"] == "{" and (
+                    top["tag"] == "Dep"
+                    or (len(stack) >= 2 and stack[-2]["kind"] == "{" and stack[-2]["tag"] == "Dep")
+                ):
+                    if field_name == "path":
+                        top["has_path_field"] = True
+                    elif field_name == "git":
+                        top["has_git_field"] = True
+                    elif field_name == "url":
+                        top["has_url_field"] = True
             else:
                 top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
         elif kind == "PUNCT" and val == "{":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             tag = prev_tok[1] if (prev_tok is not None and prev_tok[0] == "IDENT") else None
             top["field"] = None
             if top["kind"] == "[":
@@ -1995,68 +2278,70 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
             stack.append(_new_manifest_frame("{", tag))
         elif kind == "PUNCT" and val == "[":
             top["pending_source_dot"] = False
-            is_symbols = top["field"] == "symbols"
-            is_grant_via = top["kind"] == "{" and top["tag"] == "Grant" and top["field"] == "via"
-            is_allow_callbacks = top["kind"] == "{" and top["tag"] == "Dep" and top["field"] == "allow_callbacks"
+            top["pending_cap_dot"] = False
+            list_field = top["field"]
+            is_symbols = list_field == "symbols"
+            is_grant_via = top["kind"] == "{" and top["tag"] == "Grant" and list_field == "via"
+            is_allow_callbacks = list_field == "allow_callbacks"
+            is_pkg_caps = top["kind"] == "{" and top["tag"] == "Package" and list_field == "caps"
+            is_pkg_test_caps = top["kind"] == "{" and top["tag"] == "Package" and list_field == "test_caps"
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
             stack.append(
                 _new_manifest_frame(
                     "[",
+                    list_field=list_field,
                     is_symbols=is_symbols,
                     is_grant_via=is_grant_via,
                     is_allow_callbacks=is_allow_callbacks,
+                    is_pkg_caps=is_pkg_caps,
+                    is_pkg_test_caps=is_pkg_test_caps,
                 )
             )
         elif kind == "PUNCT" and val == "}":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             if len(stack) > 1 and stack[-1]["kind"] == "{":
                 popped = stack.pop()
+                _propagate_dep_overrides(stack[-1], popped)
                 if popped["tag"] == "Package":
                     if not popped["has_caps"]:
                         package_missing_caps = True
                     if popped["has_toolchain"]:
                         package_has_toolchain = True
-                elif popped["tag"] == "Dep" and not popped["has_local_path"] and popped["dep_source_tag"] != ".Path":
-                    dep_name = popped["dep_name"]
-                    if dep_name == "ui":
-                        missing: list[str] = []
-                        if not popped["has_allow_ffi_true"]:
-                            missing.append("`allow_ffi: true`")
-                        if "blood_ui_live_relayout_cb" not in popped["allow_callbacks_vals"]:
-                            missing.append('`allow_callbacks: ["blood_ui_live_relayout_cb"]`')
-                        if missing:
-                            return (
-                                {
-                                    "decision": "ask",
-                                    "reason": (
-                                        f'Manifest edit to `{base}` declares `Dep {{ name: "ui" }}` missing '
-                                        f"{' and '.join(missing)}. Confirm this change?"
-                                    ),
-                                },
-                                saw_package,
-                                package_missing_caps,
-                                package_has_toolchain,
-                            )
-                    elif dep_name == "ui.app" and not popped["has_allow_ffi_true"]:
-                        return (
-                            {
-                                "decision": "ask",
-                                "reason": (
-                                    f'Manifest edit to `{base}` declares `Dep {{ name: "ui.app" }}` missing '
-                                    "`allow_ffi: true`. Confirm this change?"
-                                ),
-                            },
-                            saw_package,
-                            package_missing_caps,
-                            package_has_toolchain,
+                    packages.append(
+                        {
+                            "name": popped["pkg_name"],
+                            "has_caps": popped["has_caps"],
+                            "caps_vals": frozenset(popped["caps_vals"]),
+                            "has_test_caps": popped["has_test_caps"],
+                            "test_caps_vals": frozenset(popped["test_caps_vals"]),
+                            "has_toolchain": popped["has_toolchain"],
+                        }
+                    )
+                elif popped["tag"] == "Grant":
+                    collected_grants.append(popped)
+                    if len(popped["grant_via_vals"]) >= 2:
+                        _merge_ui_grant(
+                            local_ui_grants,
+                            popped["grant_via_vals"],
+                            popped["has_allow_ffi_true"],
+                            popped["allow_callbacks_vals"],
                         )
+                elif popped["tag"] == "Dep":
+                    enc_pkg = next(
+                        (f for f in reversed(stack) if f["kind"] == "{" and f["tag"] == "Package"),
+                        None,
+                    )
+                    popped["_pkg_frame"] = enc_pkg
+                    collected_deps.append(popped)
             stack[-1]["field"] = None
             if stack[-1]["kind"] == "[":
                 stack[-1]["prev_str"] = None
         elif kind == "PUNCT" and val == "]":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             if len(stack) > 1 and stack[-1]["kind"] == "[":
                 stack.pop()
             stack[-1]["field"] = None
@@ -2064,31 +2349,58 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
                 stack[-1]["prev_str"] = None
         elif kind == "STR":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             cur_field = top["field"]
-            # Check 2: Wildcard or @indirect entry in balanced `symbols: [...]`
+            eff_field = top.get("list_field") if top["kind"] == "[" else cur_field
+            # Check 2: Wildcard or @indirect entry in balanced `symbols: [...]` strictly inside `Ffi { ... }`
             if top["kind"] == "[" and top["is_symbols"] and ("*" in val or val == "@indirect"):
-                reason = (
-                    f"Manifest edit to `{base}` uses wildcard `ffi.symbols` entry `{val}`. "
-                    "Prefer an explicit symbol allowlist. Confirm this change?"
-                    if "*" in val
-                    else (
-                        f"Manifest edit to `{base}` enables `{val}` in `ffi.symbols`, which permits "
-                        "indirect C calls. Confirm this change?"
+                enclosing = stack[-2] if len(stack) >= 2 else None
+                in_ffi = enclosing is not None and (enclosing["kind"] == "root" or enclosing["tag"] == "Ffi")
+                if in_ffi:
+                    reason = (
+                        f"Manifest edit to `{base}` uses wildcard `ffi.symbols` entry `{val}`. "
+                        "Prefer an explicit symbol allowlist. Confirm this change?"
+                        if "*" in val
+                        else (
+                            f"Manifest edit to `{base}` enables `{val}` in `ffi.symbols`, which permits "
+                            "indirect C calls. Confirm this change?"
+                        )
                     )
-                )
-                return (
-                    {"decision": "ask", "reason": reason},
-                    saw_package,
-                    package_missing_caps,
-                    package_has_toolchain,
-                )
-            if top["kind"] == "{" and top["tag"] == "Dep":
-                if cur_field == "name":
+                    fkey = ("ffi_wildcard_symbol", val) if "*" in val else ("ffi_indirect", val)
+                    _add_finding(fkey, {"decision": "ask", "reason": reason})
+            if top["kind"] == "[" and top["is_allow_callbacks"]:
+                if "*" in val:
+                    _add_finding(
+                        ("allow_callbacks_wildcard", val),
+                        {
+                            "decision": "ask",
+                            "reason": (
+                                f"Manifest edit to `{base}` uses wildcard `allow_callbacks` entry `{val}`. "
+                                "Prefer explicit callback names. Confirm this change?"
+                            ),
+                        },
+                    )
+                if len(stack) >= 2 and stack[-2]["tag"] in ("Dep", "Grant"):
+                    stack[-2]["allow_callbacks_vals"].add(val)
+            if top["kind"] == "{" and top["tag"] == "Package" and cur_field == "name":
+                top["pkg_name"] = val
+            elif top["kind"] == "{" and (
+                top["tag"] == "Dep"
+                or (len(stack) >= 2 and stack[-2]["kind"] == "{" and stack[-2]["tag"] == "Dep")
+            ):
+                if top["tag"] == "Dep" and cur_field == "name":
                     top["dep_name"] = val
                 elif cur_field == "path":
-                    top["has_local_path"] = True
-            if top["kind"] == "[" and top["is_allow_callbacks"] and len(stack) >= 2:
-                stack[-2]["allow_callbacks_vals"].add(val)
+                    top["has_path_field"] = True
+                    top["dep_path_val"] = val
+                elif cur_field == "git":
+                    top["has_git_field"] = True
+                    top["dep_git_val"] = val
+                elif cur_field == "url":
+                    top["has_url_field"] = True
+                    top["dep_url_val"] = val
+            elif top["kind"] == "{" and top["tag"] == "Grant" and cur_field == "via":
+                top["grant_via_vals"].append(val)
 
             # Check 1: Unaudited crypto/TLS reference
             check_unaudited = False
@@ -2101,21 +2413,23 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
             elif (
                 (("/" in val) or ("\\" in val))
                 and not any(ch.isspace() for ch in val)
-                and cur_field not in _PROSE_MANIFEST_FIELDS
+                and eff_field not in _NON_DEP_PATH_FIELDS
             ):
                 check_unaudited = True
 
             if check_unaudited and _is_unaudited_path(val):
-                return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps, package_has_toolchain
+                _add_finding(("unaudited_ref", val.strip().lower()), _unaudited_manifest_ask(base, val))
 
             if top["kind"] == "[" and top["is_grant_via"]:
+                if len(stack) >= 2 and stack[-2]["tag"] == "Grant":
+                    stack[-2]["grant_via_vals"].append(val)
                 if _is_unaudited_path(val):
-                    return _unaudited_manifest_ask(base, val), saw_package, package_missing_caps, package_has_toolchain
+                    _add_finding(("unaudited_ref", val.strip().lower()), _unaudited_manifest_ask(base, val))
                 prev_s = top["prev_str"]
                 if isinstance(prev_s, str):
                     joined = f"{prev_s}/{val}"
                     if _is_unaudited_path(joined):
-                        return _unaudited_manifest_ask(base, joined), saw_package, package_missing_caps, package_has_toolchain
+                        _add_finding(("unaudited_ref", joined.strip().lower()), _unaudited_manifest_ask(base, joined))
                 top["prev_str"] = val
             elif top["kind"] == "[":
                 top["prev_str"] = None
@@ -2123,27 +2437,39 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
             top["field"] = None
         elif kind == "PUNCT" and val == ",":
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             top["field"] = None
             # Keep `prev_str` across commas inside `Grant { via: [...] }` lists.
         elif kind == "IDENT":
-            if top["kind"] == "{" and top["tag"] == "Dep":
+            if top["kind"] == "{" and top["tag"] in ("Dep", "Grant"):
                 if top["field"] == "allow_ffi":
                     top["has_allow_ffi_true"] = (val == "true")
-                elif top["pending_source_dot"]:
+                elif top["tag"] == "Dep" and top["pending_source_dot"]:
                     top["dep_source_tag"] = f".{val}"
-                    if val == "Path":
-                        top["has_local_path"] = True
-                elif top["field"] == "source":
+                elif top["tag"] == "Dep" and top["field"] == "source":
                     top["dep_source_tag"] = val
+            elif top["kind"] == "[" and top["pending_cap_dot"] and len(stack) >= 2:
+                if top["is_pkg_caps"]:
+                    stack[-2]["caps_vals"].add(f".{val}")
+                elif top["is_pkg_test_caps"]:
+                    stack[-2]["test_caps_vals"].add(f".{val}")
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
-        elif kind == "OTHER" and val == "." and top["kind"] == "{" and top["tag"] == "Dep" and top["field"] == "source":
-            top["pending_source_dot"] = True
+        elif kind == "OTHER" and val == ".":
+            if top["kind"] == "{" and top["tag"] == "Dep" and top["field"] == "source":
+                top["pending_source_dot"] = True
+            elif top["kind"] == "[" and (top["is_pkg_caps"] or top["is_pkg_test_caps"]):
+                top["pending_cap_dot"] = True
+            else:
+                top["pending_source_dot"] = False
+                top["pending_cap_dot"] = False
             top["field"] = None
         else:
             top["pending_source_dot"] = False
+            top["pending_cap_dot"] = False
             top["field"] = None
             if top["kind"] == "[":
                 top["prev_str"] = None
@@ -2151,14 +2477,152 @@ def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, boo
         prev_prev_tok = prev_tok
         prev_tok = (kind, val)
 
-    for frame in stack[1:]:
+    for idx in range(len(stack) - 1, 0, -1):
+        frame = stack[idx]
+        _propagate_dep_overrides(stack[idx - 1], frame)
         if frame["kind"] == "{" and frame["tag"] == "Package":
             if not frame["has_caps"]:
                 package_missing_caps = True
             if frame["has_toolchain"]:
                 package_has_toolchain = True
+            packages.append(
+                {
+                    "name": frame["pkg_name"],
+                    "has_caps": frame["has_caps"],
+                    "caps_vals": frozenset(frame["caps_vals"]),
+                    "has_test_caps": frame["has_test_caps"],
+                    "test_caps_vals": frozenset(frame["test_caps_vals"]),
+                    "has_toolchain": frame["has_toolchain"],
+                }
+            )
+        elif frame["kind"] == "{" and frame["tag"] == "Grant":
+            collected_grants.append(frame)
+        elif frame["kind"] == "{" and frame["tag"] == "Dep":
+            enc_pkg = next(
+                (f for f in reversed(stack[:idx]) if f["kind"] == "{" and f["tag"] == "Package"),
+                None,
+            )
+            frame["_pkg_frame"] = enc_pkg
+            collected_deps.append(frame)
 
-    return None, saw_package, package_missing_caps, package_has_toolchain
+    ws_grants = workspace_ui_grants or {}
+    allow_ffi_counts: dict[tuple[str, str, str, str], int] = {}
+
+    for grant in collected_grants:
+        if not grant["has_allow_ffi_true"]:
+            continue
+        via_vals = grant["grant_via_vals"]
+        is_valid_ui_grant = len(via_vals) >= 2 and via_vals[-1] in ("ui", "ui.app")
+        if not is_valid_ui_grant:
+            label = "/".join(via_vals) if via_vals else "<empty>"
+            ckey = ("grant", label, "", "")
+            cnt = allow_ffi_counts.get(ckey, 0) + 1
+            allow_ffi_counts[ckey] = cnt
+            _add_finding(
+                ("dep_allow_ffi", "grant", label, "", "", cnt),
+                {
+                    "decision": "ask",
+                    "reason": (
+                        f"Manifest edit to `{base}` enables `allow_ffi: true` in `Grant` "
+                        f"for `{label}`. Confirm granting FFI access?"
+                    ),
+                },
+            )
+
+    for dep in collected_deps:
+        dep_name = dep["dep_name"]
+        has_override = dep["has_path_field"] or dep["has_git_field"] or dep["has_url_field"]
+        is_official_blood_ui = (
+            dep_name in ("ui", "ui.app")
+            and dep["dep_source_tag"] == ".Blood"
+            and not has_override
+        )
+        is_local_path = dep["dep_source_tag"] == ".Path" or (
+            dep["dep_source_tag"] is None and dep["has_path_field"]
+        )
+        if dep["has_allow_ffi_true"] and not is_official_blood_ui:
+            label = dep_name or "<unnamed>"
+            source_key = dep["dep_source_tag"] or ""
+            override_key = dep["dep_path_val"] or dep["dep_git_val"] or dep["dep_url_val"] or ""
+            ckey = ("dep", label, source_key, override_key)
+            cnt = allow_ffi_counts.get(ckey, 0) + 1
+            allow_ffi_counts[ckey] = cnt
+            _add_finding(
+                ("dep_allow_ffi", "dep", label, source_key, override_key, cnt),
+                {
+                    "decision": "ask",
+                    "reason": (
+                        f"Manifest edit to `{base}` enables `allow_ffi: true` on dependency `{label}`. "
+                        "Confirm granting FFI access?"
+                    ),
+                },
+            )
+        if is_local_path:
+            continue
+        if dep_name in ("ui", "ui.app"):
+            pkg_frame = dep.get("_pkg_frame")
+            owner_pkg_name = pkg_frame["pkg_name"] if pkg_frame is not None else None
+            if owner_pkg_name:
+                gkey = (owner_pkg_name, dep_name)
+                ws_ffi, ws_cbs = ws_grants.get(gkey, (False, set()))
+                loc_ffi, loc_cbs = local_ui_grants.get(gkey, (False, set()))
+            else:
+                ws_ffi, ws_cbs = (False, set())
+                loc_ffi, loc_cbs = (False, set())
+            has_ffi = dep["has_allow_ffi_true"] or ws_ffi or loc_ffi
+            all_cbs = dep["allow_callbacks_vals"] | ws_cbs | loc_cbs
+            if dep_name == "ui":
+                if not has_ffi:
+                    _add_finding(
+                        ("ui_missing_allow_ffi", "ui"),
+                        {
+                            "decision": "ask",
+                            "reason": (
+                                f'Manifest edit to `{base}` declares `Dep {{ name: "ui" }}` missing '
+                                "`allow_ffi: true`. Confirm this change?"
+                            ),
+                        },
+                    )
+                if "blood_ui_live_relayout_cb" not in all_cbs:
+                    _add_finding(
+                        ("ui_missing_callback", "ui"),
+                        {
+                            "decision": "ask",
+                            "reason": (
+                                f'Manifest edit to `{base}` declares `Dep {{ name: "ui" }}` missing '
+                                '`allow_callbacks: ["blood_ui_live_relayout_cb"]`. Confirm this change?'
+                            ),
+                        },
+                    )
+            elif not has_ffi:
+                _add_finding(
+                    ("ui_missing_allow_ffi", "ui.app"),
+                    {
+                        "decision": "ask",
+                        "reason": (
+                            f'Manifest edit to `{base}` declares `Dep {{ name: "ui.app" }}` missing '
+                            "`allow_ffi: true`. Confirm this change?"
+                        ),
+                    },
+                )
+
+    return {
+        "findings": findings,
+        "saw_package": saw_package,
+        "packages": packages,
+        "package_missing_caps": package_missing_caps,
+        "package_has_toolchain": package_has_toolchain,
+    }
+
+
+def _scan_manifest_snippet(snip: str, base: str) -> tuple[dict | None, bool, bool, bool]:
+    """Walk tokenized manifest snippet once.
+
+    Returns `(ask_decision_or_none, saw_package, package_missing_caps, package_has_toolchain)`.
+    """
+    res = _scan_manifest_findings(snip, base)
+    first_decision = next(iter(res["findings"].values()), None)
+    return first_decision, res["saw_package"], res["package_missing_caps"], res["package_has_toolchain"]
 
 
 def _reconstruct_edit_text(target_path: str, args: dict) -> str | None:
@@ -2171,10 +2635,15 @@ def _reconstruct_edit_text(target_path: str, args: dict) -> str | None:
     except OSError:
         return None
     edits = args.get("Edits")
-    if isinstance(edits, list):
+    tgt_top = args.get("Target")
+    if isinstance(edits, list) and len(edits) > 0:
         edit_items = edits
+    elif isinstance(tgt_top, str) and tgt_top:
+        edit_items = [{"Target": tgt_top, "Replacement": args.get("Replacement")}]
+    elif isinstance(edits, list):
+        return None
     else:
-        edit_items = [{"Target": args.get("Target"), "Replacement": args.get("Replacement")}]
+        edit_items = [{"Target": tgt_top, "Replacement": args.get("Replacement")}]
     if not edit_items:
         return None
 
@@ -2316,32 +2785,28 @@ def _norm_lint_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def _find_suppressed_critical_lint(text: str) -> str | None:
-    """Return the offending lint name if JSON/JSONC (or partial snippet) allows critical soundness lints."""
+def _find_suppressed_critical_lints(text: str) -> list[str]:
+    """Return offending lint names if JSON/JSONC (or partial snippet) allows critical soundness lints."""
+    hits: list[str] = []
 
-    def _walk(obj: object) -> str | None:
+    def _walk(obj: object) -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 if isinstance(k, str) and k.lower() == "allow":
                     if isinstance(v, list):
                         for item in v:
                             if isinstance(item, str) and _norm_lint_name(item) in _CRITICAL_LINT_NORMS:
-                                return item
+                                hits.append(item)
                     elif isinstance(v, str) and _norm_lint_name(v) in _CRITICAL_LINT_NORMS:
-                        return v
+                        hits.append(v)
                     elif isinstance(v, dict):
                         for item in v:
                             if isinstance(item, str) and _norm_lint_name(item) in _CRITICAL_LINT_NORMS:
-                                return item
-                hit = _walk(v)
-                if hit is not None:
-                    return hit
+                                hits.append(item)
+                _walk(v)
         elif isinstance(obj, list):
             for item in obj:
-                hit = _walk(item)
-                if hit is not None:
-                    return hit
-        return None
+                _walk(item)
 
     cleaned = _strip_jsonc_comments(text)
     try:
@@ -2372,7 +2837,7 @@ def _find_suppressed_critical_lint(text: str) -> str | None:
             if cleaned[j] == '"':
                 val, j = _read_json_string(cleaned, j)
                 if val is not None and _norm_lint_name(val) in _CRITICAL_LINT_NORMS:
-                    return val
+                    hits.append(val)
                 i = j
             elif cleaned[j] == "[":
                 depth = 1
@@ -2384,7 +2849,7 @@ def _find_suppressed_critical_lint(text: str) -> str | None:
                         if val is None:
                             break
                         if depth == 1 and _norm_lint_name(val) in _CRITICAL_LINT_NORMS:
-                            return val
+                            hits.append(val)
                         continue
                     if ch == "[":
                         depth += 1
@@ -2392,8 +2857,45 @@ def _find_suppressed_critical_lint(text: str) -> str | None:
                         depth -= 1
                     j += 1
                 i = j
-        return None
-    return _walk(parsed)
+            elif cleaned[j] == "{":
+                depth = 1
+                expect_key = True
+                j += 1
+                while j < n and depth > 0:
+                    ch = cleaned[j]
+                    if ch in (" ", "\t", "\r", "\n"):
+                        j += 1
+                        continue
+                    if ch == '"':
+                        val, j = _read_json_string(cleaned, j)
+                        if val is None:
+                            break
+                        if depth == 1 and expect_key:
+                            k = j
+                            while k < n and cleaned[k] in (" ", "\t", "\r", "\n"):
+                                k += 1
+                            if k < n and cleaned[k] == ":":
+                                if _norm_lint_name(val) in _CRITICAL_LINT_NORMS:
+                                    hits.append(val)
+                                expect_key = False
+                        continue
+                    if ch == "," and depth == 1:
+                        expect_key = True
+                    elif ch in ("{", "["):
+                        depth += 1
+                    elif ch in ("}", "]"):
+                        depth -= 1
+                    j += 1
+                i = j
+        return hits
+    _walk(parsed)
+    return hits
+
+
+def _find_suppressed_critical_lint(text: str) -> str | None:
+    """Return the offending lint name if JSON/JSONC (or partial snippet) allows critical soundness lints."""
+    hits = _find_suppressed_critical_lints(text)
+    return hits[0] if hits else None
 
 
 def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
@@ -2413,14 +2915,15 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
             snippets.append(content)
         is_full_write = not bool(args.get("Append"))
     elif tool_name == "edit_file":
-        repl = args.get("Replacement")
-        if isinstance(repl, str):
-            snippets.append(repl)
         edits = args.get("Edits")
-        if isinstance(edits, list):
+        if isinstance(edits, list) and len(edits) > 0:
             for item in edits:
                 if isinstance(item, dict) and isinstance(item.get("Replacement"), str):
                     snippets.append(item["Replacement"])
+        else:
+            repl = args.get("Replacement")
+            if isinstance(repl, str):
+                snippets.append(repl)
     if not snippets:
         return {}
 
@@ -2429,13 +2932,32 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
     if cwd and not os.path.isabs(target_for_walk):
         target_for_walk = os.path.join(cwd, target_for_walk)
 
-    reconstructed = _reconstruct_edit_text(target_for_walk, args) if tool_name == "edit_file" else None
+    orig_text: str | None = None
+    reconstructed: str | None = None
+    if tool_name == "edit_file" and os.path.isfile(target_for_walk):
+        try:
+            with open(target_for_walk, encoding="utf-8", errors="replace") as fh:
+                orig_text = fh.read()
+        except OSError:
+            orig_text = None
+        if orig_text is not None:
+            reconstructed = _reconstruct_edit_text(target_for_walk, args)
 
     if base == "blood-lint.json":
-        texts_to_check = list(snippets)
-        if reconstructed is not None:
-            texts_to_check.append(reconstructed)
-        for text in texts_to_check:
+        if orig_text is not None and reconstructed is not None:
+            orig_norms = {_norm_lint_name(h) for h in _find_suppressed_critical_lints(orig_text)}
+            for hit in _find_suppressed_critical_lints(reconstructed):
+                if _norm_lint_name(hit) not in orig_norms:
+                    return {
+                        "decision": "ask",
+                        "reason": (
+                            f"Editing `blood-lint.json` allows `{hit}`, which suppresses an "
+                            "error-swallowing soundness lint (`silent_catch` / `empty_catch_swallow`). "
+                            "Confirm this change?"
+                        ),
+                    }
+            return {}
+        for text in snippets:
             hit = _find_suppressed_critical_lint(text)
             if hit is not None:
                 return {
@@ -2456,15 +2978,20 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
             is_member_ws = base == "package.blood" and _has_parent_workspace_blood(target_for_walk)
         return is_member_ws
 
-    checks: list[tuple[str, bool]] = [(snip, is_full_write) for snip in snippets]
-    if reconstructed is not None:
-        checks.append((reconstructed, True))
+    ws_ui_grants = _collect_workspace_ui_grants(target_for_walk) if base == "package.blood" else {}
 
-    for snip, check_missing_caps in checks:
-        decision, saw_package, package_missing_caps, package_has_toolchain = _scan_manifest_snippet(snip, base)
-        if decision is not None:
-            return decision
-        if base == "package.blood" and package_has_toolchain and _check_is_member_ws():
+    if tool_name == "edit_file" and orig_text is not None and reconstructed is not None:
+        orig_res = _scan_manifest_findings(orig_text, base, workspace_ui_grants=ws_ui_grants)
+        new_res = _scan_manifest_findings(reconstructed, base, workspace_ui_grants=ws_ui_grants)
+        for key, decision in new_res["findings"].items():
+            if key not in orig_res["findings"]:
+                return decision
+        if (
+            base == "package.blood"
+            and new_res["package_has_toolchain"]
+            and not orig_res["package_has_toolchain"]
+            and _check_is_member_ws()
+        ):
             return {
                 "decision": "ask",
                 "reason": (
@@ -2472,8 +2999,73 @@ def check_manifest_edit(tool_name: str, args: dict, payload: dict) -> dict:
                     "and rejected by Blood. Hoist `toolchain:` to `workspace.blood` or confirm."
                 ),
             }
-        # 3. Full write or reconstructed edit of a workspace member `package.blood` omitting depth-1 `caps:`
-        if check_missing_caps and base == "package.blood" and saw_package and package_missing_caps and _check_is_member_ws():
+        if base == "package.blood" and new_res["packages"]:
+            for orig_pkg, new_pkg in zip(orig_res["packages"], new_res["packages"]):
+                if orig_pkg["has_caps"] and not new_pkg["has_caps"]:
+                    return {
+                        "decision": "ask",
+                        "reason": (
+                            "Editing `package.blood` removes the explicit `caps:` field, which "
+                            "grants ALL host capabilities by default. Confirm this change?"
+                        ),
+                    }
+                if orig_pkg["has_caps"] and new_pkg["has_caps"]:
+                    added_caps = sorted(new_pkg["caps_vals"] - orig_pkg["caps_vals"])
+                    if added_caps:
+                        return {
+                            "decision": "ask",
+                            "reason": (
+                                f"Editing `{base}` broadens `caps:` by adding {', '.join(added_caps)}. "
+                                "Confirm granting these host capabilities?"
+                            ),
+                        }
+                added_tcaps = sorted(new_pkg["test_caps_vals"] - orig_pkg["test_caps_vals"])
+                if added_tcaps:
+                    return {
+                        "decision": "ask",
+                        "reason": (
+                            f"Editing `{base}` broadens `test_caps:` by adding {', '.join(added_tcaps)}. "
+                            "Confirm granting these test capabilities?"
+                        ),
+                    }
+            if len(new_res["packages"]) > len(orig_res["packages"]):
+                added_pkgs = new_res["packages"][len(orig_res["packages"]):]
+                if any(not pkg["has_caps"] for pkg in added_pkgs) and _check_is_member_ws():
+                    return {
+                        "decision": "ask",
+                        "reason": (
+                            "Editing workspace member `package.blood` adds a `Package` block without an "
+                            "explicit `caps:` field, which grants ALL host capabilities by default. "
+                            "Add `caps: []` (or minimal explicit caps) or confirm."
+                        ),
+                    }
+                for pkg in added_pkgs:
+                    if pkg["test_caps_vals"]:
+                        added_tcaps = sorted(pkg["test_caps_vals"])
+                        return {
+                            "decision": "ask",
+                            "reason": (
+                                f"Editing `{base}` adds a `Package` block with `test_caps:` granting "
+                                f"{', '.join(added_tcaps)}. Confirm granting these test capabilities?"
+                            ),
+                        }
+        return {}
+
+    for snip in snippets:
+        res = _scan_manifest_findings(snip, base, workspace_ui_grants=ws_ui_grants)
+        first_decision = next(iter(res["findings"].values()), None)
+        if first_decision is not None:
+            return first_decision
+        if base == "package.blood" and res["package_has_toolchain"] and _check_is_member_ws():
+            return {
+                "decision": "ask",
+                "reason": (
+                    "Workspace member `package.blood` declares `toolchain:`, which is root-only "
+                    "and rejected by Blood. Hoist `toolchain:` to `workspace.blood` or confirm."
+                ),
+            }
+        # 3. Full write of a workspace member `package.blood` omitting depth-1 `caps:`
+        if is_full_write and base == "package.blood" and res["saw_package"] and res["package_missing_caps"] and _check_is_member_ws():
             return {
                 "decision": "ask",
                 "reason": (
@@ -2499,16 +3091,23 @@ def evaluate(payload: dict) -> dict:
         cmd = args.get("CommandLine")
         if not isinstance(cmd, str):
             return {}
-        if "blood" not in cmd.lower() and not _has_obfuscation_chars(cmd):
+        cmd_low = cmd.lower()
+        if len(cmd) > 10240:
+            if not _has_blood_subseq(cmd_low):
+                return {}
+        elif "blood" not in cmd_low and not _has_obfuscation_chars(cmd):
             return {}
         cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
         return check_run_command(cmd, _preserve_bs=(os.name == "nt"), _cwd=cwd)
 
     if name == "search_web":
         query = args.get("query")
-        if not isinstance(query, str) or not _has_search_cue(query):
+        domain = args.get("domain")
+        q_str = query if isinstance(query, str) else ""
+        d_str = domain if isinstance(domain, str) else ""
+        if not _has_search_cue(q_str, d_str):
             return {}
-        return check_search_web(query, payload)
+        return check_search_web(q_str, payload)
 
     if name in ("write_file", "edit_file"):
         return check_manifest_edit(name, args, payload)

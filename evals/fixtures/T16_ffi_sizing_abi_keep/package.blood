@@ -1,0 +1,8 @@
+Package {
+    name: "t16_ffi_sizing_abi_keep"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_format_prefix", "blood_sink_digest", "c_sink_begin", "c_sink_finish"]
+        common: Link { c_sources: ["native_sink.c"] }
+    } }
+}

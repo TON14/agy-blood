@@ -1,0 +1,95 @@
+namespace t15_contracts_refinement_soa
+
+priv fn make_long_label() -> str {
+    let s = std.bytes.Bytes.with_capacity(320u64)
+    for i in 0u64..320u64 {
+        s.push_byte((97u64 + (i % 26u64)).to_u8())
+    }
+    s.to_str() catch {
+        std.Malformed { .. } => "fallback",
+    }
+}
+
+pub test "oracle t15 refined pct bounds" {
+    assert parse_pct(0u64) is .Some(_)
+    assert parse_pct(100u64) is .Some(_)
+    assert parse_pct(101u64) is .None
+    assert parse_pct(std.u64.MAX) is .None
+    let .Some(p0) = Pct.check(0u64) else { assert false }
+    let .Some(p1) = Pct.check(1u64) else { assert false }
+    let .Some(p50) = Pct.check(50u64) else { assert false }
+    let .Some(p99) = Pct.check(99u64) else { assert false }
+    let .Some(p100) = Pct.check(100u64) else { assert false }
+    assert weighted_score(0u64, p100) == 0u64
+    assert weighted_score(200u64, p0) == 0u64
+    assert weighted_score(200u64, p50) == 100u64
+    assert weighted_score(1u64, p99) == 0u64
+    assert weighted_score(99u64, p100) == 99u64
+    assert weighted_score(1_000_000u64, p1) == 10_000u64
+    assert weighted_score(1_000_000u64, p100) == 1_000_000u64
+    let raws: [u64; 5] = [0u64, 1u64, 99u64, 100u64, 1_000_000u64]
+    let pcts: [Pct; 5] = [p0, p1, p50, p99, p100]
+    for ri in 0u64..5u64 {
+        let rv = raws[ri]
+        for pi in 0u64..5u64 {
+            assert weighted_score(rv, pcts[pi]) <= rv
+        }
+    }
+}
+
+pub test "oracle t15 soa total weighted" {
+    let .Some(p25) = Pct.check(25u64) else { assert false }
+    let .Some(p80) = Pct.check(80u64) else { assert false }
+    let tbl = ScoreRow.SoA.new()
+    tbl.push(ScoreRow { label: "alpha", raw: 400u64, weight: p25 })
+    tbl.push(ScoreRow { label: "beta", raw: 500u64, weight: p80 })
+    assert tbl.len() == 2u64
+    assert total_weighted(tbl) == 500u64
+    assert label_at_view(tbl, 2u64) is .None
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_long_view_bytes(tbl: ScoreRow.SoA, idx: u64) -> bool {
+    match label_at_view(tbl, idx) {
+        .Some(v) => {
+            if v.len() != 320u64 {
+                return false
+            }
+            let bytes: [u8] = v
+            for i in 0u64..320u64 {
+                if bytes[i] != (97u64 + (i % 26u64)).to_u8() {
+                    return false
+                }
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_long_into(tbl: ScoreRow.SoA, idx: u64, mut dst: [u8]) -> u64 {
+    match label_bytes_into(tbl, idx, mut dst) {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}
+
+pub test "oracle t15 zero alloc view and copy_bytes" {
+    let .Some(p50) = Pct.check(50u64) else { assert false }
+    let tbl = ScoreRow.SoA.new()
+    let long_lbl = make_long_label()
+    tbl.push(ScoreRow { label: long_lbl, raw: 100u64, weight: p50 })
+    assert verify_long_view_bytes(tbl, 0u64)
+    let dst_short: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    assert copy_long_into(tbl, 0u64, mut dst_short) == 16u64
+    assert dst_short[0] == 97u8
+    assert dst_short[15] == 112u8
+    let dst_full: Vec<u8> = Vec.filled<u8>(400u64, 0u8)
+    assert copy_long_into(tbl, 0u64, mut dst_full) == 320u64
+    assert dst_full[0] == 97u8
+    assert dst_full[319] == (97u64 + (319u64 % 26u64)).to_u8()
+    let dst_empty: Vec<u8> = []
+    assert copy_long_into(tbl, 0u64, mut dst_empty) == 0u64
+    assert label_bytes_into(tbl, 5u64, mut dst_short) is .None
+}

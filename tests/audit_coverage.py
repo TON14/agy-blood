@@ -36,10 +36,27 @@ Axes:
                         and live flag (incl. pkg subcommand-only flags,
                         \-continued fenced blocks, and Windows paths); fails
                         loudly on 0 parsed commands.
- 11. sig_accuracy:      Every concrete `std.<mod>.*` symbol cited in backticks
-                        across skills/**/*.md exists in live share/skill/std.sig
-                        (declarations, struct fields, enum variants, or module
-                        prefixes).
+ 11. sig_accuracy:      Every concrete backticked `std.*`, `pkg.*`, `cli.*`,
+                        `bind.*`, `abi.*`, and declared `pkg.sig` prefix symbol
+                        cited across rules/AGENTS.md, skills/**/*.md, and
+                        agents/blood-reviewer.md exists in live std.sig or
+                        pkg.sig (with recursive brace expansion and generic
+                        stripping; skips intentional wildcards & rename LHS).
+ 12. linear_handles:    Every `linear` type definition in live std.sig and
+                        pkg.sig appears in agents/blood-reviewer.md.
+ 13. pkg_coverage:      Every declared top-level package prefix in live pkg.sig
+                        appears in skills/**/*.md.
+ 14. blood_dev_coverage: When `blood-dev` is installed, all subcommands appear
+                        in skills/ and every cited `blood-dev <cmd> ... --flag`
+                        exists in live `blood-dev <cmd> --help`.
+ 15. lsp_parity:        `--lsp` actions in rules/AGENTS.md and
+                        hooks/blood_session.py match blood_probe.py choices and
+                        live `blood lsp` `initialize` capabilities.
+ 16. doc_hygiene:       No literal Markdown escapes inside backticks (allowing
+                        Windows paths), no `assert ..., "msg"` in Blood
+                        examples, version parity across plugin.json/README.md/
+                        test_plugin.py, evals/tasks.json toolchain & README
+                        task-count parity.
 
 The authoring coverage corpus intentionally excludes agents/blood-reviewer.md
 (only rules/ + skills/**/SKILL.md + skills/**/references/*.md).
@@ -171,28 +188,57 @@ ORACLE_DECL_RE = re.compile(
 )
 ORACLE_FULL_DECL_RE = re.compile(
     r"^(?:pub\s+)?(?:(?:shareable|linear)\s+)*(fn|struct|enum|trait|const|type|layer|bundle|service|extern\s+service)\s+"
-    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+    r"([A-Za-z_][A-Za-z0-9_#]*(?:\.[A-Za-z_][A-Za-z0-9_#]*)*)"
+)
+ORACLE_LINEAR_DECL_RE = re.compile(
+    r"^(?:pub\s+)?(?:shareable\s+)*linear\s+(?:struct|enum|type)\s+"
+    r"([A-Za-z_][A-Za-z0-9_#]*(?:\.[A-Za-z_][A-Za-z0-9_#]*)*)"
 )
 ORACLE_TOK_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)")
 FENCE_RE = re.compile(r"```([^\n`]*)\n([\s\S]*?)```")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-SIG_ACCURACY_MODS = (
-    "sys",
-    "perf",
-    "bytes",
-    "tasks",
-    "sync",
-    "sim",
-    "log",
-    "os",
-    "text",
-    "path",
-    "json",
-    "mem",
+SIG_NON_SYMBOL_EXTS = (
+    ".blood",
+    ".md",
+    ".txt",
+    ".json",
+    ".jsonc",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".sig",
+    ".wasm",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".h",
+    ".py",
+    ".sh",
+    ".ps1",
+    ".o",
+    ".a",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".exe",
+    ".profdata",
+    ".tsv",
+    ".csv",
+    ".log",
+    ".lock",
+    ".svg",
+    ".png",
 )
-SIG_REF_RE = re.compile(
-    r"\bstd\.(?:" + "|".join(SIG_ACCURACY_MODS) + r")(?:\.[A-Za-z_][A-Za-z0-9_]*)+"
-)
+LSP_CAPABILITY_BY_ACTION: dict[str, str] = {
+    "hover": "hoverProvider",
+    "def": "definitionProvider",
+    "doc-symbols": "documentSymbolProvider",
+    "ws-symbols": "workspaceSymbolProvider",
+    "folding": "foldingRangeProvider",
+}
+LSP_META_ACTIONS = frozenset({"diagnostics", "capabilities"})
+BACKTICK_MD_ESCAPE_RE = re.compile(r"\\([|*_`\[\]])")
+BLOOD_ASSERT_MSG_RE = re.compile(r"\bassert(?:_eq|_ne)?\s+[^;\n{}]+,\s*\"")
 EXPLAIN_EXTRA_CODES = (
     "redundant_self_copy",
     "needless_clone",
@@ -290,8 +336,47 @@ def _split_top_level_commas(inner: str) -> list[str]:
     return items
 
 
+def _strip_balanced_generics(expr: str) -> str:
+    """Strip balanced `<...>` generic parameter lists without losing outer text."""
+    out: list[str] = []
+    depth = 0
+    for ch in expr:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _expand_sig_braces(expr: str) -> list[str]:
+    """Recursively expand `Mod.{a,b.{c,d}}` and `prefix_{a,b}` brace groups."""
+    i = expr.find("{")
+    if i == -1:
+        return [expr]
+    depth = 0
+    for j in range(i, len(expr)):
+        ch = expr[j]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                prefix, inner, suffix = expr[:i], expr[i + 1 : j], expr[j + 1 :]
+                if not prefix.endswith((".", "_")):
+                    return [prefix, *_expand_sig_braces(inner), *_expand_sig_braces(suffix)]
+                out: list[str] = []
+                for item in _split_top_level_commas(inner):
+                    it = item.strip()
+                    if it:
+                        out.extend(_expand_sig_braces(prefix + it + suffix))
+                return out or [prefix]
+    return [expr]
+
+
 def extract_std_sig_symbols_from_text(text: str) -> set[str]:
-    """Extract declared std symbols, struct fields, enum variants, and namespace prefixes."""
+    """Extract declared symbols, struct fields, enum variants, and namespace prefixes."""
     syms: set[str] = set()
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -301,10 +386,12 @@ def extract_std_sig_symbols_from_text(text: str) -> set[str]:
         if not dm:
             continue
         kind, sym = dm.group(1), dm.group(2)
-        syms.add(sym)
-        parts = sym.split(".")
-        for i in range(1, len(parts)):
-            syms.add(".".join(parts[:i]))
+        variants = {sym, sym.replace("r#", "")}
+        for v in variants:
+            syms.add(v)
+            parts = v.split(".")
+            for i in range(1, len(parts)):
+                syms.add(".".join(parts[:i]))
         if kind in ("struct", "enum"):
             bstart = line.find("{")
             bend = line.rfind("}")
@@ -315,17 +402,58 @@ def extract_std_sig_symbols_from_text(text: str) -> set[str]:
                         if kind == "struct":
                             fm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:", item)
                             if fm:
-                                syms.add(f"{sym}.{fm.group(1)}")
+                                for v in variants:
+                                    syms.add(f"{v}.{fm.group(1)}")
                         else:
                             for seg in re.findall(r"([A-Z][A-Za-z0-9_]*)\s*(?:\{[^}]*\}|\([^)]*\))?", item):
-                                syms.add(f"{sym}.{seg}")
+                                for v in variants:
+                                    syms.add(f"{v}.{seg}")
     return syms
+
+
+def extract_linear_types_from_text(text: str) -> list[str]:
+    """Extract all `linear` struct/enum/type definitions from a .sig file."""
+    found: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        lm = ORACLE_LINEAR_DECL_RE.match(line)
+        if lm:
+            found.add(lm.group(1).replace("r#", ""))
+    return sorted(found)
+
+
+def extract_declared_prefixes_from_text(text: str) -> list[str]:
+    """Extract declared top-level module/package prefixes (ignoring impl-only tokens)."""
+    found: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        dm = ORACLE_FULL_DECL_RE.match(line)
+        if dm:
+            sym = dm.group(2).replace("r#", "")
+            found.add(sym.split(".", 1)[0])
+    return sorted(found)
 
 
 def extract_std_sig_symbols(sig_path: Path | None) -> set[str]:
     if sig_path is None or not sig_path.is_file():
         return set()
     return extract_std_sig_symbols_from_text(sig_path.read_text(encoding="utf-8", errors="replace"))
+
+
+def extract_linear_types(sig_path: Path | None) -> list[str]:
+    if sig_path is None or not sig_path.is_file():
+        return []
+    return extract_linear_types_from_text(sig_path.read_text(encoding="utf-8", errors="replace"))
+
+
+def extract_declared_prefixes(sig_path: Path | None) -> list[str]:
+    if sig_path is None or not sig_path.is_file():
+        return []
+    return extract_declared_prefixes_from_text(sig_path.read_text(encoding="utf-8", errors="replace"))
 
 
 def run_cmd(
@@ -479,8 +607,11 @@ def _extract_flags_from_help(help_text: str) -> tuple[list[str], set[str], set[s
 
 def _collect_line_flags(line: str, all_flags: set[str], value_flags: set[str]) -> None:
     all_flags.update(re.findall(r"--[a-z][a-z0-9-]*", line))
-    # Match --flag=VAL and [--flag VAL] / --flag VAL (excluding lowercase prose words after standalone flags)
-    for m in re.finditer(r"(--[a-z][a-z0-9-]*)(?:=([A-Za-z0-9_|<>.]+)|\s+([A-Z][A-Z0-9_|<>.]*))", line):
+    # Match --flag=VAL, [--flag VAL], and lowercase enum choices like --engine vm|native
+    for m in re.finditer(
+        r"(--[a-z][a-z0-9-]*)(?:=([A-Za-z0-9_|<>.]+)|\s+([A-Z][A-Z0-9_|<>.]*|[a-z0-9_]+(?:\|[a-z0-9_]+)+))",
+        line,
+    ):
         value_flags.add(m.group(1))
     # Match short value flags in usage syntax such as [-k TEXT] or [-o OUT]
     for m in re.finditer(r"(?<![A-Za-z0-9-])(-[a-zA-Z])\s+([A-Z][A-Z0-9_|]*)", line):
@@ -577,27 +708,59 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
 
     std_sig = (share_dir / "skill" / "std.sig") if share_dir else None
     pkg_sig = (share_dir / "skill" / "pkg.sig") if share_dir else None
+    std_sig_file = std_sig if (std_sig and std_sig.is_file()) else None
+    pkg_sig_file = pkg_sig if (pkg_sig and pkg_sig.is_file()) else None
 
     extra_env_chunks = [help_all, *verb_helps.values(), *guide_texts.values()]
     blood_dev_bin = _locate_blood_dev_independent(blood_bin)
+    blood_dev_cmds: list[str] = []
+    blood_dev_flags_by_cmd: dict[str, set[str]] = {}
+    blood_dev_ci_flags: dict[str, set[str]] = {}
     if blood_dev_bin is not None:
         for flag in ("--help", "--help-all"):
             drc, dout, derr = run_cmd([str(blood_dev_bin), flag])
             if drc == 0 and (dout or derr):
                 extra_env_chunks.append(dout + "\n" + derr)
+                if flag == "--help":
+                    blood_dev_cmds = re.findall(r"^\s{2}([a-z][a-z0-9-]*)\s{2,}", dout, re.M)
+        for cmd in blood_dev_cmds:
+            crc, cout, cerr = run_cmd([str(blood_dev_bin), cmd, "--help"])
+            if crc == 0:
+                blood_dev_flags_by_cmd[cmd] = set(re.findall(r"--[a-z][a-z0-9-]*", cout + "\n" + cerr))
+        if "ci" in blood_dev_cmds:
+            for ci_sub in ("pkg-tests", "clean-room", "api-diff", "ratchet-diff"):
+                src, sout, serr = run_cmd([str(blood_dev_bin), "ci", ci_sub, "--help"])
+                if src == 0:
+                    blood_dev_ci_flags[ci_sub] = set(re.findall(r"--[a-z][a-z0-9-]*", sout + "\n" + serr))
     if share_dir is not None and (share_dir / "skill").is_dir():
         for md in sorted((share_dir / "skill").rglob("*.md")):
             extra_env_chunks.append(md.read_text(encoding="utf-8", errors="replace"))
     live_env_vars = sorted(set(re.findall(r"\bBLOOD_[A-Z0-9_]+\b", "\n".join(extra_env_chunks))))
+
+    std_sig_syms = extract_std_sig_symbols(std_sig_file)
+    pkg_sig_syms = extract_std_sig_symbols(pkg_sig_file)
+    all_sig_syms = std_sig_syms | pkg_sig_syms
+    linear_types = sorted(set(extract_linear_types(std_sig_file)) | set(extract_linear_types(pkg_sig_file)))
+    pkg_decl_prefixes = extract_declared_prefixes(pkg_sig_file)
+    std_decl_prefixes = extract_declared_prefixes(std_sig_file)
 
     return {
         "version": version,
         "share_dir": share_dir,
         "share_skill_version": share_ver,
         "share_version_skew": share_skew,
-        "std_sig": std_sig if (std_sig and std_sig.is_file()) else None,
-        "pkg_sig": pkg_sig if (pkg_sig and pkg_sig.is_file()) else None,
-        "std_sig_symbols": extract_std_sig_symbols(std_sig if (std_sig and std_sig.is_file()) else None),
+        "std_sig": std_sig_file,
+        "pkg_sig": pkg_sig_file,
+        "std_sig_symbols": std_sig_syms,
+        "pkg_sig_symbols": pkg_sig_syms,
+        "all_sig_symbols": all_sig_syms,
+        "linear_types": linear_types,
+        "std_decl_prefixes": std_decl_prefixes,
+        "pkg_decl_prefixes": pkg_decl_prefixes,
+        "blood_dev_bin": blood_dev_bin,
+        "blood_dev_cmds": blood_dev_cmds,
+        "blood_dev_flags_by_cmd": blood_dev_flags_by_cmd,
+        "blood_dev_ci_flags": blood_dev_ci_flags,
         "valid_probe_flags": extract_probe_flags_from_help(),
         "verbs": verbs,
         "flags_by_verb": flags_by_verb,
@@ -609,15 +772,9 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
         "pkg_cats": pkg_cats,
         "rewrite_passes": rewrite_passes,
         "live_env_vars": live_env_vars,
-        "std_namespaces": oracle_parse_sig_namespaces(std_sig if (std_sig and std_sig.is_file()) else None),
-        "pkg_namespaces": oracle_parse_sig_namespaces(
-            pkg_sig if (pkg_sig and pkg_sig.is_file()) else None,
-            top_level_only=True,
-        ),
-        "pkg_namespaces_full": oracle_parse_sig_namespaces(
-            pkg_sig if (pkg_sig and pkg_sig.is_file()) else None,
-            top_level_only=False,
-        ),
+        "std_namespaces": oracle_parse_sig_namespaces(std_sig_file),
+        "pkg_namespaces": oracle_parse_sig_namespaces(pkg_sig_file, top_level_only=True),
+        "pkg_namespaces_full": oracle_parse_sig_namespaces(pkg_sig_file, top_level_only=False),
     }
 
 
@@ -665,6 +822,28 @@ def skill_corpus_files() -> list[tuple[str, str]]:
         (f.relative_to(ROOT).as_posix(), f.read_text(encoding="utf-8", errors="replace"))
         for f in sorted(skills_dir.rglob("*.md"))
     ]
+
+
+def sig_accuracy_corpus_files() -> list[tuple[str, str]]:
+    """rules/AGENTS.md, skills/**/*.md, and agents/blood-reviewer.md."""
+    items: list[tuple[str, str]] = []
+    rules = ROOT / "rules" / "AGENTS.md"
+    if rules.is_file():
+        items.append((rules.relative_to(ROOT).as_posix(), rules.read_text(encoding="utf-8", errors="replace")))
+    items.extend(skill_corpus_files())
+    reviewer = ROOT / "agents" / "blood-reviewer.md"
+    if reviewer.is_file():
+        items.append((reviewer.relative_to(ROOT).as_posix(), reviewer.read_text(encoding="utf-8", errors="replace")))
+    return items
+
+
+def doc_hygiene_files() -> list[tuple[str, str]]:
+    """rules/, skills/, agents/, and README.md."""
+    items = sig_accuracy_corpus_files()
+    readme = ROOT / "README.md"
+    if readme.is_file():
+        items.append(("README.md", readme.read_text(encoding="utf-8", errors="replace")))
+    return items
 
 
 def score_regex(axis_name: str, corpus: str, items: list[tuple[str, str]]) -> dict:
@@ -769,6 +948,26 @@ def check_guard_parity(snap: dict) -> dict:
         )
     )
 
+    # blood_guard intentionally omits --trace from TEST_VALUE_FLAGS because
+    # live `blood test -h` documents --trace as a switch (not --trace=VAL).
+    test_val = snap["value_flags_by_verb"].get("test", set())
+    test_globals = snap["global_flags_by_verb"].get("test", set())
+    expected_test = (test_val - {"--trace"}) | (expected_globals & test_globals)
+    actual_test = set(blood_guard.TEST_VALUE_FLAGS)
+    test_missing = sorted(expected_test - actual_test)
+    test_unexpected = sorted(actual_test - (expected_test | expected_globals))
+    checks.append(
+        (
+            "guard.TEST_VALUE_FLAGS",
+            "--trace" in test_val
+            and "--trace" not in actual_test
+            and not test_missing
+            and not test_unexpected,
+            f"guard.TEST_VALUE_FLAGS mismatch: extra={test_unexpected} missing={test_missing} "
+            f"trace_in_live={'--trace' in test_val} trace_in_set={'--trace' in actual_test}",
+        )
+    )
+
     # blood_guard intentionally omits --pass from REWRITE_VALUE_FLAGS so its
     # dedicated --pass branch intercepts flip-visibility before falling through.
     rw_val = snap["value_flags_by_verb"].get("rewrite", set())
@@ -793,6 +992,26 @@ def check_guard_parity(snap: dict) -> dict:
             f"guard.REWRITE_VALUE_FLAGS mismatch: extra={rw_unexpected} missing={rw_missing} "
             f"pass_in_live={'--pass' in rw_val} pass_in_set={'--pass' in actual_rw} "
             f"pass_skip_ok={pass_skip_ok} pass_after_ok={pass_after_ok}",
+        )
+    )
+
+    # blood_guard intentionally omits --trace from TEST_VALUE_FLAGS because
+    # live `blood test -h` documents --trace as a switch (not --trace=VAL).
+    test_val = snap["value_flags_by_verb"].get("test", set())
+    test_globals = snap["global_flags_by_verb"].get("test", set())
+    expected_test = (test_val - {"--trace"}) | (expected_globals & test_globals)
+    actual_test = set(blood_guard.TEST_VALUE_FLAGS)
+    test_missing = sorted(expected_test - actual_test)
+    test_unexpected = sorted(actual_test - (expected_test | expected_globals))
+    checks.append(
+        (
+            "guard.TEST_VALUE_FLAGS",
+            "--trace" in test_val
+            and "--trace" not in actual_test
+            and not test_missing
+            and not test_unexpected,
+            f"guard.TEST_VALUE_FLAGS mismatch: extra={test_unexpected} missing={test_missing} "
+            f"trace_in_live={'--trace' in test_val} trace_in_set={'--trace' in actual_test}",
         )
     )
 
@@ -1679,33 +1898,65 @@ def check_probe_ghost_flags(corpus: str, valid_probe_flags: set[str]) -> tuple[i
     return parsed, ghosts
 
 
-def check_sig_accuracy(skill_files: list[tuple[str, str]], sig_symbols: set[str]) -> dict:
-    """Confirm concrete backticked `std.<mod>.*` references in skills/**/*.md exist in std.sig."""
+def _is_rename_lhs(text: str, span_end: int) -> bool:
+    """Return True when a backticked symbol is the old LHS of an `old → new` or `removed` note."""
+    after = text[span_end : span_end + 120]
+    # Direct arrow or `removed` marker.
+    if re.match(r"^(?:\s*\([^)\n]{0,40}\))?\s*(?:→|->|\bremoved\b)", after):
+        return True
+    # Grouped LHS such as `` `vt.{...}` & `ui.terminal.X` → `ui.tokens.*` ``.
+    if re.match(r"^\s*(?:&|and|,)\s*`[^`\n]+`\s*(?:→|->|\bremoved\b)", after):
+        return True
+    return False
+
+
+def check_sig_accuracy(
+    doc_files: list[tuple[str, str]],
+    sig_symbols: set[str],
+    *,
+    roots: set[str] | None = None,
+) -> dict:
+    """Confirm concrete backticked std/pkg/cli/bind/abi/pkg-prefix symbols exist in live .sig files."""
     if not sig_symbols:
-        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: empty std.sig symbol set"]}
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: empty sig symbol set"]}
+
+    known_roots = set(roots) if roots else {s.split(".", 1)[0] for s in sig_symbols}
+    known_roots.add("pkg")
+    ref_re = re.compile(
+        r"(?<![A-Za-z0-9_/.])((?:"
+        + "|".join(sorted((re.escape(r) for r in known_roots if r), key=len, reverse=True))
+        + r")(?:\.(?:r#)?[A-Za-z_][A-Za-z0-9_]*)+)"
+    )
 
     seen_refs: dict[str, str] = {}
-    for rel, text in skill_files:
+    for rel, text in doc_files:
         for bm in INLINE_CODE_RE.finditer(text):
             span = bm.group(1)
-            prefix_ctx = text[max(0, bm.start() - 12) : bm.start()].lower()
+            prefix_ctx = text[max(0, bm.start() - 16) : bm.start()].lower()
             if re.search(r"\b(?:no|not|removed|never|avoid)\s+$", prefix_ctx):
                 continue
-            for rm in SIG_REF_RE.finditer(span):
-                sym = rm.group(0)
-                after = span[rm.end() : rm.end() + 2]
-                if after.startswith((".*", ".{", "<")):
-                    continue
-                before = span[max(0, rm.start() - 4) : rm.start()].lower()
-                if re.search(r"(?:no|not)\s+$", before):
-                    continue
-                parts = sym.split(".")
-                if any(p.lower() in ("foo", "bar", "baz") for p in parts):
-                    continue
-                seen_refs.setdefault(sym, rel)
+            if _is_rename_lhs(text, bm.end()):
+                continue
+            cleaned = _strip_balanced_generics(span)
+            for piece in _expand_sig_braces(cleaned):
+                for rm in ref_re.finditer(piece):
+                    sym = rm.group(1)
+                    after = piece[rm.end() : rm.end() + 2]
+                    if after.startswith((".*", ".{", "/*")):
+                        continue
+                    if sym.lower().endswith(SIG_NON_SYMBOL_EXTS):
+                        continue
+                    before = piece[max(0, rm.start() - 8) : rm.start()].lower()
+                    if re.search(r"(?:no|not|//)\s*$", before):
+                        continue
+                    norm_sym = sym.replace("r#", "")
+                    parts = norm_sym.split(".")
+                    if any(p.lower() in ("foo", "bar", "baz") for p in parts):
+                        continue
+                    seen_refs.setdefault(norm_sym, rel)
 
     if not seen_refs:
-        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: parsed 0 concrete std.* refs"]}
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["sig_accuracy: parsed 0 concrete sig refs"]}
 
     missing = [f"{sym} ({rel})" for sym, rel in sorted(seen_refs.items()) if sym not in sig_symbols]
     found = len(seen_refs) - len(missing)
@@ -1714,6 +1965,281 @@ def check_sig_accuracy(skill_files: list[tuple[str, str]], sig_symbols: set[str]
         "total": len(seen_refs),
         "pct": round((found / len(seen_refs)) * 100.0, 1),
         "missing": missing,
+    }
+
+
+def check_linear_handles(linear_types: list[str], reviewer_text: str | None = None) -> dict:
+    """Assert 100% of live `linear` types from std.sig + pkg.sig appear in agents/blood-reviewer.md."""
+    if not linear_types:
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["linear_handles: parsed 0 linear types"]}
+    if reviewer_text is None:
+        rev_path = ROOT / "agents" / "blood-reviewer.md"
+        reviewer_text = rev_path.read_text(encoding="utf-8", errors="replace") if rev_path.is_file() else ""
+    covered: set[str] = set()
+    for bm in INLINE_CODE_RE.finditer(reviewer_text):
+        for piece in _expand_sig_braces(_strip_balanced_generics(bm.group(1))):
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", piece):
+                covered.add(tok)
+    missing = [sym for sym in linear_types if sym not in covered]
+    found = len(linear_types) - len(missing)
+    return {
+        "found": found,
+        "total": len(linear_types),
+        "pct": round((found / len(linear_types)) * 100.0, 1),
+        "missing": missing,
+    }
+
+
+def check_pkg_coverage(pkg_prefixes: list[str], skills_text: str) -> dict:
+    """Verify every declared top-level prefix from live pkg.sig appears in skills/."""
+    if not pkg_prefixes:
+        return {"found": 0, "total": 0, "pct": 0.0, "missing": ["pkg_coverage: parsed 0 declared pkg prefixes"]}
+    missing = [
+        p
+        for p in pkg_prefixes
+        if not re.search(rf"(?:`{re.escape(p)}`|`{re.escape(p)}[./]|\bpkg/{re.escape(p)}\b)", skills_text)
+    ]
+    found = len(pkg_prefixes) - len(missing)
+    return {
+        "found": found,
+        "total": len(pkg_prefixes),
+        "pct": round((found / len(pkg_prefixes)) * 100.0, 1),
+        "missing": missing,
+    }
+
+
+def check_blood_dev_coverage(
+    blood_dev_cmds: list[str],
+    flags_by_cmd: dict[str, set[str]],
+    ci_flags_by_sub: dict[str, set[str]],
+    skills_text: str,
+    doc_files: list[tuple[str, str]],
+) -> dict:
+    """Verify all blood-dev subcommands appear in skills/ and no cited blood-dev flag is a ghost."""
+    if not blood_dev_cmds:
+        return {"found": 1, "total": 1, "pct": 100.0, "missing": [], "skipped": True}
+
+    checks: list[tuple[str, bool, str]] = []
+    missing_cmds = [c for c in blood_dev_cmds if not re.search(rf"`{re.escape(c)}(?:\s|`)", skills_text)]
+    checks.append(("blood_dev.all_subcmds", not missing_cmds, f"blood-dev subcommands missing in skills/: {missing_cmds}"))
+
+    ghosts: list[str] = []
+    parsed_refs = 0
+
+    def _check_flags(cmd_name: str, valid_flags: set[str], text_blob: str, rel: str) -> None:
+        nonlocal parsed_refs
+        for fl in re.findall(r"(?<![A-Za-z0-9_])(--[a-z][a-z0-9-]*)", text_blob):
+            parsed_refs += 1
+            if fl not in valid_flags:
+                tag = f"{rel}:{cmd_name}:{fl}"
+                if tag not in ghosts:
+                    ghosts.append(tag)
+
+    cmd_set = set(blood_dev_cmds)
+    for rel, text in doc_files:
+        # 1. Explicit `blood-dev ...` commands in backticks.
+        for bm in INLINE_CODE_RE.finditer(text):
+            span = bm.group(1).strip()
+            if not span.startswith("blood-dev "):
+                continue
+            toks = _safe_split_shell(span)
+            if len(toks) < 2:
+                continue
+            sub = toks[1]
+            if sub in ("--help", "-h", "--version", "-V"):
+                parsed_refs += 1
+                continue
+            if sub not in cmd_set:
+                ghosts.append(f"{rel}:unknown_cmd:{sub}")
+                continue
+            if sub == "ci" and len(toks) >= 3 and toks[2] in ci_flags_by_sub:
+                valid = ci_flags_by_sub[toks[2]] | flags_by_cmd.get("ci", set())
+                rest = " ".join(toks[3:])
+                _check_flags(f"ci {toks[2]}", valid, rest, rel)
+            else:
+                _check_flags(sub, flags_by_cmd.get(sub, set()), " ".join(toks[2:]), rel)
+
+        # 2. Compact `blood-dev` command catalog lines (e.g. perf.md: `bench-run` (`--list`, ...)).
+        for ln in text.splitlines():
+            if "**`blood-dev` commands:**" not in ln:
+                continue
+            for cm in re.finditer(r"`([a-z][a-z0-9-]*)(\s+[^`]*)?`(?:\s*\(([^)]+)\))?", ln):
+                sub, inline_args, paren = cm.group(1), cm.group(2) or "", cm.group(3) or ""
+                if sub in cmd_set:
+                    if inline_args:
+                        _check_flags(sub, flags_by_cmd.get(sub, set()), inline_args, rel)
+                    if paren:
+                        if sub == "ci":
+                            pm = re.match(r"^\s*`([a-z][a-z0-9-]*)\s+([^`]+)`", paren)
+                            if pm and pm.group(1) in ci_flags_by_sub:
+                                valid = ci_flags_by_sub[pm.group(1)] | flags_by_cmd.get("ci", set())
+                                _check_flags(f"ci {pm.group(1)}", valid, pm.group(2), rel)
+                        else:
+                            _check_flags(sub, flags_by_cmd.get(sub, set()), paren, rel)
+
+    checks.append(("blood_dev.flags_parsed", parsed_refs > 0, "blood_dev_coverage parsed 0 flag references"))
+    checks.append(("blood_dev.no_ghost_flags", not ghosts, f"ghost blood-dev flags: {ghosts}"))
+    missing = [detail for _name, ok, detail in checks if not ok]
+    found = len(checks) - len(missing)
+    return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
+
+
+def _extract_lsp_actions_from_text(text: str) -> set[str]:
+    m = re.search(r"--lsp\s+([a-z|_-]+)", text)
+    if not m:
+        return set()
+    actions: set[str] = set()
+    for tok in m.group(1).split("|"):
+        t = tok.strip()
+        if not t:
+            continue
+        if t.startswith("--"):
+            break
+        actions.add(t)
+    return actions
+
+
+def check_lsp_parity(pkg_ws: Path) -> dict:
+    """Verify --lsp actions in rules/AGENTS.md & blood_session.py match blood_probe.py and live `blood lsp`."""
+    checks: list[tuple[str, bool, str]] = []
+    probe = ROOT / "scripts" / "blood_probe.py"
+    rc_h, help_out, _ = run_cmd([sys.executable, str(probe), "--help"])
+    hm = re.search(r"--lsp\s+\{([^}]+)\}", help_out) if rc_h == 0 else None
+    probe_raw = {tok.strip() for tok in hm.group(1).split(",") if tok.strip()} if hm else set()
+    probe_canon = {("def" if a == "definition" else a) for a in probe_raw}
+    checks.append(("lsp.probe_help_parsed", bool(probe_canon), "failed to parse --lsp choices from blood_probe.py --help"))
+
+    rules_text = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8", errors="replace")
+    sess_text = (ROOT / "hooks" / "blood_session.py").read_text(encoding="utf-8", errors="replace")
+    rules_actions = _extract_lsp_actions_from_text(rules_text)
+    sess_actions = _extract_lsp_actions_from_text(sess_text)
+    checks.append(
+        (
+            "lsp.rules_matches_probe",
+            rules_actions == probe_canon,
+            f"rules/AGENTS.md --lsp mismatch: rules={sorted(rules_actions)} probe={sorted(probe_canon)}",
+        )
+    )
+    checks.append(
+        (
+            "lsp.session_matches_probe",
+            sess_actions == probe_canon,
+            f"hooks/blood_session.py --lsp mismatch: session={sorted(sess_actions)} probe={sorted(probe_canon)}",
+        )
+    )
+
+    rc_c, cap_out, _ = run_cmd([sys.executable, str(probe), "--lsp", "capabilities", "--cwd", str(pkg_ws), "--json"])
+    cap_data = json.loads(cap_out) if (rc_c == 0 and cap_out.strip()) else {}
+    live_caps = cap_data.get("capabilities") if isinstance(cap_data.get("capabilities"), dict) else {}
+    missing_live = [
+        act
+        for act in sorted(probe_canon - LSP_META_ACTIONS)
+        if not live_caps.get(LSP_CAPABILITY_BY_ACTION.get(act, ""))
+    ]
+    checks.append(
+        (
+            "lsp.live_capabilities",
+            rc_c == 0 and cap_data.get("ok") is True and not missing_live,
+            f"live blood lsp missing capabilities for {missing_live} (rc={rc_c}, caps={sorted(live_caps.keys())})",
+        )
+    )
+
+    missing = [detail for _name, ok, detail in checks if not ok]
+    found = len(checks) - len(missing)
+    return {"found": found, "total": len(checks), "pct": round((found / len(checks)) * 100.0, 1), "missing": missing}
+
+
+def _is_windows_path_backslash(span: str, idx: int) -> bool:
+    """Return True if backslash at idx looks like a Windows path separator."""
+    if idx + 1 >= len(span):
+        return False
+    prev_ch = span[idx - 1] if idx > 0 else ""
+    next_ch = span[idx + 1]
+    if re.search(r"[A-Za-z]:\\", span[: idx + 1]) or "%LOCALAPPDATA%\\" in span[: idx + 1]:
+        return True
+    if prev_ch in (".", "%") or prev_ch.isalnum():
+        return next_ch.isalnum() or next_ch in (".", "_")
+    return False
+
+
+def check_doc_hygiene(
+    doc_files: list[tuple[str, str]],
+    live_version: str | None,
+) -> dict:
+    """Check Markdown escapes in backticks, assert syntax, version parity, and evals metadata."""
+    issues: list[str] = []
+    checks_total = 4
+
+    # 1. No literal Markdown escapes inside backticks outside GFM table rows (allow intentional Windows paths).
+    esc_hits: list[str] = []
+    for rel, text in doc_files:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            is_gfm_table_row = line.lstrip().startswith("|")
+            for bm in INLINE_CODE_RE.finditer(line):
+                span = bm.group(1)
+                for em in BACKTICK_MD_ESCAPE_RE.finditer(span):
+                    if _is_windows_path_backslash(span, em.start()):
+                        continue
+                    # GFM tables require `\|` inside table cells (including code spans) to avoid splitting columns.
+                    if is_gfm_table_row and em.group(0) == r"\|":
+                        continue
+                    esc_hits.append(f"{rel}:{lineno}: `{span}`")
+                    break
+    if esc_hits:
+        issues.append(f"markdown escape in backticks ({len(esc_hits)}): {'; '.join(esc_hits[:10])}")
+
+    # 2. No invalid `assert ..., "msg"` syntax in Blood examples/backticks.
+    assert_hits: list[str] = []
+    for rel, text in doc_files:
+        for fm in FENCE_RE.finditer(text):
+            lang = fm.group(1).strip().split(maxsplit=1)[0].lower() if fm.group(1).strip() else ""
+            if lang == "blood":
+                for am in BLOOD_ASSERT_MSG_RE.finditer(fm.group(2)):
+                    assert_hits.append(f"{rel}: {am.group(0).strip()}")
+        rem = FENCE_RE.sub(" ", text)
+        for bm in INLINE_CODE_RE.finditer(rem):
+            span = bm.group(1)
+            if BLOOD_ASSERT_MSG_RE.search(span):
+                assert_hits.append(f"{rel}: `{span}`")
+    if assert_hits:
+        issues.append(f"invalid Blood assert-with-message ({len(assert_hits)}): {'; '.join(assert_hits[:5])}")
+
+    # 3. Version consistency across plugin.json, README.md, and tests/test_plugin.py.
+    plugin_json = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+    ver = str(plugin_json.get("version") or "")
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8", errors="replace")
+    test_text = (ROOT / "tests" / "test_plugin.py").read_text(encoding="utf-8", errors="replace")
+    ver_errs: list[str] = []
+    if not ver:
+        ver_errs.append("plugin.json missing version")
+    else:
+        if not re.search(rf"\bv{re.escape(ver)}\b", readme_text):
+            ver_errs.append(f"README.md missing v{ver}")
+        if f'assertEqual(manifest["version"], "{ver}")' not in test_text:
+            ver_errs.append(f'tests/test_plugin.py missing version assertion "{ver}"')
+    if ver_errs:
+        issues.append("version mismatch: " + ", ".join(ver_errs))
+
+    # 4. evals/tasks.json toolchain matches live blood --version, and README task count matches len(tasks).
+    tasks_path = ROOT / "evals" / "tasks.json"
+    if tasks_path.is_file():
+        tasks_data = json.loads(tasks_path.read_text(encoding="utf-8"))
+        tc = str(tasks_data.get("toolchain") or "")
+        if live_version and tc and tc != live_version:
+            issues.append(f"evals/tasks.json toolchain {tc!r} != live blood {live_version!r}")
+        task_count = len(tasks_data.get("tasks") or [])
+        m_tc = re.search(r"\b(\d+)-task\b", readme_text)
+        if m_tc and int(m_tc.group(1)) != task_count:
+            issues.append(f"README.md says {m_tc.group(1)}-task but evals/tasks.json has {task_count} tasks")
+    else:
+        issues.append("evals/tasks.json missing")
+
+    found = max(0, checks_total - len(issues))
+    return {
+        "found": found,
+        "total": checks_total,
+        "pct": round((found / checks_total) * 100.0, 1),
+        "missing": issues,
     }
 
 
@@ -1869,6 +2395,8 @@ def evaluate(blood_bin: Path) -> dict:
         empty_dir = t / "empty"
         empty_dir.mkdir()
 
+        skills_text = "\n".join(text for _rel, text in skill_corpus_files())
+        all_roots = set(snap["std_decl_prefixes"]) | set(snap["pkg_decl_prefixes"]) | {"pkg"}
         axes = {
             "cli_verbs": score_regex("cli_verbs", author_corpus, verb_items),
             "guide_topics": score_regex("guide_topics", author_corpus, topic_items),
@@ -1889,9 +2417,21 @@ def evaluate(blood_bin: Path) -> dict:
                 valid_probe_flags=snap["valid_probe_flags"],
             ),
             "sig_accuracy": check_sig_accuracy(
-                skill_corpus_files(),
-                snap["std_sig_symbols"],
+                sig_accuracy_corpus_files(),
+                snap["all_sig_symbols"],
+                roots=all_roots,
             ),
+            "linear_handles": check_linear_handles(snap["linear_types"]),
+            "pkg_coverage": check_pkg_coverage(snap["pkg_decl_prefixes"], skills_text),
+            "blood_dev_coverage": check_blood_dev_coverage(
+                snap["blood_dev_cmds"],
+                snap["blood_dev_flags_by_cmd"],
+                snap["blood_dev_ci_flags"],
+                skills_text,
+                doc_hygiene_files(),
+            ),
+            "lsp_parity": check_lsp_parity(pkg_ws),
+            "doc_hygiene": check_doc_hygiene(doc_hygiene_files(), snap["version"]),
         }
 
     macro_pct = round(sum(a["pct"] for a in axes.values()) / len(axes), 1)

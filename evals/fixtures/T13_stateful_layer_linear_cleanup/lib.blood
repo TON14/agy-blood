@@ -1,0 +1,73 @@
+namespace t13_stateful_layer_linear_cleanup
+
+pub linear struct Lease {
+    priv weight: u64
+}
+
+pub fn make_lease(weight: u64) -> Lease {
+    Lease { weight }
+}
+
+pub fn consume_lease(move l: Lease) -> u64 {
+    let Lease { weight } = move l
+    weight
+}
+
+pub linear struct Vault {
+    priv total: u64
+    priv seal: Lease
+}
+
+priv fn vault_record(mut v: Vault, amount: u64) -> u64 {
+    v.total += amount
+    v.total
+}
+
+priv fn add_shared(counter: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    counter.with { a =>
+        let _ = a.fetch_add(n, .SeqCst)
+    }
+}
+
+pub service QuotaLedger {
+    fn record(amount: u64) -> u64;
+    fn enqueue(weight: u64) -> bool;
+    fn drain_one() -> Option<u64>;
+}
+
+// BUG 1: untyped `let` bindings and generic `Channel.new<Lease>` directly in layer step.
+// BUG 2: wrong cleanup calls — `release_mutex` rejects linear `Vault`, `Channel.release`
+// rejects linear `Lease`, and `Sink` is never released on layer exit.
+// BUG 3: `enqueue` drops the returned `Lease` on `.Err(.Full/.Closed)`.
+pub layer QuotaLedger.Scoped(
+    cap: u64,
+    move retired: std.sync.Shared<std.sync.Atomic<u64>>,
+    move finalized: std.sync.Shared<std.sync.Atomic<u64>>,
+): QuotaLedger {
+    let vault = std.sync.Shared.new_mutex(Vault { total: 0u64, seal: make_lease(1u64) })
+    let ch = std.sync.Channel.new<Lease>(cap)
+    let sink = ch.sink()
+    defer std.sync.Channel.release(move ch)
+    defer std.sync.Shared.release_mutex(move vault)
+    fn record(amount: u64) -> u64 {
+        std.sync.Shared.with_mutex(vault) { mut v =>
+            vault_record(mut v, amount)
+        }
+    }
+    fn enqueue(weight: u64) -> bool {
+        let s = std.sync.Sink.share(sink)
+        let ok = s.try_send(make_lease(weight)) is .Ok(())
+        std.sync.Sink.release(move s)
+        ok
+    }
+    fn drain_one() -> Option<u64> {
+        match ch.try_recv() {
+            .Ok(item) => {
+                let w = consume_lease(move item)
+                add_shared(retired, w)
+                .Some(w)
+            },
+            .Err(_) => .None,
+        }
+    }
+}

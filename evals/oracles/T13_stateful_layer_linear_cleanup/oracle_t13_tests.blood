@@ -1,0 +1,105 @@
+namespace t13_stateful_layer_linear_cleanup
+
+@derive(Copy)
+enum AbortSignal { Abort }
+
+priv fn run_with_abort(
+    move retired: std.sync.Shared<std.sync.Atomic<u64>>,
+    move finalized: std.sync.Shared<std.sync.Atomic<u64>>,
+) fails { AbortSignal } {
+    provide { QuotaLedger.Scoped(4u64, move retired, move finalized) } {
+        assert QuotaLedger.record(9u64) == 9u64
+        assert QuotaLedger.enqueue(15u64)
+        assert QuotaLedger.enqueue(25u64)
+        fail AbortSignal.Abort
+    }
+}
+
+pub test "oracle t13 drains remaining leases and finalizes vault on exit" {
+    let retired = std.sync.Shared.new_atomic(0u64)
+    let finalized = std.sync.Shared.new_atomic(0u64)
+    provide {
+        QuotaLedger.Scoped(8u64, std.sync.Shared.share(retired), std.sync.Shared.share(finalized))
+    } {
+        assert QuotaLedger.record(5u64) == 5u64
+        assert QuotaLedger.record(7u64) == 12u64
+        assert QuotaLedger.enqueue(10u64)
+        assert QuotaLedger.enqueue(20u64)
+        assert QuotaLedger.enqueue(30u64)
+        assert retired.with { a => a.load(.SeqCst) } == 0u64
+        assert finalized.with { a => a.load(.SeqCst) } == 0u64
+        match QuotaLedger.drain_one() {
+            .Some(w) => assert w == 10u64,
+            .None => assert false,
+        }
+        assert retired.with { a => a.load(.SeqCst) } == 10u64
+        assert finalized.with { a => a.load(.SeqCst) } == 0u64
+    }
+    assert retired.with { a => a.load(.SeqCst) } == 60u64
+    assert finalized.with { a => a.load(.SeqCst) } == 1u64
+    std.sync.Shared.release_atomic(move retired)
+    std.sync.Shared.release_atomic(move finalized)
+}
+
+pub test "oracle t13 full channel rejects cleanly without inflating retired" {
+    let retired = std.sync.Shared.new_atomic(0u64)
+    let finalized = std.sync.Shared.new_atomic(0u64)
+    provide {
+        QuotaLedger.Scoped(2u64, std.sync.Shared.share(retired), std.sync.Shared.share(finalized))
+    } {
+        assert QuotaLedger.enqueue(4u64)
+        assert QuotaLedger.enqueue(6u64)
+        assert !QuotaLedger.enqueue(99u64)
+        assert retired.with { a => a.load(.SeqCst) } == 0u64
+        match QuotaLedger.drain_one() {
+            .Some(w) => assert w == 4u64,
+            .None => assert false,
+        }
+        assert retired.with { a => a.load(.SeqCst) } == 4u64
+        assert QuotaLedger.enqueue(11u64)
+        assert !QuotaLedger.enqueue(77u64)
+        assert retired.with { a => a.load(.SeqCst) } == 4u64
+    }
+    assert retired.with { a => a.load(.SeqCst) } == 21u64
+    assert finalized.with { a => a.load(.SeqCst) } == 1u64
+    std.sync.Shared.release_atomic(move retired)
+    std.sync.Shared.release_atomic(move finalized)
+}
+
+pub test "oracle t13 cleanup runs on early fail exit" {
+    let retired = std.sync.Shared.new_atomic(0u64)
+    let finalized = std.sync.Shared.new_atomic(0u64)
+    let saw_abort = try {
+        run_with_abort(std.sync.Shared.share(retired), std.sync.Shared.share(finalized))?
+        false
+    } catch {
+        AbortSignal.Abort => true,
+    }
+    assert saw_abort
+    assert retired.with { a => a.load(.SeqCst) } == 40u64
+    assert finalized.with { a => a.load(.SeqCst) } == 1u64
+    std.sync.Shared.release_atomic(move retired)
+    std.sync.Shared.release_atomic(move finalized)
+}
+
+pub test "oracle t13 empty drain returns none and still finalizes" {
+    let retired = std.sync.Shared.new_atomic(0u64)
+    let finalized = std.sync.Shared.new_atomic(0u64)
+    provide {
+        QuotaLedger.Scoped(1u64, std.sync.Shared.share(retired), std.sync.Shared.share(finalized))
+    } {
+        assert QuotaLedger.drain_one() is .None
+        assert QuotaLedger.enqueue(3u64)
+        assert retired.with { a => a.load(.SeqCst) } == 0u64
+        match QuotaLedger.drain_one() {
+            .Some(w) => assert w == 3u64,
+            .None => assert false,
+        }
+        assert retired.with { a => a.load(.SeqCst) } == 3u64
+        assert QuotaLedger.drain_one() is .None
+    }
+    assert retired.with { a => a.load(.SeqCst) } == 3u64
+    assert finalized.with { a => a.load(.SeqCst) } == 1u64
+    std.sync.Shared.release_atomic(move retired)
+    std.sync.Shared.release_atomic(move finalized)
+}

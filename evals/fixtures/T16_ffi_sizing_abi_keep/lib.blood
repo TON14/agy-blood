@@ -1,0 +1,52 @@
+namespace t16_ffi_sizing_abi_keep
+
+extern service NativeSink {
+    fn begin(data: [u8]) = "c_sink_begin";
+    fn finish() -> i64 = "c_sink_finish";
+}
+
+// BUG 1: non-nullable CStr/MutPtr trap on NULL instead of returning -1 / -needed.
+// BUG 2: wrong C bool ABI type (`u8` instead of `bool`).
+// BUG 3: raw byte slicing ignores UTF-8 boundaries and traps on multi-byte characters.
+// BUG 4: writes partial bytes when out_cap < needed instead of returning -needed untouched.
+@export("blood_format_prefix")
+pub fn blood_format_prefix(
+    src: std.ffi.CStr,
+    max_bytes: u64,
+    out_buf: std.ffi.MutPtr<u8>,
+    out_cap: u64,
+    include_tag: u8,
+) -> i64 {
+    let s = std.ffi.CStr.to_str(src) catch {
+        std.Malformed { .. } => { return -2i64 },
+    }
+    let prefix = if include_tag != 0u8 { "tag:" } else { "" }
+    let out = if max_bytes < prefix.len() {
+        prefix[0u64..max_bytes].clone()
+    } else {
+        let lim = if max_bytes - prefix.len() < s.len() { max_bytes - prefix.len() } else { s.len() }
+        "${prefix}${s[0u64..lim]}"
+    }
+    let n = if out.len() < out_cap { out.len() } else { out_cap }
+    let bytes: [u8] = out
+    provide { std.Unsafe } {
+        for i in 0u64..n {
+            std.ffi.MutPtr.write_at(out_buf, i, bytes[i])
+        }
+    }
+    n.to_i64()
+}
+
+// BUG 5: `buf` is freed after its last Blood use (`NativeSink.begin`), while C still holds its
+// address until `NativeSink.finish()`, causing use-after-free corruption.
+@export("blood_sink_digest")
+pub fn blood_sink_digest(seed_byte: u8, len: u64) -> i64 needs { NativeSink } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        buf.push(((seed_byte.to_u64() + i * 7u64) % 251u64).to_u8())
+    }
+    NativeSink.begin(buf)
+    let churn: Vec<u8> = Vec.filled<u8>(len, 0xAAu8)
+    let _ = churn.len()
+    NativeSink.finish()
+}

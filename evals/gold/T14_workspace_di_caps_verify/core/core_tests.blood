@@ -1,0 +1,55 @@
+namespace core
+
+priv fn par_det(xs: Vec<u64>) -> u64 {
+    provide { std.tasks.Tasks.Deterministic } {
+        batch_score_par(xs.view_of())
+    }
+}
+
+priv fn par_mutant_drop_last(xs: Vec<u64>) -> u64 {
+    if xs.len() > 8u64 {
+        batch_score_seq(xs[0u64..(xs.len() - 1u64)])
+    } else {
+        batch_score_seq(xs.view_of())
+    }
+}
+
+priv fn gen_batch(mut t: std.Tape) -> Vec<u64> {
+    t.vec<u64>(24u64) { mut t => t.uint_span(0u64, 1000u64) }
+}
+
+test "rate policy parameterized di" {
+    let sample: Vec<u64> = [100u64, 200u64]
+    let uncapped = provide { RatePolicy.Fixed(500u64, .None) } {
+        score_with_bonus(sample.view_of())
+    }
+    let capped = provide { RatePolicy.Fixed(500u64, .Some(10u64)) } {
+        score_with_bonus(sample.view_of())
+    }
+    let base = batch_score_seq(sample.view_of())
+    assert uncapped == base + (base * 500u64) / 10_000u64
+    assert capped == base + 10u64
+}
+
+test "batch_score property matches seq" {
+    verify.property(.{ name: "score_prop", seed: 17u64, trials: 64u64 }) { mut t =>
+        let xs = gen_batch(mut t)
+        par_det(xs) == batch_score_seq(xs.view_of())
+    }
+}
+
+test "batch_score_par matches seq differentially and catches mutant" {
+    verify.compare<Vec<u64>, u64>(
+        .{ name: "score_par_eq_seq", seed: 42u64, trials: 80u64, shrink_replays: 256u64 },
+        gen_batch,
+        par_det,
+        { xs: Vec<u64> => batch_score_seq(xs.view_of()) },
+    )
+    let mutant = verify.check_compare<Vec<u64>, u64>(
+        .{ name: "score_par_mutant", seed: 42u64, trials: 80u64, shrink_replays: 128u64 },
+        gen_batch,
+        par_mutant_drop_last,
+        { xs: Vec<u64> => batch_score_seq(xs.view_of()) },
+    )
+    verify.breaks("drop_last_element", mutant, .{ kind: .Some(.DiffDiverge) }).assert_caught()
+}

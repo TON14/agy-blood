@@ -1,0 +1,26 @@
+namespace oracle_t15_trap
+
+priv fn over_raw() -> u64 {
+    1_000_001u64
+}
+
+priv fn over_pct() -> u64 {
+    101u64
+}
+
+test "trap requires violation on weighted_score" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_kind(.RequiresViolation) { =>
+            let .Some(p) = t15_contracts_refinement_soa.parse_pct(50u64) else { assert false }
+            let _ = t15_contracts_refinement_soa.weighted_score(over_raw(), p)
+        }
+    }
+}
+
+test "trap refinement violation on Pct constructor" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_kind(.AssertionFailed) { =>
+            let _ = t15_contracts_refinement_soa.Pct(over_pct())
+        }
+    }
+}

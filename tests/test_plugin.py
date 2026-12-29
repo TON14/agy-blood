@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.8.0)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.0)."""
 
 from __future__ import annotations
 
@@ -60,16 +60,89 @@ HOOK_SCRIPT_STOP = ROOT / "hooks" / "blood_finish_check.py"
 HOOK_SCRIPT_GUARD = ROOT / "hooks" / "blood_guard.py"
 
 
+def _strip_yaml_quotes(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        inner = s[1:-1]
+        if s[0] == '"':
+            inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            inner = inner.replace("''", "'")
+        return inner
+    return s
+
+
 def parse_frontmatter(path: Path) -> dict[str, str]:
     text = path.read_text(encoding="utf-8")
     assert text.startswith("---\n"), f"{path}: missing YAML frontmatter"
     end = text.index("\n---\n", 4)
+    lines = text[4:end].splitlines()
     meta: dict[str, str] = {}
-    for line in text[4:end].splitlines():
-        if ":" in line:
-            k, v = line.split(":", 1)
-            meta[k.strip()] = v.strip().strip('"')
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or line[0] in (" ", "\t"):
+            i += 1
+            continue
+        if ":" not in line:
+            i += 1
+            continue
+        k, raw_v = line.split(":", 1)
+        key = k.strip()
+        val = raw_v.strip()
+        if val in (">", ">-", "|", "|-"):
+            fold = val.startswith(">")
+            block: list[str] = []
+            i += 1
+            while i < len(lines) and (not lines[i].strip() or lines[i][0] in (" ", "\t")):
+                block.append(lines[i].strip())
+                i += 1
+            if fold:
+                meta[key] = " ".join(part for part in block if part)
+            else:
+                meta[key] = "\n".join(block).strip("\n")
+            continue
+        meta[key] = _strip_yaml_quotes(val)
+        i += 1
     return meta
+
+
+class _IsolatedCacheTestCase(unittest.TestCase):
+    """Redirect XDG_CACHE_HOME/LOCALAPPDATA to a private temp dir so fake-bin tests never pollute ~/.cache."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._cache_tmp = tempfile.TemporaryDirectory()
+        self._cache_root = Path(self._cache_tmp.name)
+        self._cache_xdg = self._cache_root / "xdg"
+        self._cache_xdg.mkdir(mode=0o700, exist_ok=True)
+        self._cache_pd = self._cache_root / "pd"
+        self._cache_pd.mkdir(mode=0o700, exist_ok=True)
+        self._saved_cache_env = {
+            k: os.environ.get(k) for k in ("PLUGIN_DATA", "XDG_CACHE_HOME", "LOCALAPPDATA")
+        }
+        os.environ["XDG_CACHE_HOME"] = str(self._cache_xdg)
+        os.environ.pop("PLUGIN_DATA", None)
+        if os.name == "nt":
+            os.environ["LOCALAPPDATA"] = str(self._cache_pd)
+
+    def tearDown(self) -> None:
+        for k, v in self._saved_cache_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._cache_tmp.cleanup()
+        super().tearDown()
+
+    def _iso_env(self, env: dict[str, str]) -> dict[str, str]:
+        out = dict(env)
+        out["XDG_CACHE_HOME"] = str(self._cache_xdg)
+        out.pop("PLUGIN_DATA", None)
+        if os.name == "nt":
+            out["LOCALAPPDATA"] = str(self._cache_pd)
+        return out
 
 
 def run_hook(
@@ -161,15 +234,60 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.8.0")
-        logo = ROOT / manifest["logo"]
+        self.assertEqual(manifest["version"], "0.9.0")
+        logo_rel = manifest["logo"]
+        self.assertIsInstance(logo_rel, str)
+        self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
+        self.assertNotIn("..", Path(logo_rel).parts, f"logo must not traverse upward: {logo_rel}")
+        allowed_logo_exts = (".svg", ".png", ".jpg", ".jpeg", ".webp")
+        self.assertTrue(logo_rel.lower().endswith(allowed_logo_exts), f"disallowed logo extension: {logo_rel}")
+        logo = ROOT / logo_rel
         self.assertTrue(logo.is_file(), f"missing logo: {logo}")
         tree = ET.parse(logo)
         root_el = tree.getroot()
         self.assertTrue(root_el.tag.endswith("svg"), f"logo root tag is {root_el.tag}")
         self.assertIs(manifest.get("disabled"), True, "plugin should ship disabled by default")
         self.assertEqual(root_el.attrib.get("viewBox"), "0 0 1024 1024")
-        self.assertEqual(len(manifest.get("suggestedPrompts", [])), 3)
+        prompts = manifest.get("suggestedPrompts")
+        self.assertIsInstance(prompts, list)
+        self.assertGreaterEqual(len(prompts), 1)
+        self.assertLessEqual(len(prompts), 3)
+        for pr in prompts:
+            self.assertIsInstance(pr, str)
+            self.assertTrue(pr.strip(), "suggestedPrompts entries must be non-empty")
+        author = manifest.get("author")
+        self.assertIsInstance(author, dict)
+        self.assertTrue(str(author.get("name") or "").strip())
+        self.assertTrue(str(author.get("url") or "").startswith("https://"), f"author.url must be https://: {author}")
+        self.assertTrue(str(manifest.get("homepage") or "").startswith("https://"))
+        repo = manifest.get("repository")
+        repo_url = repo.get("url") if isinstance(repo, dict) else repo
+        self.assertTrue(str(repo_url or "").startswith("https://"), f"repository URL must be https://: {repo}")
+        tasks_data = json.loads((ROOT / "evals" / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(tasks_data.get("tasks") or []), 16)
+
+    def test_parse_frontmatter_quotes_and_block_scalars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "folded.md"
+            p1.write_text(
+                '---\n'
+                'name: test-skill\n'
+                'description: "Contains: colon and \\"quotes\\""\n'
+                'folded: >-\n'
+                '  first line\n'
+                '  second line\n'
+                'literal: |\n'
+                '  line one\n'
+                '  line two\n'
+                '---\n'
+                '# Body\n',
+                encoding="utf-8",
+            )
+            m1 = parse_frontmatter(p1)
+            self.assertEqual(m1["name"], "test-skill")
+            self.assertEqual(m1["description"], 'Contains: colon and "quotes"')
+            self.assertEqual(m1["folded"], "first line second line")
+            self.assertEqual(m1["literal"], "line one\nline two")
 
     def test_hooks_json_shape_and_targets(self) -> None:
         hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
@@ -713,7 +831,7 @@ class TestStopHook(unittest.TestCase):
             self.assertIn("main.blood:2:14", out["reason"])
 
 
-class TestBloodProbeAndCoverage(unittest.TestCase):
+class TestBloodProbeAndCoverage(_IsolatedCacheTestCase):
     PROBE = ROOT / "scripts" / "blood_probe.py"
     AUDIT = ROOT / "tests" / "audit_coverage.py"
 
@@ -960,6 +1078,7 @@ class TestBloodProbeAndCoverage(unittest.TestCase):
             env["PATH"] = path_with(bindir, include_git=False)
             env["HOME"] = str(t / "nohome")
             env["USERPROFILE"] = str(t / "nohome")
+            env = self._iso_env(env)
             p_env = subprocess.run([sys.executable, str(self.PROBE), "--env", "--cwd", str(ws), "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=10, check=True)
             self.assertEqual(json.loads(p_env.stdout)["blood"]["version"], "0.0.25")
 
@@ -1019,6 +1138,7 @@ class TestBloodProbeAndCoverage(unittest.TestCase):
             env["HOME"] = str(t / "nohome")
             env["USERPROFILE"] = str(t / "nohome")
             env["BLOOD_DAEMON"] = "yes"
+            env = self._iso_env(env)
             p_unparsed = subprocess.run([sys.executable, str(self.PROBE), "--doctor", "--cwd", str(ws), "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=10, check=False)
             self.assertEqual(p_unparsed.returncode, 0, p_unparsed.stderr)
             doc = json.loads(p_unparsed.stdout)
@@ -1694,7 +1814,7 @@ class TestBloodGuardAndV05(unittest.TestCase):
             )
 
 
-class TestR1RegressionsAndEvalsCI(unittest.TestCase):
+class TestR1RegressionsAndEvalsCI(_IsolatedCacheTestCase):
     """Cross-OS regressions for R1 fixes plus blood-free unit tests for evals/."""
 
     def run_guard(self, payload: dict | str, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -1784,7 +1904,7 @@ class TestR1RegressionsAndEvalsCI(unittest.TestCase):
                 (r"blood pkg add pkg\http\tls", "ask"),
                 (r"blood pkg add http\tls", "ask"),
                 (r"blood pkg add tls\io", "ask"),
-                (home_tls, "ask"),
+                (home_tls, None),
                 # cmd.exe / eval / powershell -Command:
                 (r'cmd.exe /c "C:\Program Files\Blood\blood.exe" rewrite --pass flip-visibility', "deny"),
                 (r'eval "C:\Program Files\Blood\blood.exe" rewrite --pass flip-visibility', "deny"),
@@ -2103,7 +2223,7 @@ class TestR1RegressionsAndEvalsCI(unittest.TestCase):
         self.assertAlmostEqual(macro["B"]["macro_pass_rate"], 1.0)
 
 
-class TestV060Upgrades(unittest.TestCase):
+class TestV060Upgrades(_IsolatedCacheTestCase):
     """Cross-OS tests for v0.6.0 probe, guard, session, finish-check, and T7/T8 eval upgrades."""
 
     def run_guard(self, payload: dict, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -2711,7 +2831,7 @@ class TestV060Upgrades(unittest.TestCase):
             self.assertTrue(locs and locs[0]["line"] == 1, locs)
 
 
-class TestV070Upgrades(unittest.TestCase):
+class TestV070Upgrades(_IsolatedCacheTestCase):
     """Cross-OS tests for v0.7.0 --examples, lint --explain, PLUGIN_DATA cache, and manifest guards."""
 
     PROBE = ROOT / "scripts" / "blood_probe.py"
@@ -3370,7 +3490,7 @@ def _build_test_wasm(*, include_all_imports: bool = False, exports: tuple[str, .
     return b"\x00asm\x01\x00\x00\x00" + type_sec + imp_sec + func_sec + exp_sec + code_sec
 
 
-class TestV080Upgrades(unittest.TestCase):
+class TestV080Upgrades(_IsolatedCacheTestCase):
     """Cross-OS tests for v0.8.0 walk-up, LSP diagnostics/folding, Wasm check, cache v3, guards, hooks, evals, and audit."""
 
     PROBE = ROOT / "scripts" / "blood_probe.py"
@@ -3763,7 +3883,7 @@ class TestV080Upgrades(unittest.TestCase):
             self.assertEqual(data["cycle_count"], 1)
             self.assertEqual(data["lint"]["dead_count"], 2)
             self.assertEqual(data["lint"]["bench_dead_count"], 1)
-            self.assertEqual([d["name"] for d in data["lint"]["dead_sample"]], ["bench_foo", "real_dead"])
+            self.assertEqual([d["name"] for d in data["lint"]["dead_sample"]], ["real_dead", "bench_foo"])
             self.assertEqual([m["module"] for m in data["smells"]["big"]], ["src/core"])
 
     def test_doctor_wasm_ld_and_missing_examples_warnings(self) -> None:
@@ -3776,12 +3896,14 @@ class TestV080Upgrades(unittest.TestCase):
             (bindir / "share" / "skill").mkdir(parents=True)
             (bindir / "share" / "skill" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
             make_py_stub(bindir, "blood", "print('blood 0.0.25')")
-            env = {
-                "PATH": path_with(bindir, include_git=False),
-                "HOME": str(t / "nohome"),
-                "USERPROFILE": str(t / "nohome"),
-                "BLOOD_WASM_LD": str(t / "no_such_wasm_ld"),
-            }
+            env = self._iso_env(
+                {
+                    "PATH": path_with(bindir, include_git=False),
+                    "HOME": str(t / "nohome"),
+                    "USERPROFILE": str(t / "nohome"),
+                    "BLOOD_WASM_LD": str(t / "no_such_wasm_ld"),
+                }
+            )
             p = subprocess.run(
                 [sys.executable, str(self.PROBE), "--doctor", "--cwd", str(ws), "--json"],
                 env=env, capture_output=True, text=True, timeout=15,
@@ -3846,14 +3968,14 @@ class TestV080Upgrades(unittest.TestCase):
                 self.assertEqual(list(out_file.parent.glob(".review-pack-*.tmp")), [])
                 self.assertIn("truncated at 128 KiB", out_file.read_text(encoding="utf-8"))
 
-                # Default out_path lands under secure PLUGIN_DATA/probe-cache
+                # Default out_path lands under secure PLUGIN_DATA/review-packs
                 pd = t / "secure_pd"
                 os.environ["PLUGIN_DATA"] = str(pd)
                 rp_def, rp_def_rc = blood_probe.run_review_pack(ws, out_path=None, skip_tests=True)
                 self.assertEqual(rp_def_rc, 0, rp_def)
                 default_out = Path(rp_def["path"])
                 self.assertTrue(default_out.is_file())
-                self.assertEqual(default_out.parent, pd / "probe-cache")
+                self.assertEqual(default_out.parent, pd / "review-packs")
             finally:
                 if old_path is None:
                     os.environ.pop("PATH", None)
@@ -4468,6 +4590,7 @@ class TestV080Upgrades(unittest.TestCase):
         header = b"\x00asm\x01\x00\x00\x00"
         code_ok = _wasm_sec(10, b"\x01\x03\x00\x41\x2a\x0b")
         empty_code = b"\x00asm\x01\x00\x00\x00\x0a\x01\x00"
+        mismatch_empty_code = header + _wasm_sec(1, b"\x01\x60\x00\x00") + _wasm_sec(3, b"\x01\x00") + _wasm_sec(10, b"\x00")
         shared_no_max = header + _wasm_sec(2, b"\x01" + _wasm_name("env") + _wasm_name("m") + b"\x02\x02\x01") + code_ok
         reserved_flag = header + _wasm_sec(2, b"\x01" + _wasm_name("env") + _wasm_name("m") + b"\x02\x08\x01") + code_ok
         dup_imp = header + _wasm_sec(2, b"\x00") + _wasm_sec(2, b"\x00") + code_ok
@@ -4477,11 +4600,17 @@ class TestV080Upgrades(unittest.TestCase):
         trailing_exp = header + _wasm_sec(7, b"\x00\xff") + code_ok
         u32_overflow = header + _wasm_sec(7, b"\x01" + _wasm_name("x") + b"\x00\x80\x80\x80\x80\x10") + code_ok
 
-        # Medium #4 & #5: blood_probe.run_check_wasm rejects empty code, bad limits flags, and duplicate sections.
+        # v0.9.0: valid 0-function code section (defined_funcs == 0) is accepted,
+        # while mismatched empty code, bad limits flags, and duplicate sections are rejected.
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
+            wp_empty = t / "empty_code.wasm"
+            wp_empty.write_bytes(empty_code)
+            d_empty, rc_empty = blood_probe.run_check_wasm(wp_empty)
+            self.assertEqual(rc_empty, 0, f"empty_code: {d_empty}")
+            self.assertTrue(d_empty["ok"], f"empty_code: {d_empty}")
             for label, payload in (
-                ("empty_code", empty_code),
+                ("mismatch_empty_code", mismatch_empty_code),
                 ("shared_no_max", shared_no_max),
                 ("reserved_flag", reserved_flag),
                 ("dup_imp", dup_imp),
@@ -4515,6 +4644,830 @@ class TestV080Upgrades(unittest.TestCase):
         toks = grade.tokenize_manifest(r'Package { desc: "line1\nline2\tpath\\file" }')
         strs = [v for k, v in toks if k == "STR"]
         self.assertEqual(strs, ["line1\nline2\tpath\\file"])
+
+
+class TestV090Upgrades(_IsolatedCacheTestCase):
+    """Comprehensive cross-OS unit + live tests for v0.9.0 hardening, parity, hooks, and evals."""
+
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+
+    def run_guard(self, payload: dict, env_extra: dict[str, str] | None = None) -> tuple[int, dict]:
+        env = self._iso_env(os.environ.copy())
+        if env_extra:
+            env.update(env_extra)
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT_GUARD)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.stderr, "", proc.stderr)
+        return proc.returncode, json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def _make_lsp_stub(self, bindir: Path, body_extra: str = "", *, emit_stderr: str = "") -> Path:
+        stub = (
+            "import json, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']: print('blood 0.0.25'); sys.exit(0)\n"
+            "if args != ['lsp']: sys.exit(1)\n"
+            "def send(obj):\n"
+            "    raw = json.dumps(obj).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(raw)}\\r\\n\\r\\n'.encode('ascii') + raw)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "def recv():\n"
+            "    hdr = {}\n"
+            "    while True:\n"
+            "        line = sys.stdin.buffer.readline()\n"
+            "        if not line: return None\n"
+            "        s = line.decode('ascii').strip()\n"
+            "        if not s: break\n"
+            "        k, v = s.split(':', 1)\n"
+            "        hdr[k.lower()] = v.strip()\n"
+            "    n = int(hdr.get('content-length', '0'))\n"
+            "    return json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
+            "saw_change = False\n"
+            "changed_text = ''\n"
+            + (f"sys.stderr.write({emit_stderr!r}); sys.stderr.flush()\n" if emit_stderr else "")
+            + "while True:\n"
+            "    msg = recv()\n"
+            "    if msg is None: break\n"
+            "    m = msg.get('method')\n"
+            "    rid = msg.get('id')\n"
+            "    if m == 'initialize':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'serverInfo': {'name': 'blood', 'version': '0.0.25'},\n"
+            "            'capabilities': {'positionEncoding': 'utf-16', 'textDocumentSync': 1, 'hoverProvider': True,\n"
+            "                             'definitionProvider': True, 'documentSymbolProvider': True,\n"
+            "                             'workspaceSymbolProvider': True, 'foldingRangeProvider': True}}})\n"
+            "    elif m == 'textDocument/didOpen':\n"
+            "        td = (msg.get('params') or {}).get('textDocument') or {}\n"
+            "        changed_text = td.get('text', '')\n"
+            "        if 'bad' in changed_text: saw_change = True\n"
+            "    elif m == 'textDocument/didChange':\n"
+            "        saw_change = True\n"
+            "        changes = (msg.get('params') or {}).get('contentChanges') or []\n"
+            "        if changes: changed_text = changes[0].get('text', '')\n"
+            + body_extra
+            + "    elif m == 'textDocument/documentSymbol':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': [{'name': 'f', 'kind': 12,\n"
+            "            'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 5}}}]})\n"
+            "    elif m == 'shutdown':\n"
+            "        send({'jsonrpc': '2.0', 'id': rid, 'result': None})\n"
+            "    elif m == 'exit':\n"
+            "        break\n"
+        )
+        return make_py_stub(bindir, "blood", stub)
+
+    def test_lsp_stderr_fatal_server_request_capabilities_and_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "ws" }\n', encoding="utf-8")
+            src = ws / "main.blood"
+            src.write_text("pub fn f() -> u64 { 1 }\n", encoding="utf-8")
+            overlay = t / "unsaved.blood"
+            overlay.write_text('pub fn f() -> u64 { "bad" }\n', encoding="utf-8")
+            bindir = t / "bin"
+
+            # 1. Fatal stderr (`discover failed`) forces ok: False even when RPC returned results.
+            self._make_lsp_stub(bindir, emit_stderr="discover failed: missing member\n")
+            env = self._iso_env(
+                {
+                    "PATH": path_with(bindir, include_git=False),
+                    "HOME": str(t / "nohome"),
+                    "USERPROFILE": str(t / "nohome"),
+                }
+            )
+            p_err = subprocess.run(
+                [sys.executable, str(self.PROBE), "--lsp", "doc-symbols", "--cwd", str(ws), "--file", "main.blood", "--no-cache", "--json"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(p_err.returncode, 0)
+            d_err = json.loads(p_err.stdout)
+            self.assertFalse(d_err["ok"])
+            self.assertIn("discover failed", d_err["error"])
+
+            # 2. Server-initiated request matching id=2 is ignored; real response wins.
+            #    Also verify --lsp capabilities and --overlay sending didChange.
+            src_uri = src.resolve().as_uri()
+            extra = (
+                "    elif m == 'textDocument/hover':\n"
+                "        send({'jsonrpc': '2.0', 'id': rid, 'method': 'workspace/configuration', 'params': {}})\n"
+                "        label = 'OVERLAY' if saw_change and 'bad' in changed_text else 'DISK'\n"
+                "        send({'jsonrpc': '2.0', 'id': rid, 'result': {'contents': {'value': label}}})\n"
+            )
+            self._make_lsp_stub(bindir, body_extra=extra)
+            p_cap = subprocess.run(
+                [sys.executable, str(self.PROBE), "--lsp", "capabilities", "--cwd", str(ws), "--no-cache", "--json"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_cap.returncode, 0, p_cap.stdout + p_cap.stderr)
+            dc = json.loads(p_cap.stdout)
+            self.assertTrue(dc["ok"])
+            self.assertTrue(dc["capabilities"]["hoverProvider"])
+            self.assertIn("LSP capabilities: blood 0.0.25", blood_probe.format_lsp(dc))
+
+            p_ov = subprocess.run(
+                [
+                    sys.executable, str(self.PROBE), "--lsp", "hover",
+                    "--cwd", str(ws), "--file", "main.blood", "--overlay", str(overlay),
+                    "--line", "1", "--col", "8", "--no-cache", "--json",
+                ],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_ov.returncode, 0, p_ov.stdout + p_ov.stderr)
+            dov = json.loads(p_ov.stdout)
+            self.assertTrue(dov["ok"])
+            self.assertEqual(dov["hover"], "OVERLAY")
+
+            # Overlay diagnostics reports overlay field & honors --no-cache.
+            extra_diag = (
+                "    elif m == 'textDocument/documentSymbol':\n"
+                f"        if saw_change:\n"
+                f"            send({{'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {{\n"
+                f"                'uri': {src_uri!r}, 'diagnostics': [{{'range': {{'start': {{'line': 0, 'character': 0}}, 'end': {{'line': 0, 'character': 1}}}},\n"
+                "                    'severity': 1, 'code': 'type_mismatch', 'message': 'expected u64'}]}})\n"
+                "        send({'jsonrpc': '2.0', 'id': rid, 'result': []})\n"
+            )
+            self._make_lsp_stub(bindir, body_extra=extra_diag)
+            pd = t / "nc_pd"
+            env_nc = dict(env, PLUGIN_DATA=str(pd))
+            p_dg = subprocess.run(
+                [
+                    sys.executable, str(self.PROBE), "--lsp", "diagnostics",
+                    "--cwd", str(ws), "--file", "main.blood", "--overlay", str(overlay),
+                    "--no-cache", "--timeout", "5", "--json",
+                ],
+                env=env_nc, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_dg.returncode, 0, p_dg.stdout + p_dg.stderr)
+            ddg = json.loads(p_dg.stdout)
+            self.assertTrue(ddg["ok"])
+            self.assertEqual(ddg["count"], 1)
+            self.assertEqual(ddg.get("overlay"), str(overlay))
+            self.assertFalse((pd / "probe-cache").exists() and list((pd / "probe-cache").glob("*.json")))
+
+            # Missing --file with --overlay rejected cleanly (rc=2).
+            p_bad = subprocess.run(
+                [sys.executable, str(self.PROBE), "--lsp", "capabilities", "--cwd", str(ws), "--overlay", str(overlay), "--json"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_bad.returncode, 2)
+
+            # Live --lsp capabilities when blood is installed.
+            if blood_probe.locate_blood() is not None:
+                p_live = subprocess.run(
+                    [sys.executable, str(self.PROBE), "--lsp", "capabilities", "--cwd", str(ws), "--no-cache", "--json"],
+                    env=self._iso_env(os.environ.copy()), capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_live.returncode, 0, p_live.stdout + p_live.stderr)
+                dl = json.loads(p_live.stdout)
+                self.assertTrue(dl["ok"])
+                self.assertTrue(dl["capabilities"].get("foldingRangeProvider"))
+
+    def test_check_wasm_corrupt_sections_and_size_budgets(self) -> None:
+        hdr = b"\x00asm\x01\x00\x00\x00"
+        type_ok = _wasm_sec(1, b"\x01\x60\x00\x01\x7f")
+        func_ok = _wasm_sec(3, b"\x01\x00")
+        code_ok = _wasm_sec(10, b"\x01\x04\x00\x41\x2a\x0b")
+        good = hdr + type_ok + func_ok + _wasm_sec(7, b"\x01" + _wasm_name("add") + b"\x00\x00") + code_ok
+
+        corrupt = {
+            "bad_code": hdr + type_ok + func_ok + _wasm_sec(10, b"\x01\x03\x00\x41\x2a"),  # missing 0x0b end
+            "ooo": hdr + type_ok + _wasm_sec(7, b"\x00") + func_ok + code_ok,  # export before func
+            "bad_start": hdr + type_ok + func_ok + _wasm_sec(8, b"\x05") + code_ok,  # start idx out of range
+            "bad_imp": hdr + type_ok + _wasm_sec(2, b"\x01" + _wasm_name("m") + _wasm_name("f") + b"\x00\x05") + func_ok + code_ok,
+            "bad_cust": hdr + _wasm_sec(0, b"\x02\xff\xfe") + type_ok + func_ok + code_ok,  # invalid UTF-8 custom name
+            "data_count": hdr + type_ok + func_ok + _wasm_sec(12, b"\x02") + code_ok + _wasm_sec(11, b"\x00"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            for label, blob in corrupt.items():
+                wp = t / f"{label}.wasm"
+                wp.write_bytes(blob)
+                d, rc = blood_probe.run_check_wasm(wp)
+                self.assertNotEqual(rc, 0, f"{label} unexpectedly passed: {d}")
+                self.assertFalse(d["ok"], label)
+
+            gp = t / "good.wasm"
+            gp.write_bytes(good)
+            d_ok, rc_ok = blood_probe.run_check_wasm(gp, max_bytes=len(good), max_gzip_bytes=len(good) + 64)
+            self.assertEqual(rc_ok, 0, d_ok)
+            self.assertTrue(d_ok["ok"])
+            d_raw_fail, rc_raw_fail = blood_probe.run_check_wasm(gp, max_bytes=len(good) - 1)
+            self.assertNotEqual(rc_raw_fail, 0)
+            self.assertIn("--max-bytes", d_raw_fail["error"])
+            d_gz_fail, rc_gz_fail = blood_probe.run_check_wasm(gp, max_gzip_bytes=1)
+            self.assertNotEqual(rc_gz_fail, 0)
+            self.assertIn("--max-gzip-bytes", d_gz_fail["error"])
+
+    def test_review_pack_dir_retention_range_work_compaction_and_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pd = t / "pd"
+            packs = pd / "review-packs"
+            packs.mkdir(parents=True)
+            # Retention pruning removes old files and keeps only max_files newest.
+            old_f = packs / "agy-blood-review-old.md"
+            old_f.write_text("old", encoding="utf-8")
+            old_ts = time.time() - 30 * 86400
+            os.utime(old_f, (old_ts, old_ts))
+            for i in range(4):
+                fp = packs / f"agy-blood-review-{i}.md"
+                fp.write_text(f"p{i}", encoding="utf-8")
+                ts = time.time() - (10 - i)
+                os.utime(fp, (ts, ts))
+            blood_probe._prune_review_packs(packs, max_files=2, max_age_days=7)
+            self.assertFalse(old_f.exists())
+            self.assertEqual(sorted(p.name for p in packs.glob("agy-blood-review-*.md")), ["agy-blood-review-2.md", "agy-blood-review-3.md"])
+
+            # Enclosing workspace scoping + --base A..B + work compaction vs --full-work + --max-pack-bytes.
+            ws = t / "ws"
+            mem = ws / "member"
+            mem.mkdir(parents=True)
+            init_git_repo(ws)
+            (ws / "workspace.blood").write_text('Workspace { members: ["member"] }\n', encoding="utf-8")
+            (mem / "package.blood").write_text('Package { name: "member" }\n', encoding="utf-8")
+            (ws / "top.blood").write_text("pub fn v() -> u64 { 1 }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(ws), check=True)
+            subprocess.run(["git", "commit", "-qm", "c1"], cwd=str(ws), check=True)
+            c1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ws), text=True).strip()
+            (ws / "top.blood").write_text("pub fn v() -> u64 { 99 }\n" + ("// pad\n" * 400), encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "c2"], cwd=str(ws), check=True)
+            c2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ws), text=True).strip()
+
+            bindir = t / "bin"
+            work_bag = {f"k{i}": i for i in range(10)}
+            work_bag["blobs_read"] = 7
+            make_py_stub(
+                bindir,
+                "blood",
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('blood 0.0.25'); sys.exit(0)\n"
+                f"if 'check' in args: print(json.dumps({{'ok': True, 'diagnostics': [], 'work': {work_bag!r}}})); sys.exit(0)\n"
+                "if 'lint' in args: print(json.dumps({'schema_version': 1, 'count': 0, 'errors': 0, 'warnings': 0, 'advice': 0, 'findings': []})); sys.exit(0)\n"
+                "sys.exit(0)\n",
+            )
+            saved_path = os.environ.get("PATH")
+            saved_pd = os.environ.get("PLUGIN_DATA")
+            try:
+                os.environ["PATH"] = path_with(bindir, include_git=True)
+                os.environ["PLUGIN_DATA"] = str(pd)
+                rp_cmp, rc1 = blood_probe.run_review_pack(mem, skip_tests=True, base_ref=f"{c1}..{c2}")
+                self.assertEqual(rc1, 0, rp_cmp)
+                self.assertEqual(Path(rp_cmp["path"]).parent, pd / "review-packs")
+                self.assertEqual(Path(rp_cmp["git_scope"]).resolve(), ws.resolve())
+                body_cmp = Path(rp_cmp["path"]).read_text(encoding="utf-8")
+                self.assertIn("git diff " + f"{c1}..{c2}", body_cmp)
+                self.assertIn("_compacted_keys", body_cmp)
+                self.assertIn("99", body_cmp)
+
+                rp_full, rc2 = blood_probe.run_review_pack(mem, skip_tests=True, base_ref=f"{c1}..{c2}", full_work=True, max_pack_bytes=600)
+                self.assertEqual(rc2, 0, rp_full)
+                self.assertTrue(rp_full["truncated"])
+                self.assertGreater(rp_full["original_bytes"], rp_full["bytes"])
+                body_full = Path(rp_full["path"]).read_text(encoding="utf-8")
+                self.assertIn("review pack truncated at 600 bytes", body_full)
+                self.assertNotIn("\ufffd", body_full)
+
+                # Separate check for --full-work without truncation
+                rp_fw, rc3 = blood_probe.run_review_pack(mem, skip_tests=True, full_work=True)
+                self.assertEqual(rc3, 0, rp_fw)
+                self.assertNotIn("_compacted_keys", Path(rp_fw["path"]).read_text(encoding="utf-8"))
+                self.assertIn('"k9": 9', Path(rp_fw["path"]).read_text(encoding="utf-8"))
+            finally:
+                if saved_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved_path
+                if saved_pd is None:
+                    os.environ.pop("PLUGIN_DATA", None)
+                else:
+                    os.environ["PLUGIN_DATA"] = saved_pd
+
+    def test_timeout_validation_process_tree_kill_cache_lock_and_temp_guard(self) -> None:
+        # 1. --timeout inf / nan / 0 rejected.
+        for bad_to in ("inf", "nan", "0", "-5"):
+            p = subprocess.run(
+                [sys.executable, str(self.PROBE), "--doctor", "--timeout", bad_to, "--json"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(p.returncode, 0, f"expected rejection for --timeout {bad_to}")
+
+        # 2. run_short(merge_stderr=False) and timeout rc=124 with grandchild reaped.
+        rc_ok, out_ok = blood_probe.run_short(
+            [sys.executable, "-c", "import sys; sys.stdout.write('stdout-only'); sys.stderr.write('noise')"],
+            timeout=5.0,
+            merge_stderr=False,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(out_ok, "stdout-only")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pid_file = t / "gc.pid"
+            spawner = (
+                "import subprocess, sys, time\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(gc.pid))\n"
+                "time.sleep(30)\n"
+            )
+            rc_to, _ = blood_probe.run_short([sys.executable, "-c", spawner], timeout=0.4)
+            self.assertEqual(rc_to, 124)
+            if os.name != "nt" and pid_file.is_file():
+                gc_pid = int(pid_file.read_text().strip())
+                time.sleep(0.15)
+                alive = True
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                self.assertFalse(alive, f"grandchild pid {gc_pid} survived process-tree kill")
+
+            # 3. Cache advisory lock preserves all keys across concurrent saves; corrupt JSON unlinked.
+            from concurrent.futures import ThreadPoolExecutor
+
+            fake_bin = t / "blood"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = [
+                    pool.submit(blood_probe._save_probe_cache, fake_bin, "blood 0.0.25", {"verb_helps": {f"v{i}": f"help-{i}"}})
+                    for i in range(12)
+                ]
+                for f in futs:
+                    f.result()
+            loaded = blood_probe._load_probe_cache(fake_bin, "blood 0.0.25")
+            self.assertEqual(len(loaded.get("verb_helps") or {}), 12, loaded)
+
+            cpath = blood_probe._toolchain_cache_path(fake_bin, "blood 0.0.25")
+            self.assertIsNotNone(cpath)
+            cpath.write_text("{corrupt json", encoding="utf-8")
+            self.assertEqual(blood_probe._load_probe_cache(fake_bin, "blood 0.0.25"), {})
+            self.assertFalse(cpath.exists(), "corrupt cache JSON must be unlinked on load")
+
+        # 4. Temp-dir guard blocks direct scanning of system temp dir.
+        sys_tmp = Path(tempfile.gettempdir())
+        self.assertTrue(blood_probe._is_system_temp_dir(sys_tmp))
+        self.assertFalse(blood_probe.has_blood_root([sys_tmp]))
+        self.assertEqual(blood_probe.find_manifest_roots([sys_tmp]), [])
+
+    def test_doctor_tips_explain_search_health_gate_and_callers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "ws" }\n', encoding="utf-8")
+            (ws / "lib.blood").write_text(
+                "@export\n"
+                "pub fn exported_fn() -> u64 { 1 }\n"
+                "pub fn regular_fn() -> u64 { 2 }\n",
+                encoding="utf-8",
+            )
+            bindir = t / "bin"
+            refs = bindir / "share" / "skill" / "references"
+            refs.mkdir(parents=True)
+            (refs / "errors.md").write_text("| `type_mismatch` | bad type | fix type |\n", encoding="utf-8")
+            (refs / "traps.md").write_text(
+                "## Silent-clone defaults & ownership traps\n"
+                "- **Unseeded maps (`std.Map`, `std.OrderedMap`, `std.Set`):** use `std.SecureMap`.\n"
+                "- **Missing vec methods (`Vec.first`, `Vec.last`):** index directly.\n"
+                "- **`str.clear()` taints tests:** assign empty string.\n"
+                "- **FIFO drain (`remove_front_in_loop`):** use `std.VecDeque` instead of `remove(0)`.\n",
+                encoding="utf-8",
+            )
+            (bindir / "share" / "skill" / "std.sig").write_text(
+                "fn std.json.parse_json(s: str) -> u64\n"
+                "struct std.SecureMap<K, V> { .. }\n"
+                "fn std.sys.long_sig(a: str, b: str, c: str, d: str, e: str, f: str) -> u64\n",
+                encoding="utf-8",
+            )
+            ex_dir = bindir / "share" / "skill" / "examples"
+            ex_dir.mkdir(parents=True)
+            (ex_dir / "hashmap_demo.blood").write_text("pub fn demo() -> u64 { 0 }\n", encoding="utf-8")
+            (ex_dir / "other.blood").write_text("// mentions hashmap_demo\n", encoding="utf-8")
+
+            # 1. --doctor puts BLOOD_DAEMON unset into tips (not warnings).
+            make_py_stub(
+                bindir,
+                "blood",
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('blood 0.0.25'); sys.exit(0)\n"
+                "if args == ['rewrite', '--list']: print('explicit-visibility'); sys.exit(0)\n"
+                "if args == ['--help-all']: print('usage: blood\\n  blood check\\n  blood lint\\n  blood test'); sys.exit(0)\n"
+                "if len(args) == 2 and args[1] == '-h': print('usage: blood ' + args[0] + '\\nglobal: --json --all-errors'); sys.exit(0)\n"
+                "if 'show' in args and '--callers' in args:\n"
+                "    kind = args[args.index('--kind') + 1] if '--kind' in args else 'all'\n"
+                "    print(json.dumps({'ok': True, 'target': args[-1], 'edges': kind, 'count': 1,\n"
+                "        'callers': [{'kind': kind, 'name': 'caller_fn', 'file': 'lib.blood', 'line': 2}]})); sys.exit(0)\n"
+                "if 'map' in args:\n"
+                "    print(json.dumps({'cycles': [], 'hotspots': [], 'smells': [\n"
+                "        {'metric': 'shallow', 'modules': [{'name': 'src/s', 'defs': 2, 'pub': 1, 'test_only': 0}]},\n"
+                "        {'metric': 'wrapper_ratio', 'modules': [{'name': 'src/w', 'wrappers': 3, 'defs': 4}]},\n"
+                "        {'metric': 'zero_prod_callers', 'defs': [\n"
+                "            {'name': 'ws.exported_fn', 'file': 'lib.blood', 'kind': 'fn', 'cc': 1},\n"
+                "            {'name': 'ws.bench_x', 'file': 'lib.blood', 'kind': 'fn', 'cc': 1},\n"
+                "            {'name': 'ws.regular_fn', 'file': 'lib.blood', 'kind': 'fn', 'cc': 1},\n"
+                "            {'name': 'dep.fn', 'file': '.blood/pkgs/d/a.blood', 'kind': 'fn', 'cc': 1},\n"
+                "        ]},\n"
+                "    ]})); sys.exit(0)\n"
+                "if 'check' in args:\n"
+                "    print(json.dumps({'ok': True, 'diagnostics': []})); sys.exit(0)\n"
+                "if 'test' in args:\n"
+                "    print('listed=2 picked=2 executed=2 passed=1 failed=1 skipped=0 refused=0'); sys.exit(1)\n"
+                "if 'lint' in args:\n"
+                "    print(json.dumps({'schema_version': 1, 'count': 1, 'errors': 0, 'warnings': 1, 'advice': 0,\n"
+                "        'findings': [{'rule': 'unused_mut', 'severity': 'warning', 'span': {'file': 'lib.blood', 'line': 1}, 'message': 'm'}],\n"
+                "        'dead': {'dead_count': 2, 'test_only': [], 'dead': [\n"
+                "            {'name': 'vendor_fn', 'file': '.blood/pkgs/d/a.blood'},\n"
+                "            {'name': 'real_dead', 'file': 'lib.blood'},\n"
+                "        ]}})); sys.exit(1)\n"
+                "sys.exit(0)\n",
+            )
+            env = self._iso_env(
+                {
+                    "PATH": path_with(bindir, include_git=False),
+                    "HOME": str(t / "nohome"),
+                    "USERPROFILE": str(t / "nohome"),
+                }
+            )
+            saved_path = os.environ.get("PATH")
+            saved_daemon = os.environ.pop("BLOOD_DAEMON", None)
+            try:
+                os.environ["PATH"] = path_with(bindir, include_git=False)
+                doc = blood_probe.run_doctor(ws)
+                self.assertTrue(any("BLOOD_DAEMON" in tip for tip in doc.get("tips", [])), doc)
+                self.assertFalse(any("BLOOD_DAEMON" in w for w in doc.get("warnings", [])), doc)
+
+                # 2. --explain list deduplicates by_kind; reclassifications & concise summary work.
+                exl, exl_rc = blood_probe.run_explain("", ws, no_cache=True)
+                self.assertEqual(exl_rc, 0)
+                self.assertEqual(exl["count"], sum(len(v) for v in exl["by_kind"].values()))
+                self.assertIn("std.Map", exl["by_kind"].get("security_advisory", []))
+                self.assertIn("Vec.first", exl["by_kind"].get("api_omission", []))
+                self.assertIn("str.clear", exl["by_kind"].get("effect_pitfall", []))
+                bundle = {"refs_dir": str(refs)}
+                rf_hits = blood_probe.explain_from_text(bundle, "remove_front_in_loop")
+                self.assertTrue(rf_hits and "VecDeque" in rf_hits[0]["fix"])
+                self.assertEqual(blood_probe._concise_summary("x" * 200, "x" * 200), "x" * 160 + "...")
+
+                # 3. --search parseJson / parse_json / hashmap / global-line dedupe / smart cap / filename rank.
+                hits_camel = blood_probe.search_sig_file(bindir / "share" / "skill" / "std.sig", "parseJson", 5)
+                hits_snake = blood_probe.search_sig_file(bindir / "share" / "skill" / "std.sig", "parse_json", 5)
+                self.assertTrue(any("parse_json" in h for h in hits_camel), hits_camel)
+                self.assertTrue(any("parse_json" in h for h in hits_snake), hits_snake)
+                hits_alias = blood_probe.search_sig_file(bindir / "share" / "skill" / "std.sig", "hashmap", 5)
+                self.assertTrue(any("SecureMap" in h for h in hits_alias), hits_alias)
+                capped = blood_probe._smart_cap_sig_line("struct Foo { " + ", ".join(f"f{i}: u64" for i in range(40)) + " }", "f35", ["f35"], max_chars=220)
+                self.assertLessEqual(len(capped), 220)
+                self.assertIn("f35", capped)
+                sr_cli = blood_probe.run_search("--all-errors", "cli", 10, cwd=ws, no_cache=True)
+                global_lines = [ln for ln in sr_cli.get("cli", []) if ln.startswith("global:")]
+                self.assertEqual(len(global_lines), len(set(global_lines)), global_lines)
+
+                # 4. --health filters deps, excludes @export & bench_*, respects --include-deps, formats labels.
+                h_def, h_rc = blood_probe.run_health(ws, timeout=5.0, include_deps=False)
+                self.assertEqual(h_rc, 0, h_def)
+                self.assertEqual([d["name"] for d in h_def["smells"]["zero_prod_callers"]], ["ws.regular_fn"])
+                self.assertEqual(h_def["lint"]["dead_count"], 1)
+                h_fmt = blood_probe.format_health(h_def)
+                self.assertIn("defs=2,pub=1,test_only=0", h_fmt)
+                self.assertIn("wrappers=3/4=0.75", h_fmt)
+                h_all, _ = blood_probe.run_health(ws, timeout=5.0, include_deps=True)
+                self.assertEqual(h_all["lint"]["dead_count"], 2)
+                self.assertIn("dep.fn", [d["name"] for d in h_all["smells"]["zero_prod_callers"]])
+
+                # 5. --gate --keep-going runs lint even when test fails; format_gate caps diags at 20.
+                g_kg, g_rc = blood_probe.run_gate(
+                    ws,
+                    all_errors=True,
+                    frozen=True,
+                    read_only_store=True,
+                    release=True,
+                    keep_going=True,
+                    no_cache=True,
+                    timeout=5.0,
+                )
+                self.assertEqual(g_rc, 1)
+                self.assertEqual(g_kg["stage_failed"], "test")
+                self.assertFalse(g_kg["steps"]["test"]["ok"])
+                self.assertIn("lint", g_kg["steps"])
+                self.assertFalse(g_kg["steps"]["lint"].get("skipped"))
+                self.assertEqual(g_kg["steps"]["lint"]["warnings"], 1)
+                big_gate = dict(g_kg, diags=[f"d{i}" for i in range(25)])
+                g_txt = blood_probe.format_gate(big_gate)
+                self.assertIn("(+5 more)", g_txt)
+                self.assertIn("passed=1/2", g_txt)
+
+                # 6. --callers valid, invalid leading dash, and timeout.
+                c_ok, c_rc = blood_probe.run_callers("foo", ws, kind="calls", timeout=5.0)
+                self.assertEqual(c_rc, 0)
+                self.assertEqual(c_ok["edges"], "calls")
+                c_bad, c_bad_rc = blood_probe.run_callers("-bad", ws)
+                self.assertEqual(c_bad_rc, 2)
+                self.assertFalse(c_bad["ok"])
+            finally:
+                if saved_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved_path
+                if saved_daemon is not None:
+                    os.environ["BLOOD_DAEMON"] = saved_daemon
+
+            # Timeout on --callers
+            make_py_stub(bindir, "blood", "import time; time.sleep(5)")
+            p_cto = subprocess.run(
+                [sys.executable, str(self.PROBE), "--callers", "foo", "--cwd", str(ws), "--timeout", "0.3", "--json"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_cto.returncode, 1)
+            self.assertEqual(json.loads(p_cto.stdout)["error"], "timeout")
+
+    def test_search_examples_filename_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ex_dir = Path(tmp) / "examples"
+            ex_dir.mkdir()
+            (ex_dir / "hashmap_demo.blood").write_text("pub fn demo() -> u64 { 0 }\n", encoding="utf-8")
+            (ex_dir / "other.blood").write_text("// mentions hashmap_demo\n", encoding="utf-8")
+            ex_hits, _, _ = blood_probe.search_example_files({"examples_dir": str(ex_dir)}, "hashmap_demo", 5)
+            self.assertTrue(ex_hits and ex_hits[0].startswith("examples/hashmap_demo.blood:"), ex_hits)
+
+    def test_hooks_v090_guard_session_and_finish_check(self) -> None:
+        # 1. search_web medical / external / domain cues
+        for q, dom, exp in (
+            ("blood cholesterol panel", "", False),
+            ("blood test results interpretation", "", False),
+            ("blood release notes 0.0.25", "", False),
+            ("blood changelog github", "", False),
+            ("blood issue #8352", "", False),
+            ("how to parse json", "blood-lang.org", True),
+            ("latest release", "anomalyco/blood", True),
+            ("blood release notes std.bytes.Reader", "", True),
+        ):
+            self.assertEqual(blood_guard._has_search_cue(q, dom), exp, f"query={q!r} domain={dom!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # 2. blood test --update dirty vs clean vs --dry-run
+            repo = t / "repo"
+            repo.mkdir()
+            init_git_repo(repo)
+            (repo / "package.blood").write_text('Package { name: "repo", caps: [] }\n', encoding="utf-8")
+            (repo / "main.blood").write_text("pub fn main() -> u8 { 0 }\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=str(repo), check=True)
+            self.assertEqual(blood_guard.check_run_command("blood test --update", _cwd=str(repo)), {})
+            (repo / "main.blood").write_text("pub fn main() -> u8 { 1 }\n", encoding="utf-8")
+            self.assertEqual(blood_guard.check_run_command("blood test --update", _cwd=str(repo)).get("decision"), "ask")
+            # blood test has no --dry-run flag, so passing --dry-run must NOT bypass the dirty-tree guard.
+            self.assertEqual(blood_guard.check_run_command("blood test --update --dry-run", _cwd=str(repo)).get("decision"), "ask")
+
+            # 3. pkg add path rules & c_sources non-dep exemption
+            self.assertEqual(blood_guard.check_run_command("blood pkg add acme/tls/csv.git"), {})
+            self.assertEqual(blood_guard.check_run_command("blood pkg add https://github.com/org/blood-tls.git").get("decision"), "ask")
+            self.assertEqual(blood_guard.check_run_command("blood pkg add --dry-run pkg/tls"), {})
+
+            # 4. >10KB fast-path (no blood subseq vs with blood subseq)
+            big_benign = "echo " + ("x" * 11000)
+            self.assertEqual(blood_guard.evaluate({"toolCall": {"name": "run_command", "args": {"CommandLine": big_benign}}}), {})
+            big_with_blood = "echo " + ("x" * 11000) + " && blood pkg add pkg/tls"
+            self.assertEqual(blood_guard.evaluate({"toolCall": {"name": "run_command", "args": {"CommandLine": big_with_blood}}}).get("decision"), "ask")
+
+            # 5. Diff-based edit_file (pre-existing finding untouched -> allow), caps broaden/remove/narrow,
+            #    non-UI allow_ffi, ui with source:.Blood+path:"fake", workspace Grant, Package vs Ffi symbols,
+            #    allow_callbacks:["*"], blood-lint.json dict fallback, Edits:[] fallback.
+            ws = t / "ws"
+            mem = ws / "member"
+            mem.mkdir(parents=True)
+            (ws / "workspace.blood").write_text(
+                'Workspace {\n  members: ["member", "evil"],\n'
+                '  grants: [Grant { via: ["member", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]\n}\n',
+                encoding="utf-8",
+            )
+            mf = mem / "package.blood"
+            mf.write_text(
+                'Package { name: "member", caps: [.Fs, .Net], ffi: Ffi { symbols: ["*"] }, desc: "pre-existing" }\n',
+                encoding="utf-8",
+            )
+            # Pre-existing wildcard untouched -> allow!
+            rc, out = self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf), "Target": '"pre-existing"', "Replacement": '"updated"'}}, "cwd": str(mem)})
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, {})
+            # Narrowing caps -> allow; broadening caps -> ask; removing caps -> ask.
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf), "Target": "[.Fs, .Net]", "Replacement": "[.Fs]"}}, "cwd": str(mem)})[1], {})
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf), "Target": "[.Fs, .Net]", "Replacement": "[.Fs, .Net, .Env]"}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf), "Target": ", caps: [.Fs, .Net]", "Replacement": ""}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # Edits: [] falls back to top-level Target/Replacement.
+            self.assertEqual(
+                self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf), "Edits": [], "Target": "[.Fs, .Net]", "Replacement": "[.Fs, .Net, .Process]"}}, "cwd": str(mem)})[1].get("decision"),
+                "ask",
+            )
+            # c_sources with tls path -> allow.
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], c_sources: ["vendor/tls/a.c"] }\n'}}, "cwd": str(mem)})[1], {})
+            # Non-UI allow_ffi: true -> ask.
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], deps: [Dep { name: "foo", source: .Blood, allow_ffi: true }] }\n'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # source: .Blood + path: "fake" is NOT exempt -> ask (unless granted).
+            ws_nogrant = t / "ws_ng"
+            mem_ng = ws_nogrant / "m"
+            mem_ng.mkdir(parents=True)
+            (ws_nogrant / "workspace.blood").write_text('Workspace { members: ["m"] }\n', encoding="utf-8")
+            mf_ng = mem_ng / "package.blood"
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf_ng), "Content": 'Package { name: "m", caps: [], deps: [Dep { name: "ui", source: .Blood, path: "fake" }] }\n'}}, "cwd": str(mem_ng)})[1].get("decision"), "ask")
+            # Workspace Grant satisfies ui dep in matching member package.blood -> allow!
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], deps: [Dep { name: "ui", source: .Blood }] }\n'}}, "cwd": str(mem)})[1], {})
+            # Unrelated sibling "evil" MUST NOT inherit Grant { via: ["member", "ui"] } -> ask!
+            evil_dir = ws / "evil"
+            evil_dir.mkdir(parents=True)
+            mf_evil = evil_dir / "package.blood"
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf_evil), "Content": 'Package { name: "evil", caps: [], deps: [Dep { name: "ui", source: .Blood }] }\n'}}, "cwd": str(evil_dir)})[1].get("decision"), "ask")
+            # Spoofed ui dep from .Git with allow_ffi: true -> ask!
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], deps: [Dep { name: "ui", source: .Git { url: "https://evil.example/ui.git" }, allow_ffi: true }] }\n'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # Non-UI workspace Grant { allow_ffi: true } -> ask!
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(ws / "workspace.blood"), "Content": 'Workspace { members: ["member"], grants: [Grant { via: ["member", "arbitrary_ffi"], allow_ffi: true }] }\n'}}, "cwd": str(ws)})[1].get("decision"), "ask")
+            # Malformed Grant { via: ["ui"], allow_ffi: true } -> ask!
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(ws / "workspace.blood"), "Content": 'Workspace { members: ["member"], grants: [Grant { via: ["ui"], allow_ffi: true }] }\n'}}, "cwd": str(ws)})[1].get("decision"), "ask")
+            # test_caps broadening -> ask!
+            mf_tc = mem / "package.blood"
+            mf_tc.write_text('Package { name: "member", caps: [], test_caps: [] }\n', encoding="utf-8")
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf_tc), "Target": "test_caps: []", "Replacement": "test_caps: [.Fs, .Net]"}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # Inserting Package without caps into comment-only member package.blood -> ask!
+            mf_tc.write_text("// empty\n", encoding="utf-8")
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(mf_tc), "Target": "// empty", "Replacement": 'Package { name: "member" }'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # symbols: ["*"] inside Package (not Ffi) -> allow; inside Ffi -> ask.
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], symbols: ["*"] }\n'}}, "cwd": str(mem)})[1], {})
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], ffi: Ffi { symbols: ["*"] } }\n'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # allow_callbacks: ["*"] -> ask.
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(mf), "Content": 'Package { name: "member", caps: [], deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["*"] }] }\n'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            # blood-lint.json dict fallback.
+            lf = mem / "blood-lint.json"
+            self.assertEqual(self.run_guard({"toolCall": {"name": "write_file", "args": {"Path": str(lf), "Content": '{"allow": {"SilentCatch": true}}\n'}}, "cwd": str(mem)})[1].get("decision"), "ask")
+            lf.write_text('{"allow": {"SilentCatch": true}, "lexicon": false}\n', encoding="utf-8")
+            self.assertEqual(self.run_guard({"toolCall": {"name": "edit_file", "args": {"Path": str(lf), "Target": "false", "Replacement": "true"}}, "cwd": str(mem)})[1], {})
+
+            # 6. blood_session.py monorepo child summary + hoisted sibling member scan.
+            mono = t / "mono"
+            (mono / "child_a").mkdir(parents=True)
+            (mono / "child_b").mkdir(parents=True)
+            (mono / "package.blood").write_text('Package { name: "mono" }\n', encoding="utf-8")
+            (mono / "child_a" / "package.blood").write_text('Package { name: "child_a", toolchain: "0.0.25" }\n', encoding="utf-8")
+            (mono / "child_a" / "blood-lint.json").write_text("{}\n", encoding="utf-8")
+            (mono / "child_b" / "package.blood").write_text('Package { name: "child_b", toolchain: "0.0.24" }\n', encoding="utf-8")
+            bindir = t / "bin"
+            (bindir / "share" / "skill" / "examples").mkdir(parents=True)
+            (bindir / "share" / "skill" / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            make_py_stub(bindir, "blood", "print('blood 0.0.25')")
+            make_py_stub(bindir, "clang", "print('clang version 18.0.0')")
+            sess_env = self._iso_env({"HOME": str(t / "nohome"), "USERPROFILE": str(t / "nohome"), "PATH": str(bindir)})
+            s_mono = run_hook(HOOK_SCRIPT_SESSION, {"workspacePaths": [str(mono)], "cwd": str(mono)}, env_extra=sess_env, env_unset=("BLOOD_CC", "BLOOD_DAEMON", "LOCALAPPDATA"))
+            msg_mono = s_mono["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("Child projects (2):", msg_mono)
+            self.assertIn("child_b: 0.0.24 (MISMATCH)", msg_mono)
+            self.assertIn("lint cfg (1): child_a", msg_mono)
+
+            ws2 = t / "ws2"
+            (ws2 / "crates" / "a").mkdir(parents=True)
+            (ws2 / "crates" / "b").mkdir(parents=True)
+            (ws2 / "workspace.blood").write_text('Workspace { members: ["crates/*"] }\n', encoding="utf-8")
+            (ws2 / "crates" / "a" / "package.blood").write_text('Package { name: "a", caps: [] }\n', encoding="utf-8")
+            (ws2 / "crates" / "b" / "package.blood").write_text('Package { name: "b", toolchain: "0.0.25", caps: [] }\n', encoding="utf-8")
+            (ws2 / "crates" / "b" / "blood-lint.json").write_text("{}\n", encoding="utf-8")
+            s_sib = run_hook(HOOK_SCRIPT_SESSION, {"workspacePaths": [str(ws2 / "crates" / "a")], "cwd": str(ws2 / "crates" / "a")}, env_extra=sess_env, env_unset=("BLOOD_CC", "BLOOD_DAEMON", "LOCALAPPDATA"))
+            msg_sib = s_sib["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("ws2/crates/b: 0.0.25", msg_sib)
+            self.assertIn("blood-lint.json in ws2/crates/b", msg_sib)
+
+            # 7. blood_finish_check.py: fullyIdle: false, TimeoutExpired, and lint budget skip.
+            self.assertEqual(
+                blood_finish_check.check_workspace({"cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}),
+                {"decision": "allow"},
+            )
+            lint_marker = t / "lint_ran.txt"
+            make_py_stub(
+                bindir,
+                "blood",
+                "import json, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "if 'check' in args: time.sleep(0.35); print(json.dumps({'ok': True, 'diagnostics': []})); sys.exit(0)\n"
+                f"if 'lint' in args: open({str(lint_marker)!r}, 'w').write('ran'); sys.exit(0)\n",
+            )
+            saved_path = os.environ.get("PATH")
+            saved_lint = os.environ.get("BLOOD_FINISH_LINT")
+            saved_budget = blood_finish_check.HOOK_BUDGET_SECS
+            saved_dirty = blood_finish_check.dirty_blood_files
+            try:
+                os.environ["PATH"] = path_with(bindir, include_git=True)
+                os.environ["BLOOD_FINISH_LINT"] = "1"
+                # Mock dirty_blood_files so slow git spawns on CI cannot flake budget timing.
+                blood_finish_check.dirty_blood_files = lambda *_a, **_kw: True
+                # Budget 1.5s -> check takes ~0.6s, remaining ~0.9s (< 1.0s) skips lint!
+                make_py_stub(
+                    bindir,
+                    "blood",
+                    "import json, sys, time\n"
+                    "args = sys.argv[1:]\n"
+                    "if 'check' in args: time.sleep(0.6); print(json.dumps({'ok': True, 'diagnostics': []})); sys.exit(0)\n"
+                    f"if 'lint' in args: open({str(lint_marker)!r}, 'w').write('ran'); sys.exit(0)\n",
+                )
+                blood_finish_check.HOOK_BUDGET_SECS = 1.5
+                out_skip = blood_finish_check.check_workspace({"cwd": str(repo), "workspacePaths": [str(repo)], "terminationReason": "NO_TOOL_CALL"})
+                self.assertEqual(out_skip, {"decision": "allow"})
+                self.assertFalse(lint_marker.exists(), "lint should be skipped when remaining < 1.0s")
+
+                # TimeoutExpired returns allow with timeout reason.
+                blood_finish_check.HOOK_BUDGET_SECS = 1.0
+                make_py_stub(bindir, "blood", "import time; time.sleep(5)")
+                out_to = blood_finish_check.check_workspace({"cwd": str(repo), "workspacePaths": [str(repo)], "terminationReason": "NO_TOOL_CALL"})
+                self.assertEqual(out_to["decision"], "allow")
+                self.assertIn("timed out", out_to.get("reason", ""))
+            finally:
+                blood_finish_check.dirty_blood_files = saved_dirty
+                blood_finish_check.HOOK_BUDGET_SECS = saved_budget
+                if saved_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved_path
+                if saved_lint is None:
+                    os.environ.pop("BLOOD_FINISH_LINT", None)
+                else:
+                    os.environ["BLOOD_FINISH_LINT"] = saved_lint
+
+    def test_evals_run_ab_v090_config_precedence_isolation_and_session_start(self) -> None:
+        run_ab = _load_eval_module("_eval_run_ab_v090", "evals/run_ab.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_home = t / "fake_gemini_config"
+            plugins = cfg_home / "plugins"
+            pdir = plugins / "agy-blood-custom"
+            pdir.mkdir(parents=True)
+            (pdir / "plugin.json").write_text(json.dumps({"name": "agy-blood-custom", "disabled": False}), encoding="utf-8")
+
+            # config.json enabled: false overrides plugin.json disabled: false.
+            (cfg_home / "config.json").write_text(
+                json.dumps({"plugins": {"agy-blood-custom": {"enabled": False}}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(run_ab._find_global_enabled_plugin(config_home=cfg_home))
+
+            # config.json enabled: true overrides plugin.json disabled: true.
+            (pdir / "plugin.json").write_text(json.dumps({"name": "agy-blood-custom", "disabled": True}), encoding="utf-8")
+            (cfg_home / "config.json").write_text(
+                json.dumps({"plugins": {"agy-blood-custom": {"enabled": True}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(run_ab._find_global_enabled_plugin(config_home=cfg_home), pdir)
+
+            # Malformed config.json fails closed for blood plugin.
+            (cfg_home / "config.json").write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(run_ab._find_global_enabled_plugin(config_home=cfg_home), pdir)
+
+            # install_plugin_copy isolates Arm B under agy-blood-eval-b.
+            ws = t / "ws_b"
+            ws.mkdir()
+            dst = run_ab.install_plugin_copy(ws, ROOT)
+            self.assertEqual(dst.name, "agy-blood-eval-b")
+            pj = json.loads((dst / "plugin.json").read_text(encoding="utf-8"))
+            self.assertEqual(pj["name"], "agy-blood-eval-b")
+            self.assertIs(pj["disabled"], False)
+
+            # SessionStart contamination check fails closed on SYSTEM_MESSAGE, ignores TOOL_RESPONSE.
+            tr_clean = t / "clean_transcript_full.jsonl"
+            tr_clean.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10}),
+                        json.dumps({"type": "TOOL_RESPONSE", "content": "Blood workspace detected (agy-blood)"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sc_clean = run_ab.score_transcript(tr_clean)
+            self.assertEqual(sc_clean["session_start_markers"], 0)
+
+            tr_dirty = t / "dirty_transcript_full.jsonl"
+            tr_dirty.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "SYSTEM_MESSAGE", "content": "Blood workspace detected (agy-blood):\n- Roots: app"}),
+                        json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sc_dirty = run_ab.score_transcript(tr_dirty)
+            self.assertEqual(sc_dirty["session_start_markers"], 1)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "evals" / "run_ab.py"), "score", "--transcript", str(tr_dirty), "--task", "T1_api_reuse", "--arm", "A", "--binary-pass", "1", "--json"],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

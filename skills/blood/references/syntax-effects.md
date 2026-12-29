@@ -1,0 +1,41 @@
+# Blood Syntax, Closures, Layers, Ownership & Contracts
+
+Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide language`, `blood guide effects`, `blood guide ownership`, or `blood guide traps`.
+
+## Closures & Headers
+
+- Canonical syntax (`v0.0.17`+): brace closures and arrow types — `xs.filter { x => x.ok }`, `v.sort_by { a, b => b.n.cmp(a.n) }`, `A -> B` (read borrow, right-assoc), `() -> R`, `(A, B) -> R`, `(mut T) -> R`, `(move T) -> R`. Prefer over legacy `|x| ...` / `|T| -> R`.
+- Explicit return type requires parens on parameters: `{ (x: T) -> R => body }`, `{ (x) -> R => body }`, `{ () -> R => body }`. `{ (x, y) => ... }` and `{ x -> R => ... }` are rejected.
+- Zero-arg closures: `retry() { refresh() }` (trailing) or `{ => refresh() }` (arg position: `schedule({ => refresh() })`). Plain `{ refresh() }` is an eager block, and bare `retry { refresh() }` is rejected.
+- **Header trap:** inside `if`, `while`, `match`, and `for` headers, parenthesize the callback or call — `if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`. A newline before `{` does not attach a trailing closure.
+- **Stored closures:** `fn(A) -> B` cannot capture, declare `needs`, or declare `fails`. Call a struct field via `let run = job.run; run(x)`. `from { ... }` then `fails E` bind to the rightmost `->` (`A -> B from { x } fails E`); unbraced `from x` stays on the enclosing `fn`.
+
+## Patterns, Keywords & Lender Elision
+
+- **Rule P / P′:** sole named variant field sits at position 0 (`Option.Some(x)`, `.Ok(v)`, `.Err(e)`, `.Tick(n)`). Multi-field variants use braces (`.Note { tag: "ok" }`). Bare `Some(x)`/`None` fail as expressions (valid in `match`/`is`/`let ... else`).
+- **No positional rest:** `Pt(a, ..)` is refused — write `Pt(a, _)`. `..` works only in braced patterns (`.Note { score, .. }`).
+- **Legacy reserved words:** `region` and `recur` remain keywords — escape identifiers as `r#region` / `r#recur`.
+- **Bodiless op lender elision:** on bodiless `trait` or non-foreign `service` ops, an explicit `from` row stays verbatim (empty `from` on a `view`/slice return is rejected). When omitted, a reference-returning op borrows nothing (0 candidates), the sole non-callable param (1 candidate), or the unique non-`move` `Self` param on a `trait` op; otherwise write `from { <param> }`.
+
+## Pure-Library DI, `.None` & Middleware Order
+
+- Services are open interfaces for pure code too (`needs { S }`; any package can define a `layer`).
+- Optional layers / empty fakes can use `S.None` (or explicit no-op layers); parameterized layers take `view`/`move` state (`mut`: `layer_captures_borrow`) and may declare `fails`, `let` steps, and `defer`/`errdefer` (one direct non-generic call; `errdefer` cannot fail).
+- **Middleware order:** in one `provide`, Blood auto-sorts dependencies and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left-to-right above the base regardless of base position — `provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body.
+
+## Ownership, Linear, Views & Clone Ladder
+
+- `Option<linear T>`: use `match move x` or `let .Some(v) = x else { return }` (`if x is .Some(v)` borrows unless `move x`). Note: non-`Copy` `Result` and some owned-enum payloads can still borrow under `match move`; read `Copy` fields into a `let` before moving the parent struct.
+- Indexed slot recycling (`move v[i]` is forbidden): use `std.Vec.replace(mut v, i, move x)` / `std.Vec.take(mut v, i)` (`fails { std.NotFound }`), or `std.mem.replace(mut v[i], move x)` for infallible in-bounds indices / `linear` (`?Discard`) elements.
+- Clone ladder: (1) `get_view`/`view_of()`/`: view str`, (2) `std.mem.{replace,swap,take}`, (3) `Vec.append_move`, (4) `Map.get_view`/`Map.push_entry`, (5) push + `truncate(saved)` scope guards, (6) `.to_owned()`/`.clone()`.
+- Visibility & lint hygiene: bare `fn` is public (`unwired_export` flags test-only exports in binary pkgs — mark `priv fn`; sibling files in one `namespace` resolve free `priv fn`, not `priv fn Type.method`). Prefix cross-file assertion helpers with `assert`/`expect`/`check`/`verify` (`assertless_test`). **Do not stamp `// hand:` comments** on unavoidable clones.
+
+## Contracts & Refined Types
+
+- `requires cond` / `ensures { r => cond }` (`ensures {}` rejected): pure, total `bool` runtime entry/exit checks on free functions (**unsupported on trait/impl, service/layer, and intrinsic ops**). Feed the bounds prover and LLVM optimizer.
+- Failing `requires` traps `requires_violation` (blaming caller); failing `ensures` (skipped on `fail`) traps `ensures_violation` (blaming callee).
+- Refined types: `type Percent = u64 where self <= 100`. Path-guarded unsigned values prove statically; otherwise `Percent(n)` traps and `Percent.check(n)` returns `Option<Percent>`.
+
+## `@derive(std.SoA)` Generated API
+
+- Emits `{T}.SoA` with `priv std.Vec<F>` columns (sealed to `T`'s home namespace), `{T}.SoA.View` (`view_of`/`view_of_mut`), `{T}.SoA.Ref` (`get_view`), `{T}.SoA.Iter` (`iter`/`next`), `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`.

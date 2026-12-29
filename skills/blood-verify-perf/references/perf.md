@@ -1,6 +1,6 @@
 # Blood Profiling, Codegen, Stats & `@budget` Reference
 
-Companion to `skills/blood-verify-perf/SKILL.md`. Check `blood bench -h` and `blood profile -h` for complete flag lists.
+Companion to `skills/blood-verify-perf/SKILL.md`. Check `blood bench -h`, `blood profile -h`, and `blood-dev --help` for full flag lists.
 
 ## 1. Deterministic-First Profiling Funnel
 
@@ -12,21 +12,22 @@ Companion to `skills/blood-verify-perf/SKILL.md`. Check `blood bench -h` and `bl
 
 ## 2. `std.perf` & `std.perf.stats`
 
+- `std.perf.Bencher.set_bytes_per_iter(n)` reports throughput denominator (must match bytes actually processed per iteration).
 - `std.perf.{PairedRun, PairedReport, ratio_ci_95}` (`ratio_ci_95` is `cur/prev`, opposite of `PairedReport.verdict` `base/cand`).
-- `std.perf.stats.{build_abba_schedule, VerdictConfig, PerfVerdict, Sample, InconclusiveReason, sort_f64, median_sorted}`; `abba_order`, `analyze`, `is_bimodal`, `relative_iqr`/`mad`, `resample_median`.
+- `std.perf.stats.{build_abba_schedule, VerdictConfig, PerfVerdict, Sample, InconclusiveReason, sort_f64, median_sorted}`; `abba_order`, `analyze`, `is_bimodal`, `relative_iqr`, `relative_mad`, `resample_median`.
 - Counters & timing: `HwCounters` (needs `Process`), `HwExtended`, `PerfSampler`, `RusageDelta`, `wait4_rusage`, `mux_residency_pct`, `EpochLock`, `now_ns()`, cumulative `heap_allocs()`/`heap_bytes()`/`buffer_copies()`, `x.black_box()`.
 
-## 3. Tuning & Memory Debug
+## 3. Tuning, Memory Debug & `blood-dev`
 
 - Release keeps overflow checks (match rivals `-C overflow-checks=yes` + same CPU). For C++ differential oracles, pass `-ffp-contract=off`.
 - Optimization & PGO: `--opt 3`, `--lto thin` (Linux: `ld.lld`), `--pgo generate[=DIR]` → merge with **`llvm-profdata`** → `--pgo use=merged.profdata`.
 - `BLOOD_CPU=native|generic|x86-64-v4|-mno-simd128|no-simd128` (`-mno-*` replaces `-march=x86-64-v3` on x86-64; cross-arch ignores `BLOOD_CPU` except `generic`/Wasm `no-simd128`).
-- Build/cache env: `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`.
-- Mem debug: `BLOOD_RT_SCRUB=1`, `BLOOD_RT_NOCACHE=1` (e.g. via `blood-dev verify --scrub`). Child peak RSS: GNU `/usr/bin/time -f %M`.
-- Bundled `blood-dev`: `strobe --cmd-a A --cmd-b B --runs N --json` (interleaved ABBA), `ab <base-bin> <cand-bin> -- <args>`, `verify --scrub`, `release-check`, `bench-run`, `check-examples`, `ci {ratchet-diff,pkg-tests,clean-room,api-diff}`.
+- Build/cache env: `BLOOD_THREADS`, `BLOOD_JOBS`, `BLOOD_OBJ_CACHE=0`. Mem debug: `BLOOD_RT_SCRUB=1`, `BLOOD_RT_NOCACHE=1` (`blood-dev verify --scrub`). Child peak RSS: GNU `/usr/bin/time -f %M`.
+- **`blood-dev` commands:** `bootstrap`, `verify [--scrub]`, `changelog`, `strobe --cmd-a A --cmd-b B --runs N --json`, `ab <base-bin> <cand-bin> -- <args>`, `release-check`, `release-diff [--old P --new P|--draft|--check P]`, `kaizen`, `receipt`, `bench-validate`, `bench-run` (`--list`, `--validate`, `--lock-rivals`, `--check-rivals`, `--suite <id|all>`, `--tag`, `--runs`, `--out`, `--check-quiet`, `--max-load`, `--pin-core`, `--collect-counters`, `--dry-run`, `--blood`, `--corpus`, `--compare`, `--in`, `--fail-on-regression`, `--manifest`), `bench-cli-suite`, `gen-std-sig`, `gen-errors`, `gen-guide`, `check-examples`, `ci {pkg-tests,clean-room,api-diff,ratchet-diff}` (`ratchet-diff --base REF [--head REF] [--root DIR] [--ratchet std-silent-clone|folder-shape|lint] [--shadow] [--json]`).
+- **`blood-dev` env vars:** `BLOOD`, `BASE_REF`, `BENCH_BIN`, `BENCH_CORPUS`, `BENCH_KEEP`, `BENCH_LIBCNT`, `BENCH_PIN_CORE`, `BENCH_REBUILD`, `BENCH_WARMUP`, `STROBE_BIN`.
 
 ## 4. Integrity, `@budget` & `@overflow`
 
-- Setup outside `while b.step()`; `.black_box()` + byte-exact parity (use a sampled checksum inside `while b.step()` + full FNV-1a post-loop); throughput denominator = bytes actually processed; separate cold/warm; `taskset -c 0`; record governor, `perf_event_paranoid`, versions, flags; `ABBA` + CIs + `--hw`/`perf stat`/`callgrind` (`dhat`/`heaptrack`, `perf c2c`).
+- Setup outside `while b.step()`; `.black_box()` + byte-exact parity (sampled checksum inside loop + full FNV-1a post-loop); separate cold/warm; `taskset -c 0`; record governor, `perf_event_paranoid`, versions, flags; `ABBA` + CIs + `--hw`/`perf stat`/`callgrind` (`dhat`/`heaptrack`, `perf c2c`).
 - `@budget(max_steps:, max_heap_allocs:, max_buffer_copies:)`: error in `const`, runtime trap (`step_budget_exceeded`/`heap_budget_exceeded`/`buffer_copy_budget_exceeded`) in `fn`; `Arena` uncounted; native `max_steps` skips `std` internals (VM counts them). Stops inlining — put `@budget` on a private test wrapper, not a hot leaf.
-- `@overflow(wrap)`: wraps `+ - *`, unary `-`, masks shifts (`/ 0`, `MIN / -1`, `MIN % -1` trap). For C/C++ codec ports, pair `@overflow(wrap)` helpers with shift counts (unsigned shifts widen narrower unsigned counts; `.to_u8()` is only needed when rhs is signed or wider than lhs — signed lhs takes matching width), and clamp UV/domain values before float→int. Split `@inline` fast path from `@cold` slow path; `@align(128)` / `std.sync.CachePadded<T>`. Clone ladder: `get_view`/`view_of` → `move` → `.to_owned()`/`.clone()`; avoid `Vec.remove(0)` (`std.VecDeque`); hoist `let b: [u8] = s`.
+- `@overflow(wrap)`: wraps `+ - *`, unary `-`, masks shifts (`/ 0`, `MIN / -1`, `MIN % -1` trap). Pair `@overflow(wrap)` helpers with matching shift widths and clamp UV/domain values before float→int. Split `@inline` fast path from `@cold` slow path; `@align(128)` / `std.sync.CachePadded<T>`. Clone ladder: `get_view`/`view_of` → `move` → `.to_owned()`/`.clone()`; avoid `Vec.remove(0)` (`std.VecDeque`); hoist `let b: [u8] = s`.

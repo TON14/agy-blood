@@ -25,13 +25,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Compile Python sources and validate JSON manifests
+      - name: Compile Python sources, validate JSON manifests, and check version parity
         run: >-
-          python -c "import json, pathlib, py_compile;
+          python -c "import json, pathlib, py_compile, re;
           files = [p for d in ('scripts', 'hooks', 'tests', 'evals') for p in sorted(pathlib.Path(d).glob('*.py'))];
           assert files, 'no python files found';
           [py_compile.compile(str(p), doraise=True) for p in files];
-          [json.loads(pathlib.Path(j).read_text(encoding='utf-8')) for j in ('plugin.json', 'hooks.json', 'evals/tasks.json')];
-          print(f'Validated {len(files)} Python files and 3 JSON manifests')"
+          pj = json.loads(pathlib.Path('plugin.json').read_text(encoding='utf-8'));
+          [json.loads(pathlib.Path(j).read_text(encoding='utf-8')) for j in ('hooks.json', 'evals/tasks.json')];
+          ver = pj['version'];
+          readme = pathlib.Path('README.md').read_text(encoding='utf-8');
+          assert re.search(rf'\bv{re.escape(ver)}\b', readme), f'README.md missing v{ver}';
+          print(f'Validated {len(files)} Python files, 3 JSON manifests, and version v{ver}')"
       - name: Run plugin unit & contract tests
         run: python -m unittest discover -s tests -v

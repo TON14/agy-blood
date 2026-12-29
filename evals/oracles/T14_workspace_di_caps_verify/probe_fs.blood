@@ -1,0 +1,5 @@
+namespace core.oracle_probe_fs
+
+pub fn main() needs { std.sys.Fs } {
+    let _ = std.sys.Fs.exists("/etc/hosts") ?? false
+}

@@ -1,0 +1,10 @@
+namespace core
+
+// BUG: hand-rolled 3-element smoke check misses the length > 8 parallel bug.
+test "smoke small batch" {
+    let sample: Vec<u64> = [1u64, 2u64, 3u64]
+    let got = provide { std.tasks.Tasks.Deterministic } {
+        batch_score_par(sample.view_of())
+    }
+    assert got == batch_score_seq(sample.view_of())
+}

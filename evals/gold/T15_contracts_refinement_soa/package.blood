@@ -1,0 +1,4 @@
+Package {
+    name: "t15_contracts_refinement_soa"
+    caps: []
+}

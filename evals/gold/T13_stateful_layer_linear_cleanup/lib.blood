@@ -1,0 +1,120 @@
+namespace t13_stateful_layer_linear_cleanup
+
+pub linear struct Lease {
+    priv weight: u64
+}
+
+pub fn make_lease(weight: u64) -> Lease {
+    Lease { weight }
+}
+
+pub fn consume_lease(move l: Lease) -> u64 {
+    let Lease { weight } = move l
+    weight
+}
+
+pub linear struct Vault {
+    priv total: u64
+    priv seal: Lease
+}
+
+priv fn vault_record(mut v: Vault, amount: u64) -> u64 {
+    v.total += amount
+    v.total
+}
+
+priv fn add_shared(counter: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) {
+    counter.with { a =>
+        let _ = a.fetch_add(n, .SeqCst)
+    }
+}
+
+priv fn drop_vault(move v: Vault, finalized: std.sync.Shared<std.sync.Atomic<u64>>) {
+    let Vault { total: _, seal } = move v
+    let _ = consume_lease(move seal)
+    add_shared(finalized, 1u64)
+}
+
+priv fn release_vault(
+    move vault: std.sync.Shared<std.sync.Mutex<Vault>>,
+    finalized: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    std.sync.Shared.release_mutex_with(move vault) { move v =>
+        drop_vault(move v, finalized)
+    }
+}
+
+priv fn drain_leases(
+    move ch: std.sync.Channel<Lease>,
+    retired: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    std.sync.Channel.close_drain(move ch) { move item =>
+        let w = consume_lease(move item)
+        add_shared(retired, w)
+    }
+}
+
+priv fn release_sink(move sink: std.sync.Sink<Lease>) {
+    std.sync.Sink.release(move sink)
+}
+
+priv fn make_channel(cap: u64) -> std.sync.Channel<Lease> {
+    std.sync.Channel.new<Lease>(cap)
+}
+
+priv fn make_sink(ch: std.sync.Channel<Lease>) -> std.sync.Sink<Lease> {
+    ch.sink()
+}
+
+pub service QuotaLedger {
+    fn record(amount: u64) -> u64;
+    fn enqueue(weight: u64) -> bool;
+    fn drain_one() -> Option<u64>;
+}
+
+pub layer QuotaLedger.Scoped(
+    cap: u64,
+    move retired: std.sync.Shared<std.sync.Atomic<u64>>,
+    move finalized: std.sync.Shared<std.sync.Atomic<u64>>,
+): QuotaLedger {
+    let vault: std.sync.Shared<std.sync.Mutex<Vault>> = std.sync.Shared.new_mutex(Vault {
+        total: 0u64,
+        seal: make_lease(1u64),
+    })
+    let ch: std.sync.Channel<Lease> = make_channel(cap)
+    let sink: std.sync.Sink<Lease> = make_sink(ch)
+    defer release_sink(move sink)
+    defer drain_leases(move ch, retired)
+    defer release_vault(move vault, finalized)
+    fn record(amount: u64) -> u64 {
+        std.sync.Shared.with_mutex(vault) { mut v =>
+            vault_record(mut v, amount)
+        }
+    }
+    fn enqueue(weight: u64) -> bool {
+        let s = std.sync.Sink.share(sink)
+        let ok = match s.try_send(make_lease(weight)) {
+            .Ok(()) => true,
+            .Err(.Full(left)) => {
+                let _ = consume_lease(move left)
+                false
+            },
+            .Err(.Closed(left)) => {
+                let _ = consume_lease(move left)
+                false
+            },
+        }
+        std.sync.Sink.release(move s)
+        ok
+    }
+    fn drain_one() -> Option<u64> {
+        match ch.try_recv() {
+            .Ok(item) => {
+                let w = consume_lease(move item)
+                add_shared(retired, w)
+                .Some(w)
+            },
+            .Err(_) => .None,
+        }
+    }
+}

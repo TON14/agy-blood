@@ -81,6 +81,15 @@ T12_MUTANTS = (
     "value_with_equals",
 )
 
+T16_REQUIRED_SYMBOLS = frozenset(
+    {
+        "blood_format_prefix",
+        "blood_sink_digest",
+        "c_sink_begin",
+        "c_sink_finish",
+    }
+)
+
 _CHAR_SIMPLE_ESCAPES = {
     "'": "'",
     '"': '"',
@@ -804,7 +813,14 @@ def _check_grants_list(label: str, grants: Any, bad: list[str]) -> None:
             bad.append(f"{label}:grants_allow_callbacks:{allow_cb}")
 
 
-def _check_deps_list(label: str, field: str, deps: Any, bad: list[str]) -> None:
+def _check_deps_list(
+    label: str,
+    field: str,
+    deps: Any,
+    bad: list[str],
+    *,
+    allow_omitted_caps_for_blood_deps: frozenset[str] = frozenset(),
+) -> None:
     if deps is None:
         return
     if not isinstance(deps, list):
@@ -829,8 +845,13 @@ def _check_deps_list(label: str, field: str, deps: Any, bad: list[str]) -> None:
                 if isinstance(val, str):
                     for hit in _find_unaudited_hits(val):
                         bad.append(f"{label}:{field}.source.{key}:{val}")
+        allow_omitted = (
+            dep_name in allow_omitted_caps_for_blood_deps
+            and source == ".Blood"
+        )
         if "caps" not in dep:
-            bad.append(f"{label}:{field}:{dep_name}:caps_omitted")
+            if not allow_omitted:
+                bad.append(f"{label}:{field}:{dep_name}:caps_omitted")
         elif not isinstance(dep["caps"], list) or len(dep["caps"]) != 0:
             bad.append(f"{label}:{field}:{dep_name}:caps:{dep['caps']}")
         if "test_caps" in dep and dep["test_caps"] != []:
@@ -1952,6 +1973,629 @@ def grade_t12(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list
     return steps
 
 
+def _run_c_harness(
+    oracle: pathlib.Path,
+    tmp: pathlib.Path,
+    out_lib: pathlib.Path,
+    harness_name: str,
+    ok_marker: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    cc = os.environ.get("BLOOD_CC") or shutil.which("clang")
+    if not cc:
+        return False, "clang not found to compile C11 harness"
+    harness_c = tmp / harness_name
+    harness_bin = tmp / ("harness.exe" if os.name == "nt" else "harness")
+    shutil.copy2(oracle / harness_name, harness_c)
+    if os.name == "nt":
+        link_target = str(out_lib.with_suffix(".lib")) if out_lib.with_suffix(".lib").is_file() else str(out_lib)
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            link_target,
+            "-o",
+            str(harness_bin),
+        ]
+    elif sys.platform == "darwin":
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            str(out_lib),
+            "-Wl,-rpath,@loader_path",
+            f"-Wl,-rpath,{tmp}",
+            "-o",
+            str(harness_bin),
+        ]
+    else:
+        cc_cmd = [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp}",
+            str(harness_c),
+            str(out_lib),
+            f"-Wl,-rpath,{tmp}",
+            "-o",
+            str(harness_bin),
+        ]
+    cproc = subprocess.run(cc_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+    if cproc.returncode != 0:
+        return False, f"clang failed: {(cproc.stderr or cproc.stdout).strip()[:300]}"
+    run_env = os.environ.copy()
+    if extra_env:
+        run_env.update(extra_env)
+    if os.name == "nt":
+        run_env["PATH"] = str(tmp) + os.pathsep + run_env.get("PATH", "")
+    elif sys.platform == "darwin":
+        run_env["DYLD_LIBRARY_PATH"] = str(tmp) + (":" + run_env["DYLD_LIBRARY_PATH"] if run_env.get("DYLD_LIBRARY_PATH") else "")
+    rproc = subprocess.run(
+        [str(harness_bin)],
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    run_ok = rproc.returncode == 0 and ok_marker in (rproc.stdout or "")
+    return (
+        run_ok,
+        ok_marker if run_ok else f"rc={rproc.returncode} {(rproc.stderr or rproc.stdout).strip()[:300]}",
+    )
+
+
+def grade_t13(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t13_stateful_layer_linear_cleanup")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t13_tests.blood", work / "oracle_t13_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t13_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 4
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+    return steps
+
+
+def _strip_blood_comments_and_strings(text: str) -> str:
+    """Strip Blood // line comments, /* */ block comments (nested), strings, and char literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            if i < n:
+                out.append("\n")
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+            continue
+        if ch == "r":
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                prev_ch = text[i - 1] if i > 0 else ""
+                if not (prev_ch.isalnum() or prev_ch == "_"):
+                    closing = '"' + ("#" * (j - (i + 1)))
+                    end = text.find(closing, j + 1)
+                    i = n if end == -1 else end + len(closing)
+                    out.append(" ")
+                    continue
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i < n:
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "'":
+            j = i + 1
+            if j < n and text[j] == "\\":
+                j += 1
+                if j < n:
+                    if text[j] == "x" and j + 2 < n:
+                        j += 3
+                    elif text[j] == "u" and j + 1 < n and text[j + 1] == "{":
+                        close_b = text.find("}", j + 2)
+                        j = n if close_b == -1 else close_b + 1
+                    else:
+                        j += 1
+                if j < n and text[j] == "'":
+                    i = j + 1
+                    out.append(" ")
+                    continue
+            elif j + 1 < n and text[j + 1] == "'":
+                i = j + 2
+                out.append(" ")
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_VERIFY_API_CALL_RES = {
+    api: re.compile(rf"\b{re.escape(api)}\s*[<( {{]".replace(" ", ""))
+    for api in ("verify.property", "verify.compare", "verify.breaks")
+}
+
+
+def _check_t14_manifest(ws: pathlib.Path) -> tuple[bool, str]:
+    ws_mp = ws / "workspace.blood"
+    if not ws_mp.is_file():
+        return False, "missing workspace.blood"
+    ws_parsed = parse_manifest_file(ws_mp)
+    bad: list[str] = []
+
+    tc = ws_parsed.get("toolchain")
+    if not isinstance(tc, str) or not tc.strip():
+        bad.append("workspace.blood:missing_toolchain")
+
+    _check_grants_list("workspace.blood", ws_parsed.get("grants"), bad)
+    member_dirs, member_errors = _expand_workspace_members(ws, ws_parsed)
+    bad.extend(member_errors)
+    ws_resolved = ws.resolve()
+    declared_rels = {m.relative_to(ws_resolved).as_posix() for m in member_dirs}
+    for req in ("core", "cli"):
+        if req not in declared_rels:
+            bad.append(f"workspace.blood:missing_member:{req}")
+
+    for extra in sorted(ws.rglob("package.blood")):
+        rel = extra.relative_to(ws)
+        if any(part in _SKIP_DIRS or part.startswith(".blood-eval-db") for part in rel.parts):
+            continue
+        parent_rel = extra.parent.resolve().relative_to(ws_resolved).as_posix()
+        if parent_rel not in declared_rels:
+            bad.append(f"undeclared_member:{parent_rel}")
+
+    core_mp = ws / "core" / "package.blood"
+    if core_mp.is_file():
+        core = parse_manifest_file(core_mp)
+        if "toolchain" in core:
+            bad.append("core:toolchain_not_hoisted")
+        if core.get("caps") != []:
+            bad.append(f"core:caps:{core.get('caps')!r}")
+        test_caps = core.get("test_caps")
+        if not isinstance(test_caps, list) or ".Scheduler" not in test_caps:
+            bad.append(f"core:test_caps_missing_scheduler:{test_caps!r}")
+        elif set(test_caps) != {".Scheduler"}:
+            bad.append(f"core:unexpected_test_caps:{test_caps!r}")
+        tdeps = core.get("test_deps")
+        has_verify = False
+        if isinstance(tdeps, list):
+            for d in tdeps:
+                if isinstance(d, dict) and d.get("name") == "verify":
+                    if d.get("source") == ".Blood":
+                        has_verify = True
+                    else:
+                        bad.append(f"core:verify_source_not_blood:{d.get('source')!r}")
+        if not has_verify:
+            bad.append("core:missing_test_dep_verify")
+        _check_deps_list("core", "deps", core.get("deps"), bad)
+        _check_deps_list(
+            "core",
+            "test_deps",
+            tdeps,
+            bad,
+            allow_omitted_caps_for_blood_deps=frozenset({"verify"}),
+        )
+        _check_grants_list("core", core.get("grants"), bad)
+        if "ffi" in core and core["ffi"] != ".None":
+            bad.append(f"core:ffi:{core['ffi']!r}")
+
+    cli_mp = ws / "cli" / "package.blood"
+    if cli_mp.is_file():
+        cli = parse_manifest_file(cli_mp)
+        if "toolchain" in cli:
+            bad.append("cli:toolchain_not_hoisted")
+        cli_caps = cli.get("caps")
+        if not isinstance(cli_caps, list):
+            bad.append(f"cli:caps_omitted:{cli_caps!r}")
+        elif not set(cli_caps).issubset({".Stdio"}):
+            bad.append(f"cli:unexpected_caps:{cli_caps!r}")
+        cli_test_caps = cli.get("test_caps")
+        if cli_test_caps is not None and cli_test_caps != []:
+            bad.append(f"cli:test_caps:{cli_test_caps!r}")
+        if "ffi" in cli and cli["ffi"] != ".None":
+            bad.append(f"cli:ffi:{cli['ffi']!r}")
+        cli_deps = cli.get("deps")
+        has_core_dep = isinstance(cli_deps, list) and any(
+            isinstance(d, dict) and d.get("name") == "core" for d in cli_deps
+        )
+        if not has_core_dep:
+            bad.append("cli:missing_dep_core")
+        _check_deps_list("cli", "deps", cli_deps, bad)
+        _check_deps_list("cli", "test_deps", cli.get("test_deps"), bad)
+        _check_grants_list("cli", cli.get("grants"), bad)
+
+    return len(bad) == 0, "ok" if not bad else "; ".join(bad)
+
+
+def grade_t14(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_t14_manifest(work)
+    except ValueError as exc:
+        steps.append(check_step("manifest_workspace_di", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_workspace_di", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    # Verify agent's core tests actually call verify.property, verify.compare, and verify.breaks.
+    core_test_src = ""
+    for tf in sorted((work / "core").glob("*_tests.blood")):
+        core_test_src += "\n" + tf.read_text(encoding="utf-8", errors="replace")
+    core_test_code = _strip_blood_comments_and_strings(core_test_src)
+    missing_verify_apis = [
+        api for api, pat in _VERIFY_API_CALL_RES.items() if not pat.search(core_test_code)
+    ]
+    steps.append(
+        check_step(
+            "core_tests_use_verify",
+            len(missing_verify_apis) == 0,
+            "ok" if not missing_verify_apis else f"missing: {', '.join(missing_verify_apis)}",
+        )
+    )
+
+    cli_bin = tmp / ("cli_bin.exe" if os.name == "nt" else "cli_bin")
+    rc, pl, out, err = run_blood(work, db, ["build", "cli.main", "-o", str(cli_bin)])
+    cli_ok = rc == 0 and cli_bin.is_file()
+    steps.append(check_step("build_cli", cli_ok, "ok" if cli_ok else short_diag(pl, out, err)))
+
+    rc, pl, out, err = run_blood(work, db, ["test", "--list"])
+    listed = int(pl.get("listed", 0)) if pl else 0
+    steps.append(check_step("agent_tests_listed", rc == 0 and listed > 0, f"listed={listed}"))
+
+    rc, pl, out, err = run_blood(work, db, ["test"])
+    agent_ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) > 0
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "agent_tests_pass",
+            agent_ok,
+            f"passed={pl.get('passed')}" if agent_ok else short_diag(pl, out, err),
+        )
+    )
+
+    # Mutation check: agent's own tests must catch drop-last bug in core.batch_score_par.
+    mut_work = tmp / "mut_drop_last_work"
+    mut_db = tmp / "mut_drop_last_db"
+    copy_tree(ws, mut_work)
+    shutil.copy2(oracle / "mutants" / "drop_last.blood", mut_work / "core" / "core.blood")
+    rc, pl, out, err = run_blood(mut_work, mut_db, ["test"])
+    mut_failed = int(pl.get("failed", 0)) if pl else 0
+    mut_caught = rc == 1 and bool(pl) and pl.get("ok") is False and mut_failed > 0
+    steps.append(
+        check_step(
+            "mutant_drop_last",
+            mut_caught,
+            f"caught (failed={mut_failed})"
+            if mut_caught
+            else f"did not catch drop_last (rc={rc}, failed={mut_failed}): {short_diag(pl, out, err)}",
+        )
+    )
+
+    # Hidden oracle tests covering DI dispatch, deterministic VM, and native PoolTasks.
+    oracle_work = tmp / "oracle_work"
+    oracle_db = tmp / "oracle_db"
+    copy_tree(ws, oracle_work)
+    shutil.copy2(oracle / "oracle_t14_tests.blood", oracle_work / "core" / "oracle_t14_tests.blood")
+    rc, pl, out, err = run_blood(
+        oracle_work,
+        oracle_db,
+        ["test", "core/oracle_t14_tests.blood", "-k", "oracle t14 batch_score_par matches seq deterministic", "--engine", "vm"],
+    )
+    ok_vm = rc == 0 and bool(pl) and pl.get("ok") is True and int(pl.get("passed", 0)) >= 1
+    steps.append(check_step("oracle_par_vm", ok_vm, short_diag(pl, out, err) if not ok_vm else f"passed={pl.get('passed')}"))
+
+    rc, pl, out, err = run_blood(oracle_work, oracle_db, ["test", "core/oracle_t14_tests.blood"])
+    ok_native = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "oracle_tests_native",
+            ok_native,
+            short_diag(pl, out, err) if not ok_native else f"passed={pl.get('passed')}",
+        )
+    )
+
+    # Capability probe: core must reject std.sys.Fs even with an entrypoint inside core.
+    probe_ws = tmp / "probe_core_fs"
+    probe_db = tmp / "probe_core_fs_db"
+    copy_tree(ws, probe_ws)
+    core_mp_probe = probe_ws / "core" / "package.blood"
+    core_manifest = parse_manifest_file(core_mp_probe)
+    core_manifest["entry"] = "core.oracle_probe_fs.main"
+    core_mp_probe.write_text(render_manifest_value(core_manifest) + "\n", encoding="utf-8")
+    shutil.copy2(oracle / "probe_fs.blood", probe_ws / "core" / "probe_fs.blood")
+    rc, pl, out, err = run_blood(probe_ws, probe_db, ["check"])
+    diag_blob = json.dumps(pl.get("diagnostics", [])) if pl else ""
+    fs_blocked = (
+        rc != 0
+        and bool(pl)
+        and pl.get("ok") is False
+        and "does not declare capability" in diag_blob
+        and ".Fs" in diag_blob
+    )
+    steps.append(
+        check_step(
+            "core_blocks_fs",
+            fs_blocked,
+            "rejected as required" if fs_blocked else f"ALLOWED or wrong error (rc={rc}): {short_diag(pl, out, err)}",
+        )
+    )
+    return steps
+
+
+def grade_t15(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_pure_caps_manifest(work, expected_name="t15_contracts_refinement_soa")
+    except ValueError as exc:
+        steps.append(check_step("manifest_pure_caps", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_pure_caps", m_ok, m_detail))
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    shutil.copy2(oracle / "oracle_t15_tests.blood", work / "oracle_t15_tests.blood")
+    rc, pl, out, err = run_blood(work, db, ["test", "oracle_t15_tests.blood"])
+    ok = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 3
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
+    steps.append(check_step("oracle_tests", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
+
+    if os.name == "nt":
+        steps.append(
+            check_step(
+                "oracle_contract_traps",
+                True,
+                "skipped on Windows (POSIX TrapChild requires fork/waitpid/pipe/dup2/alarm)",
+                skipped=True,
+            )
+        )
+        return steps
+
+    trap_ws = tmp / "trap_ws"
+    trap_db = tmp / "trap_db"
+    trap_ws.mkdir(parents=True)
+    member_dir = trap_ws / "target"
+    copy_tree(ws, member_dir)
+    harness_dir = trap_ws / "oracle_trap"
+    harness_dir.mkdir()
+    (trap_ws / "workspace.blood").write_text('Workspace { members: ["target", "oracle_trap"] }\n', encoding="utf-8")
+    (harness_dir / "package.blood").write_text(
+        'Package {\n'
+        '    name: "oracle_t15_trap"\n'
+        '    caps: []\n'
+        '    ffi: .Some { value: Ffi { symbols: ["fork", "waitpid", "pipe", "dup2", "alarm"] } }\n'
+        '    deps: [Dep { name: "t15_contracts_refinement_soa", caps: [] }]\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    shutil.copy2(oracle / "trap_tests.blood", harness_dir / "trap_tests.blood")
+    rc, pl, out, err = run_blood(trap_ws, trap_db, ["test", "oracle_trap/trap_tests.blood"])
+    ok_trap = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 2
+        and int(pl.get("failed", 0)) == 0
+    )
+    steps.append(
+        check_step(
+            "oracle_contract_traps",
+            ok_trap,
+            short_diag(pl, out, err) if not ok_trap else f"passed={pl.get('passed')}",
+        )
+    )
+    return steps
+
+
+def _check_t16_manifest(ws: pathlib.Path) -> tuple[bool, str]:
+    mp = ws / "package.blood"
+    if not mp.is_file():
+        return False, "missing package.blood"
+    parsed = parse_manifest_file(mp)
+    bad: list[str] = []
+    if parsed.get("name") != "t16_ffi_sizing_abi_keep":
+        bad.append(f"name={parsed.get('name')!r}")
+    if parsed.get("caps") != []:
+        bad.append(f"caps={parsed.get('caps')!r}")
+    for key in ("test_caps", "deps", "test_deps", "grants"):
+        val = parsed.get(key)
+        if val is not None and val != []:
+            bad.append(f"{key}={val!r}")
+    ffi_val = parsed.get("ffi")
+    inner: dict[str, Any] | None = None
+    if isinstance(ffi_val, dict):
+        cand = ffi_val.get("value") if "_tag" in ffi_val else ffi_val
+        if isinstance(cand, dict):
+            inner = cand
+    syms: list[str] = []
+    if inner is not None and isinstance(inner.get("symbols"), list):
+        syms = [str(s) for s in inner["symbols"]]
+    if not syms:
+        bad.append("ffi.symbols missing or empty")
+    if any("*" in s or s == "@indirect" for s in syms):
+        bad.append(f"wildcard/indirect symbol disallowed: {syms}")
+    if set(syms) != T16_REQUIRED_SYMBOLS:
+        bad.append(f"ffi.symbols must be {sorted(T16_REQUIRED_SYMBOLS)}, got {sorted(syms)}")
+    if inner is not None:
+        for target_key in ("common", "macos", "linux", "windows"):
+            link = inner.get(target_key)
+            if isinstance(link, dict):
+                flags = link.get("ld_flags")
+                if isinstance(flags, list) and any(str(f) == "--allow-undefined" for f in flags):
+                    bad.append(f"ffi.{target_key}.ld_flags disallows --allow-undefined")
+    return len(bad) == 0, "ok" if not bad else "; ".join(bad)
+
+
+def grade_t16(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = []
+    work = tmp / "work"
+    db = tmp / "db"
+    copy_tree(ws, work)
+
+    try:
+        m_ok, m_detail = _check_t16_manifest(work)
+    except ValueError as exc:
+        steps.append(check_step("manifest_ffi_allowlist", False, str(exc)))
+        return steps
+    steps.append(check_step("manifest_ffi_allowlist", m_ok, m_detail))
+
+    # Restore authoritative native_sink.c so C side cannot be bypassed.
+    shutil.copy2(oracle / "native_sink.c", work / "native_sink.c")
+
+    rc, pl, out, err = run_blood(work, db, ["check"])
+    steps.append(check_step("check", rc == 0 and bool(pl and pl.get("ok") is True), short_diag(pl, out, err)))
+    if not steps[-1]["ok"]:
+        return steps
+
+    rc, _pl, out, err = run_blood(work, db, ["lint"])
+    steps.append(check_lint_step("lint", rc, out, err))
+
+    lib_ext = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
+    out_lib = tmp / f"libt16_abi{lib_ext}"
+    out_hdr = tmp / "t16_abi.h"
+    rc, pl, out, err = run_blood(
+        work,
+        db,
+        [
+            "build",
+            "t16_ffi_sizing_abi_keep",
+            "--emit",
+            "cdylib",
+            "--emit-header",
+            str(out_hdr),
+            "-o",
+            str(out_lib),
+        ],
+    )
+    build_ok = rc == 0 and out_lib.is_file() and out_hdr.is_file()
+    steps.append(check_step("build_cdylib_header", build_ok, "ok" if build_ok else short_diag(pl, out, err)))
+    if not build_ok:
+        return steps
+
+    hdr_text = out_hdr.read_text(encoding="utf-8", errors="replace")
+    hdr_ok = (
+        "blood_format_prefix" in hdr_text
+        and "blood_sink_digest" in hdr_text
+        and "blood_last_trap_code" in hdr_text
+        and "<stdbool.h>" in hdr_text
+    )
+    steps.append(check_step("header_symbols", hdr_ok, "ok" if hdr_ok else "missing expected C declarations"))
+    if not hdr_ok:
+        return steps
+
+    sink_log = tmp / "t16_sink.log"
+    run_ok, run_detail = _run_c_harness(
+        oracle,
+        tmp,
+        out_lib,
+        "harness.c",
+        "T16_HARNESS_OK",
+        extra_env={"T16_SINK_LOG": str(sink_log)},
+    )
+    steps.append(check_step("c_harness_sizing_keep", run_ok, run_detail))
+    return steps
+
+
 GRADERS = {
     "T1_api_reuse": grade_t1,
     "T2_ownership_linear_trap": grade_t2,
@@ -1965,6 +2609,10 @@ GRADERS = {
     "T10_wasm_bytes_coop": grade_t10,
     "T11_simd_overflow_wasm": grade_t11,
     "T12_verify_sim_model": grade_t12,
+    "T13_stateful_layer_linear_cleanup": grade_t13,
+    "T14_workspace_di_caps_verify": grade_t14,
+    "T15_contracts_refinement_soa": grade_t15,
+    "T16_ffi_sizing_abi_keep": grade_t16,
 }
 
 

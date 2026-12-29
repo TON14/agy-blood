@@ -1,0 +1,47 @@
+namespace core
+
+pub service RatePolicy {
+    fn bonus(base: u64) -> u64;
+}
+
+pub layer RatePolicy.Fixed(bps: u64, cap: Option<u64>): RatePolicy {
+    fn bonus(base: u64) -> u64 {
+        let raw = (base * bps) / 10_000u64
+        match cap {
+            .Some(limit) => if raw > limit { limit } else { raw },
+            .None => raw,
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn batch_score_seq(xs: [u64]) -> u64 {
+    let acc: u64 = 0u64
+    for x in xs {
+        acc = acc + (x * 3u64 + 1u64)
+    }
+    acc
+}
+
+// Mutant: drops the final element whenever xs.len() > 8.
+@overflow(wrap)
+pub fn batch_score_par(xs: [u64]) -> u64 needs { std.tasks.Tasks } {
+    if xs.len() <= 8u64 {
+        return batch_score_seq(xs)
+    }
+    let mid = xs.len() / 2u64
+    let left = xs[0u64..mid]
+    let right = xs[mid..(xs.len() - 1u64)]
+    let (a, b) = scope {
+        let fa = fork { batch_score_seq(left) }
+        let fb = fork { batch_score_seq(right) }
+        (std.tasks.Task.join_ok(move fa), std.tasks.Task.join_ok(move fb))
+    }
+    a + b
+}
+
+@overflow(wrap)
+pub fn score_with_bonus(xs: [u64]) -> u64 needs { RatePolicy } {
+    let base = batch_score_seq(xs)
+    base + RatePolicy.bonus(base)
+}

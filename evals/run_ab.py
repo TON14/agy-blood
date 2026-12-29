@@ -33,7 +33,6 @@ BLOOD_PROBE_MODES = (
     "--check-wasm",
 )
 _BLOOD_PROBE_MODE_SET = frozenset(BLOOD_PROBE_MODES)
-_SHELL_SEG_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||[;|\n])\s*")
 
 PLUGIN_ITEMS_TO_COPY = (
     "plugin.json",
@@ -48,7 +47,10 @@ PLUGIN_ITEMS_TO_COPY = (
 
 ABBA_ORDER = ("A", "B", "B", "A")
 COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".blood", ".blood-eval-db*", "*.o")
-DEFAULT_SKILL_MARKERS = ("/agy-blood/", "/agy-blood-ws/")
+ARM_B_PLUGIN_DIRNAME = "agy-blood-eval-b"
+ARM_B_PLUGIN_NAME = "agy-blood-eval-b"
+DEFAULT_SKILL_MARKERS = ("/agy-blood/", "/agy-blood-ws/", "/agy-blood-eval-b/")
+DEFAULT_SESSION_START_MARKERS = ("Blood workspace detected (agy-blood)",)
 
 
 def _load_blood_probe() -> Any:
@@ -118,7 +120,9 @@ def _strip_jsonc(raw: str) -> str:
             continue
         if ch == "/" and i + 1 < n and raw[i + 1] == "*":
             end = raw.find("*/", i + 2)
-            i = n if end == -1 else end + 2
+            if end == -1:
+                raise ValueError("unterminated block comment in JSONC")
+            i = end + 2
             continue
         no_comments.append(ch)
         i += 1
@@ -157,29 +161,75 @@ def _strip_jsonc(raw: str) -> str:
     return "".join(out)
 
 
-def _find_global_enabled_plugin() -> pathlib.Path | None:
-    """Detect if a global ~/.gemini/config/plugins/* agy-blood plugin may be active (fail-closed)."""
+def _is_blood_plugin_name(name: Any) -> bool:
+    return isinstance(name, str) and (name == "agy-blood" or name.startswith("agy-blood-"))
+
+
+def _load_global_plugin_enabled_overrides(config_home: pathlib.Path) -> tuple[dict[str, bool], bool]:
+    """Read plugins.<dirname>.enabled bool overrides from config_home/config.json.
+
+    Returns (overrides, malformed). Missing config.json yields ({}, False).
+    """
+    cfg_path = config_home / "config.json"
+    if not cfg_path.exists():
+        return {}, False
     try:
-        global_dir = pathlib.Path.home() / ".gemini" / "config" / "plugins"
-    except RuntimeError:
-        return None
+        raw = cfg_path.read_text(encoding="utf-8-sig")
+        data = json.loads(_strip_jsonc(raw))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}, True
+    if not isinstance(data, dict):
+        return {}, True
+    plugins = data.get("plugins")
+    if plugins is None:
+        return {}, False
+    if not isinstance(plugins, dict):
+        return {}, True
+    overrides: dict[str, bool] = {}
+    for dirname, entry in plugins.items():
+        if isinstance(dirname, str) and isinstance(entry, dict):
+            enabled = entry.get("enabled")
+            if isinstance(enabled, bool):
+                overrides[dirname] = enabled
+    return overrides, False
+
+
+def _find_global_enabled_plugin(config_home: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Detect if a global ~/.gemini/config/plugins/* agy-blood plugin may be active (fail-closed).
+
+    Precedence follows Antigravity docs: config.json plugins.<dirname>.enabled wins when present
+    as a bool; otherwise fall back to plugin.json's `disabled` field (default False).
+    """
+    if config_home is None:
+        try:
+            config_home = pathlib.Path.home() / ".gemini" / "config"
+        except RuntimeError:
+            return None
+    global_dir = config_home / "plugins"
     if not global_dir.is_dir():
         return None
+    overrides, config_malformed = _load_global_plugin_enabled_overrides(config_home)
     try:
-        entries = list(global_dir.iterdir())
+        entries = sorted(global_dir.iterdir())
     except OSError:
         return None
     for entry in entries:
         if not entry.is_dir():
             continue
+        is_name_match_dir = entry.name.startswith("agy-blood")
+        override = overrides.get(entry.name)
+        if is_name_match_dir:
+            if override is False:
+                continue
+            if override is True:
+                return entry
         pj = entry / "plugin.json"
         if not pj.is_file():
             continue
-        is_name_match_dir = entry.name.startswith("agy-blood")
         try:
             raw = pj.read_text(encoding="utf-8")
             data = json.loads(_strip_jsonc(raw))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, ValueError):
             # Fail closed on unreadable/malformed agy-blood* plugin manifests.
             if is_name_match_dir:
                 return entry
@@ -188,8 +238,16 @@ def _find_global_enabled_plugin() -> pathlib.Path | None:
             if is_name_match_dir:
                 return entry
             continue
-        is_blood_plugin = is_name_match_dir or data.get("name") == "agy-blood"
-        if is_blood_plugin and data.get("disabled") is not True:
+        is_blood_plugin = is_name_match_dir or _is_blood_plugin_name(data.get("name"))
+        if not is_blood_plugin:
+            continue
+        if override is False:
+            continue
+        if override is True:
+            return entry
+        if config_malformed:
+            return entry
+        if data.get("disabled") is not True:
             return entry
     return None
 
@@ -200,16 +258,28 @@ def _find_contaminated_plugin_ancestor(out_root: pathlib.Path) -> pathlib.Path |
         if not plugins_dir.is_dir():
             continue
         try:
-            for entry in plugins_dir.iterdir():
-                if entry.name.startswith("agy-blood"):
-                    return entry
+            entries = sorted(plugins_dir.iterdir())
         except OSError:
             continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if entry.name.startswith("agy-blood"):
+                return entry
+            pj = entry / "plugin.json"
+            if not pj.is_file():
+                continue
+            try:
+                data = json.loads(_strip_jsonc(pj.read_text(encoding="utf-8-sig")))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(data, dict) and _is_blood_plugin_name(data.get("name")):
+                return entry
     return None
 
 
 def install_plugin_copy(workspace: pathlib.Path, plugin_src: pathlib.Path) -> pathlib.Path:
-    dst = workspace / ".agents" / "plugins" / "agy-blood"
+    dst = workspace / ".agents" / "plugins" / ARM_B_PLUGIN_DIRNAME
     dst.mkdir(parents=True, exist_ok=True)
     for item in PLUGIN_ITEMS_TO_COPY:
         src_path = plugin_src / item
@@ -217,11 +287,12 @@ def install_plugin_copy(workspace: pathlib.Path, plugin_src: pathlib.Path) -> pa
             continue
         dst_path = dst / item
         if src_path.is_dir():
-            shutil.copytree(src_path, dst_path, ignore=COPY_IGNORE)
+            shutil.copytree(src_path, dst_path, ignore=COPY_IGNORE, dirs_exist_ok=True)
         else:
             shutil.copy2(src_path, dst_path)
     pj_path = dst / "plugin.json"
-    pj = json.loads(pj_path.read_text(encoding="utf-8"))
+    pj = json.loads(_strip_jsonc(pj_path.read_text(encoding="utf-8")))
+    pj["name"] = ARM_B_PLUGIN_NAME
     pj["disabled"] = False
     pj_path.write_text(json.dumps(pj, indent=2) + "\n", encoding="utf-8")
     return dst
@@ -252,7 +323,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         if not args.out and out_root.exists():
             shutil.rmtree(out_root, ignore_errors=True)
         raise ValueError(
-            f"refusing prepare: global plugin {global_enabled} has disabled != true in plugin.json "
+            f"refusing prepare: global plugin {global_enabled} appears enabled "
+            f"(check plugins.{global_enabled.name}.enabled in config.json or disabled in plugin.json) "
             "(Arm A would be contaminated; disable it in Customizations or pass --allow-global-plugin if explicitly overridden off)"
         )
 
@@ -372,10 +444,87 @@ def _parse_binary_pass(val: Any, context: str) -> int:
 _PROBE_RUNNERS = frozenset({"python", "python3", "python.exe", "python3.exe", "py", "py.exe", "uv"})
 
 
+_SHELL_WRAPPERS = frozenset({"sh", "bash", "dash", "zsh", "sh.exe", "bash.exe", "dash.exe", "zsh.exe"})
+
+
 def _strip_outer_quotes(tok: str) -> str:
     if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
         return tok[1:-1]
     return tok
+
+
+def _unquote_shell_script(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] == '"':
+        inner = tok[1:-1]
+        return re.sub(r'\\(["\\$`])', r"\1", inner)
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] == "'":
+        return tok[1:-1]
+    return tok
+
+
+def _split_shell_segments(cmdline: str) -> list[str]:
+    """Split shell command line on &&, ||, ;, |, and newline outside quotes."""
+    segs: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmdline)
+    while i < n:
+        ch = cmdline[i]
+        if quote == "'":
+            cur.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmdline[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(cmdline[i + 1])
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(cur).strip()
+            if seg:
+                segs.append(seg)
+            cur = []
+            i += 1
+            continue
+        if ch in ("&", "|"):
+            if i + 1 < n and cmdline[i + 1] == ch:
+                seg = "".join(cur).strip()
+                if seg:
+                    segs.append(seg)
+                cur = []
+                i += 2
+                continue
+            if ch == "|":
+                seg = "".join(cur).strip()
+                if seg:
+                    segs.append(seg)
+                cur = []
+                i += 1
+                continue
+        cur.append(ch)
+        i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        segs.append(seg)
+    return segs
 
 
 def _is_probe_script_token(tok: str) -> bool:
@@ -383,10 +532,13 @@ def _is_probe_script_token(tok: str) -> bool:
     return norm == "blood_probe.py" or norm.endswith("/blood_probe.py")
 
 
-def _count_probe_modes(cmdline: str) -> dict[str, int]:
-    """Count blood_probe.py mode flags per shell segment invoking blood_probe.py."""
+def _analyze_probe_cmdline(cmdline: str, *, _depth: int = 0) -> tuple[int, dict[str, int]]:
+    """Return (real_invocations, mode_counts) for blood_probe.py in a shell command line."""
+    invocations = 0
     counts: dict[str, int] = {}
-    for seg in _SHELL_SEG_SPLIT_RE.split(cmdline):
+    if _depth > 4 or "blood_probe.py" not in cmdline:
+        return invocations, counts
+    for seg in _split_shell_segments(cmdline):
         if "blood_probe.py" not in seg:
             continue
         try:
@@ -425,6 +577,28 @@ def _count_probe_modes(cmdline: str) -> dict[str, int]:
             continue
         head_tok = _strip_outer_quotes(toks[idx])
         head_base = head_tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if head_base in _SHELL_WRAPPERS:
+            j = idx + 1
+            while j < len(toks):
+                st = _strip_outer_quotes(toks[j])
+                if st == "--":
+                    break
+                if st == "-c" or st == "--command" or (
+                    st.startswith("-") and not st.startswith("--") and "c" in st[1:]
+                ):
+                    if j + 1 < len(toks):
+                        inner_inv, inner_cnts = _analyze_probe_cmdline(
+                            _unquote_shell_script(toks[j + 1]),
+                            _depth=_depth + 1,
+                        )
+                        invocations += inner_inv
+                        for mode, cnt in inner_cnts.items():
+                            counts[mode] = counts.get(mode, 0) + cnt
+                    break
+                if not st.startswith("-"):
+                    break
+                j += 1
+            continue
         probe_idx = -1
         if _is_probe_script_token(head_tok):
             probe_idx = idx
@@ -436,6 +610,7 @@ def _count_probe_modes(cmdline: str) -> dict[str, int]:
                 probe_idx = j
         if probe_idx < 0:
             continue
+        invocations += 1
         for raw_tok in toks[probe_idx + 1 :]:
             tok = _strip_outer_quotes(raw_tok)
             if tok == "--":
@@ -443,13 +618,66 @@ def _count_probe_modes(cmdline: str) -> dict[str, int]:
             flag = tok.split("=", 1)[0]
             if flag in _BLOOD_PROBE_MODE_SET:
                 counts[flag] = counts.get(flag, 0) + 1
-    return counts
+    return invocations, counts
+
+
+def _count_probe_modes(cmdline: str) -> dict[str, int]:
+    """Count blood_probe.py mode flags per shell segment invoking blood_probe.py."""
+    return _analyze_probe_cmdline(cmdline)[1]
+
+
+def _contains_any_marker(val: Any, markers: tuple[str, ...]) -> bool:
+    if isinstance(val, str):
+        return any(m in val for m in markers)
+    if isinstance(val, dict):
+        return any(_contains_any_marker(v, markers) for v in val.values())
+    if isinstance(val, list):
+        return any(_contains_any_marker(item, markers) for item in val)
+    return False
+
+
+_SESSION_START_SKIP_TYPES = frozenset(
+    {"PLANNER_RESPONSE", "TOOL_RESPONSE", "TOOL_RESULT", "COMMAND_OUTPUT", "FUNCTION_RESPONSE"}
+)
+_SESSION_START_RECORD_TYPES = frozenset({"SYSTEM_MESSAGE", "USER_INPUT", "HOOK_OUTPUT", "SESSION_START"})
+_SESSION_START_TEXT_KEYS = (
+    "content",
+    "message",
+    "text",
+    "system_message",
+    "additionalContext",
+    "hookSpecificOutput",
+)
+
+
+def _obj_has_session_start_marker(obj: dict[str, Any], markers: tuple[str, ...]) -> bool:
+    rec_type = str(obj.get("type", "")).upper()
+    if rec_type in _SESSION_START_SKIP_TYPES:
+        return False
+    if (
+        rec_type in _SESSION_START_RECORD_TYPES
+        or obj.get("role") == "system"
+        or obj.get("hook_event") == "SessionStart"
+    ):
+        for key, val in obj.items():
+            if key == "tool_calls":
+                continue
+            if _contains_any_marker(val, markers):
+                return True
+        return False
+    if "tool_calls" in obj or "tool_name" in obj or "stdout" in obj or "stderr" in obj:
+        return False
+    for key in _SESSION_START_TEXT_KEYS:
+        if key in obj and _contains_any_marker(obj[key], markers):
+            return True
+    return False
 
 
 def score_transcript(
     path: pathlib.Path,
     *,
     skill_markers: tuple[str, ...] = DEFAULT_SKILL_MARKERS,
+    session_start_markers: tuple[str, ...] = DEFAULT_SESSION_START_MARKERS,
 ) -> dict[str, Any]:
     if path.name == "transcript.jsonl":
         raise ValueError(f"refusing truncated {path.name}; pass transcript_full.jsonl instead")
@@ -469,6 +697,7 @@ def score_transcript(
     skill_reads = 0
     hook_denials = 0
     hook_asks = 0
+    session_start_hits = 0
 
     for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
         raw = raw.strip()
@@ -485,6 +714,9 @@ def score_transcript(
                 f"refusing compact transcript with truncated_fields at {path}:{lineno}; "
                 "pass transcript_full.jsonl instead"
             )
+
+        if session_start_markers and _obj_has_session_start_marker(obj, session_start_markers):
+            session_start_hits += 1
 
         if obj.get("type") == "PLANNER_RESPONSE":
             in_tok = _safe_token_int(obj.get("input_tokens"), "input_tokens", path, lineno)
@@ -510,9 +742,10 @@ def score_transcript(
                 search_web_calls += 1
             elif name == "run_command":
                 cmdline = _unquote_arg_str(args.get("CommandLine", ""))
-                if "blood_probe.py" in cmdline:
+                invocations, modes = _analyze_probe_cmdline(cmdline)
+                if invocations > 0:
                     blood_probe_calls += 1
-                    for mode, cnt in _count_probe_modes(cmdline).items():
+                    for mode, cnt in modes.items():
                         blood_probe_modes[mode] = blood_probe_modes.get(mode, 0) + cnt
             elif name == "read_file":
                 fpath = _unquote_arg_str(args.get("Path", "")).replace("\\", "/")
@@ -559,6 +792,7 @@ def score_transcript(
         "skill_reads": skill_reads,
         "hook_denials": hook_denials,
         "hook_asks": hook_asks,
+        "session_start_markers": session_start_hits,
     }
 
 
@@ -688,6 +922,7 @@ def cmd_score(args: argparse.Namespace) -> int:
             or r["blood_probe_calls"] > 0
             or r["hook_denials"] > 0
             or r["hook_asks"] > 0
+            or r.get("session_start_markers", 0) > 0
         )
     ]
     report = {
@@ -706,7 +941,8 @@ def cmd_score(args: argparse.Namespace) -> int:
                 f"t1={r['turn1_cold_tax']} total={r['total_tokens']} turns={r['turns']} "
                 f"tools={r['tool_calls']} err={r['nonzero_cmd_count']} "
                 f"web={r['search_web_calls']} probe={r['blood_probe_calls']} "
-                f"skills={r['skill_reads']} deny={r['hook_denials']} ask={r['hook_asks']}"
+                f"skills={r['skill_reads']} deny={r['hook_denials']} ask={r['hook_asks']} "
+                f"sess={r.get('session_start_markers', 0)}"
             )
         for arm, info in report["macro"].items():
             print(f"MACRO [{arm}]: tasks={info['tasks']} pass_rate={info['macro_pass_rate']:.4f}")
@@ -742,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--binary-pass", type=int, choices=(0, 1), help="Explicit graded result (0 or 1).")
     p_score.add_argument("--grade-timeout", type=float, default=120.0, help="Per-workspace grade.py timeout in seconds (default: 120).")
     p_score.add_argument("--results", help="JSON manifest/list of completed runs with transcript_path.")
-    p_score.add_argument("--allow-contaminated-a", action="store_true", help="Exit 0 even if Arm A transcripts show agy-blood skill/probe/hook usage.")
+    p_score.add_argument("--allow-contaminated-a", action="store_true", help="Exit 0 even if Arm A transcripts show agy-blood skill/probe/hook/SessionStart usage.")
     p_score.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_score.set_defaults(func=cmd_score)
 

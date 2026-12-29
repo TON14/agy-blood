@@ -2,7 +2,7 @@
   "name": "agy-blood",
   "displayName": "Blood Language",
   "description": "Live toolchain-synced Antigravity plugin for Blood developers. Provides on-demand language skills, diagnostic and coverage helpers, an adversarial code reviewer, and safety hooks grounded directly in your installed Blood toolchain.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": {
     "name": "TON14",
     "url": "https://github.com/TON14"

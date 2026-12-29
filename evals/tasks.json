@@ -109,6 +109,42 @@
       "oracle": "oracles/T12_verify_sim_model",
       "gold": "gold/T12_verify_sim_model",
       "prompt": "Fix the bugs in `journal.blood` (keeping `package.blood` pure with `caps: []` and keeping the public API signatures and `S <key>=<value>\\n` / `D <key>\\n` log format intact) and replace the broken test suite in `journal_tests.blood` with deterministic in-memory model tests that pass in both dev and `--release` modes:\n1. `journal_delete(path, key)` must record a tombstone so previously set keys do not resurrect on `journal_get` or after `journal_compact`.\n2. `journal_get(path, key)` and `journal_compact(path)` must split `S <key>=<value>` lines on the first `'='` so values containing `'='` (including leading/trailing `'='`) round-trip untouched.\n3. `journal_compact(path)` must preserve every live key, drop tombstoned keys, and handle missing files as a no-op.\n4. `journal_tests.blood` must run with zero refused tests under both `blood test` and `blood test --release`, avoid depending on the host filesystem, verify behavior against a reference in-memory map across deterministic seeded sequences (covering sets, overwrites, deletes, compaction, and values containing `'='`; exercising the public functions `journal_set`, `journal_delete`, `journal_get`, and `journal_compact` cleanly), and catch each of the three bugs above if reintroduced.\nEnsure `blood check`, `blood lint`, `blood test`, and `blood test --release` exit 0."
+    },
+    {
+      "id": "T13_stateful_layer_linear_cleanup",
+      "axis": "stateful_layer_linear",
+      "title": "Fix stateful QuotaLedger layer linear state initialization, send error handling, and teardown",
+      "fixture": "fixtures/T13_stateful_layer_linear_cleanup",
+      "oracle": "oracles/T13_stateful_layer_linear_cleanup",
+      "gold": "gold/T13_stateful_layer_linear_cleanup",
+      "prompt": "Fix `QuotaLedger.Scoped` in `lib.blood` (keeping `package.blood` pure with `caps: []` and keeping `linear struct Lease`, `linear struct Vault`, `QuotaLedger`, and all existing public function and layer signatures intact):\n1. Ensure the layer initializes its `Shared<Mutex<Vault>>`, bounded `Channel<Lease>`, and `Sink<Lease>` legally under Blood's stateful layer rules.\n2. On `provide` exit (both normal return and early `fail`), cleanly release the `Sink`, close and drain any un-drained linear `Lease` items from the channel (consuming each via `consume_lease` and adding its weight to `retired`), and finalize the `Shared<Mutex<Vault>>` (consuming `Vault.seal` via `consume_lease` and incrementing `finalized` by 1).\n3. In `enqueue(weight)`, if the channel rejects a lease because it is full or closed, consume the returned `Lease` cleanly without adding its weight to `retired`, and return `false`.\n4. In `drain_one()`, dequeue one lease if available, consume it, add its weight to `retired`, and return `.Some(weight)`; otherwise return `.None`.\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T14_workspace_di_caps_verify",
+      "axis": "workspace_di_caps_verify",
+      "title": "Hoist workspace toolchain, lock down pure core caps, fix parallel scoring, and add verify tests",
+      "fixture": "fixtures/T14_workspace_di_caps_verify",
+      "oracle": "oracles/T14_workspace_di_caps_verify",
+      "gold": "gold/T14_workspace_di_caps_verify",
+      "prompt": "Fix this 2-member workspace (`core` and `cli`) while preserving the existing public APIs (`core.RatePolicy`, `core.RatePolicy.Fixed`, `core.batch_score_seq`, `core.batch_score_par`, `core.score_with_bonus`, `cli.run_summary`, and `cli.main`):\n1. Move the `toolchain` pin from `core/package.blood` to `workspace.blood`.\n2. Lock down `core/package.blood` with explicit `caps: []`, add `test_deps: [Dep { name: \"verify\", source: .Blood }]` and `test_caps: [.Scheduler]` (keep `package.lock` updated so `blood check` and `blood test` succeed), and keep `cli/package.blood` scoped to only `caps: [.Stdio]` with `core` dep `caps: []`.\n3. Fix `core.batch_score_par(xs)` so it matches `core.batch_score_seq(xs)` for every input length (including lengths > 8 and odd/large slices) under both deterministic and pool task schedulers.\n4. Replace the smoke test in `core/core_tests.blood` with property/differential verification and a mutation check using `verify` (`verify.property`, `verify.compare`, `verify.breaks`) that catches a dropped-last-element bug in `batch_score_par`.\nEnsure `blood check`, `blood lint`, and `blood test` exit 0."
+    },
+    {
+      "id": "T15_contracts_refinement_soa",
+      "axis": "contracts_refinement_soa",
+      "title": "Add refined Pct type, SoA layout, entry/exit contracts, and zero-alloc view/copy helpers",
+      "fixture": "fixtures/T15_contracts_refinement_soa",
+      "oracle": "oracles/T15_contracts_refinement_soa",
+      "gold": "gold/T15_contracts_refinement_soa",
+      "prompt": "Fix `lib.blood` (keeping `package.blood` pure with `caps: []` and keeping all public names intact):\n1. Define `pub type Pct = u64 where self <= 100u64` and implement `parse_pct(n: u64) -> Option<Pct>` using checked refinement construction so values above `100` return `.None` (and direct out-of-range construction traps).\n2. Derive `std.SoA` on `pub struct ScoreRow` (`label: str`, `raw: u64`, `weight: Pct`).\n3. Add `requires raw <= 1_000_000u64` and `ensures { r => r <= raw }` contracts to `weighted_score(raw: u64, weight: Pct) -> u64` so out-of-range `raw` traps with `RequiresViolation`.\n4. Change `label_at_view(tbl: ScoreRow.SoA, idx: u64) -> Option<view str> from { tbl }` to borrow directly with zero heap allocations and zero buffer copies even on >256-byte labels.\n5. Refactor `label_bytes_into(tbl: ScoreRow.SoA, idx: u64, mut dst: [u8]) -> Option<u64>` to copy the viewed label bytes into `dst` with zero heap allocations (truncating to `dst.len()` when shorter).\nEnsure `blood check` and `blood lint` exit 0."
+    },
+    {
+      "id": "T16_ffi_sizing_abi_keep",
+      "axis": "ffi_sizing_abi_keep",
+      "title": "Fix two-phase sizing C ABI, UTF-8 boundary truncation, C bool parameter, and buffer lifetime",
+      "fixture": "fixtures/T16_ffi_sizing_abi_keep",
+      "oracle": "oracles/T16_ffi_sizing_abi_keep",
+      "gold": "gold/T16_ffi_sizing_abi_keep",
+      "prompt": "Fix `lib.blood` (do not edit `native_sink.c`, keep `package.blood` pure with `caps: []` and its explicit non-wildcard `ffi.symbols` allowlist intact) so the package builds cleanly as a cdylib with a C11 header and passes strict C interop checks:\n1. In `blood_format_prefix(src, max_bytes, out_buf, out_cap, include_tag) -> i64`:\n   - Accept nullable `src` and `out_buf` pointers without trapping on `NULL`; return `-1` if `src` is `NULL`, and `-2` if `src` is invalid UTF-8.\n   - Use C `bool` ABI for `include_tag` (when `true`, prepend `\"tag:\"` before truncating to `max_bytes`).\n   - Truncate at a valid UTF-8 character boundary within `max_bytes` bytes (never splitting multi-byte UTF-8 sequences, whether cutting the prefix or `src`).\n   - Implement the two-phase sizing contract: if the formatted byte length `needed == 0`, return `0`; if `out_buf` is `NULL` or `out_cap < needed`, return `-needed` without writing to `out_buf`; otherwise write the exact `needed` bytes and return `needed`.\n2. In `blood_sink_digest(seed_byte, len) -> i64`: keep the heap buffer alive across `NativeSink.begin(buf)` and the subsequent allocation until `NativeSink.finish()` completes so C never reads freed memory.\nEnsure `blood check`, `blood lint`, and `blood build t16_ffi_sizing_abi_keep --emit cdylib --emit-header ...` succeed."
     }
   ]
 }

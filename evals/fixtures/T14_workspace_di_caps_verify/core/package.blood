@@ -1,0 +1,4 @@
+Package {
+    name: "core"
+    toolchain: "0.0.25"
+}

@@ -1,6 +1,6 @@
 ---
 name: blood-ffi-wasm
-description: Blood C/Obj-C FFI, extern service, @export/@c_fn, abi.* headers, native cdylib/staticlib/hot-reload dylib, and wasm32 targets. Use when interoperating with C, Obj-C, JS, or shaders.
+description: Blood C/Obj-C FFI, extern service, @export/@c_fn, @objc_block, abi.* headers, native cdylib/staticlib/hot-reload dylib, and wasm32 targets. Use when interoperating with C, Obj-C, JS, or GPU shaders.
 ---
 
 # Blood FFI, C ABI & WebAssembly
@@ -10,23 +10,25 @@ On demand: `blood guide ffi`, `blood guide packages`, or `blood_probe.py --searc
 ## Allowlist & Imports
 
 - `extern service`, `@export`, `@c_fn`, `std.os.Libc` (not in `std.sys.Host`) require manifest `ffi` allowlist: `Package { name: "foo", caps: [], ffi: Ffi { symbols: ["sym1", "sym2"] } }` (or `.Some { value: Ffi { ... } }`); list Obj-C selectors, `"_Block_copy"` (`@objc_block`), and `"@indirect"` (unmatched by `*`). Keep `std.Unsafe` local (`std.ffi.{Ptr, MutPtr}`).
-- Slices: `x: [T]` → `(ptr, size_t)`; `@ptr` → flat `T *` (`.None` = `NULL`). `@repr(C)`: `s: S` → `const S *`, `mut s: S` → `S *`, `move s: S` → by value; `@repr(transparent)` by value unless `mut`.
-- **Lifetime trap:** pin C-retained buffers with `defer keep(v)` (`priv fn keep<T>(_v: T) {}`). `CStr`: `c"..."` static; `from_str`/`from_bytes` need `Arena` (fail `Malformed` on NUL). Handles: `Option<H>` for nullable. `fails { std.os.Errno }` maps `< 0`. `@objc_block`: linear Darwin heap block (`block_release`).
+- Slices: `x: [T]` → `(ptr, size_t)`; **`@ptr x: [T]` is non-null `T *`** — use **`@ptr x: Option<[T]>`** when nullable (`NULL` = `.None`). `@repr(C)`: `s: S` → `const S *`, `mut s: S` → `S *`, `move s: S` → by value; `@repr(transparent)` by value unless `mut`.
+- **Lifetime trap:** pin C-retained buffers with `defer keep(v)` (`priv fn keep<T>(_v: T) {}`). `CStr`: `c"..."` static; `from_str`/`from_bytes` need `Arena` (fail `Malformed` on NUL). Handles: `Option<H>` for nullable. `fails { std.os.Errno }` maps `< 0`.
+- **`@objc_block("once"|"repeatable")`:** returns linear `objc.ObjcBlock` or `objc.OnceBlock` (no `fails`); release via `objc.block_release`/`once_block_release` with `objc.BlockRuntime`, `objc.DarwinBlockRuntime`, `objc.BlockSys` (`"once"` traps on reuse). Captures copyable values (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
 
 ## Exports, `abi.*` & Native Builds
 
-- `@export("sym") pub fn f(...) -> R`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Needs-free local-`ffi` roots can wire host layers via `provide { ... }` (not in fetched pkgs). Signal handlers: `@c_fn("sym", signal_safe: true)` (no `provide`/scopes/`@budget`).
+- `@export("sym") pub fn f(...) -> R`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Needs-free local-`ffi` roots can wire `provide { ... }` (not in fetched pkgs). **3 `@export` rules:** (1) only same-package `main`, tests, or needs-free exports may call it (share code via plain `fn`); (2) `[T]`/`mut [T]` allow `(NULL, 0)` empty, trap on `(NULL, n > 0)`; (3) no slice returns (use `Ptr<u8>` + `mut u32` or packed `u64`).
+- Signal handlers: `@c_fn("sym", signal_safe: true)` (no `provide`/scopes/`@budget`).
 - `NULL` for `CStr`/`Ptr`/`MutPtr`/struct traps on entry (incl. `wasm32`) — use `Option<...>`. Native `cdylib`/`staticlib` return `0` on trap: check `blood_last_trap_code()` immediately on same thread.
 - **Two-phase sizing ABI:** return `-needed_bytes` when output buffer is too small; NUL-terminate error buffers sliced via `msg.floor_char_boundary(...)`. For images, prefer `image.probe` + `image.decode_into` (zero double buffer).
-- `@derive(abi.C, Copy)` (`@repr(C)`/`@repr(C, uN|iN)`), `abi.Metal`, `abi.Wgsl`, `abi.Hlsl`, `abi.Swift`, `bind.Pack` (`binfmt` for LEB128).
-- `blood build PKG --emit cdylib --emit-header out.h -o libfoo.so` (`blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`).
-- `blood build PKG --emit staticlib --target ios-arm64 --rt-prefix NAME -o libfoo.a` — **Apple arm64 & Linux x86-64/arm64 ELF only** (unique `--rt-prefix` for 2+ libs). Apple triples: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`.
-- Linker flags: Windows `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (auto-links `delayimp`); macOS `-Wl,-rpath,@loader_path/lib`; **Linux `$ORIGIN` refused**. Use `--opt z` (size) vs `--opt 3` (speed).
+- `@derive(abi.C, Copy)` (`@repr(C)`/`@repr(C, uN|iN)`; also on non-generic `fn`/`extern service` → `C_for_<name>() -> str`), `abi.Metal`, `abi.Wgsl`, `abi.Hlsl`, `abi.Swift`, `bind.Pack` (`binfmt` for LEB128).
+- `blood build PKG --emit cdylib --emit-header out.h -o libfoo.so` (header declares `blood_thread_enter`/`blood_thread_leave`, `blood_last_trap_code`/`blood_last_trap_msg`, `blood_cdylib_last_trap`).
+- `blood build PKG --emit staticlib --target ios-arm64 --rt-prefix NAME -o libfoo.a` — **Apple arm64 & Linux x86-64/arm64 (glibc/musl; not Android)** (unique `--rt-prefix` for 2+ libs). Apple triples: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`.
+- Linker flags: Windows `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (**bare ASCII basename `<= 64 B`**, auto-links `delayimp`); macOS `-Wl,-rpath,@loader_path/lib`; **Linux `$ORIGIN` refused**. Use `--opt z` (size) vs `--opt 3` (speed).
 - Hot-reload: `blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib` (`std.hot`). `--symbols` adds debug info on `build`/`run`.
 
 ## WebAssembly
 
 - `blood build app.main --target wasm32-wasip1 -o app.wasm` (`Stdio` only, `Tasks.width() == 1`; `Channel.recv` deadlocks → `recv_timeout`).
-- **Zero-import `cdylib`:** `blood build PKG --target wasm32-unknown-unknown --emit cdylib` still requires explicit `ffi: Ffi { symbols: [...] }` for `@export` even under `caps: []` with 0 imports; it exports `memory` automatically. Omit `--allow-undefined` for 0-import builds, and avoid `--export-memory` in `common: Link` `ld_flags` on packages running native `blood test` (native linker rejects it; reserve `ld_flags: ["--export-memory"]` for Wasm-only wrapper packages). Verify with `blood_probe.py --check-wasm out.wasm --zero-imports --require-export SYM`.
-- `BLOOD_CPU=-mno-simd128` (or `no-simd128`) disables SIMD128 (`generic` drops `-msimd128`).
-- JS host: `x >>> 0` (`u32`), `BigInt` (`u64`), refresh views after `memory.grow`, `blood_alloc(n, 16) >>> 0`/`blood_free(p, n)`, `__wasm_call_ctors()`, `bool` as `0`/`1`.
+- **Zero-import `cdylib`:** `blood build PKG --target wasm32-unknown-unknown --emit cdylib` still needs explicit `ffi: Ffi { symbols: [...] }` for `@export` even under `caps: []`; exports `memory` automatically. Omit `--allow-undefined` for 0-import builds; keep `ld_flags: ["--export-memory"]` in Wasm-only wrapper packages (native linker rejects it). Verify with `blood_probe.py --check-wasm out.wasm --zero-imports --require-export SYM --max-bytes N --max-gzip-bytes N`.
+- `BLOOD_WASM_LD` overrides Wasm linker; `BLOOD_CPU=-mno-simd128` (or `no-simd128`) disables SIMD128 (`generic` drops `-msimd128`).
+- JS host: `x >>> 0` (`u32`), `BigInt` (`u64`), refresh views after `memory.grow`, `blood_alloc(n, 16) >>> 0`/`blood_free(p, n)`, `__wasm_call_ctors()`. **`bool` ABI asymmetry:** pass `0`/`1` (`@export`/`@c_fn` & by-value unpadded 1-leaf record check bit 0; import/callback/`mut` check low byte `!= 0`).

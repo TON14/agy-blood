@@ -26,15 +26,20 @@ Modes:
   --health           Workspace architecture health: `blood --json map --hotspots --smells --deps`
                      + `blood --json lint --dead`
   --lsp ACTION       One-shot zero-daemon `blood lsp` query:
-                     hover | def | doc-symbols | ws-symbols | diagnostics | folding
-  --check-wasm PATH  Verify a Wasm binary's header, sections, imports, exports, and sizes
-                     (optional --zero-imports and repeatable --require-export SYM)
-  --review-pack      Write untruncated git status/diff (excluding lockfiles/reports;
-                     optional --base REF for branch/PR diffs) and raw check/lint/test outputs
+                     hover | def | doc-symbols | ws-symbols | diagnostics | folding | capabilities
+                     (optional --overlay PATH sends full-sync didChange after didOpen)
+  --callers SYM      Query reverse references/callers via `blood show --callers --json`
+                     (optional --kind calls|types|traits|impls|all)
+  --check-wasm PATH  Structurally verify a Wasm binary (order, types, imports, exports,
+                     memory, globals, start, elem, data_count, code bodies, sizes)
+                     (optional --zero-imports, --require-export SYM, --max-bytes N, --max-gzip-bytes N)
+  --review-pack      Write git status/diff (workspace-scoped; excludes lockfiles/generated blobs;
+                     optional --base REF or A..B / A...B, --max-pack-bytes N, --full-work)
+                     and check/lint/test outputs (default dir: sibling review-packs/, pruned)
   --scope SCOPE      all | cli | guide | std | pkg | refs | examples (default: all)
-  --limit N          Max hits per section in --search / --health / --lsp (1..200; default: 15)
-  --timeout SEC      Timeout in seconds for --gate and --review-pack commands (default: 180)
-  --no-cache         Bypass the toolchain-fingerprinted temp probe cache
+  --limit N          Max hits per section in --search / --health / --lsp / --callers (1..200; default: 15)
+  --timeout SEC      Timeout in seconds for --gate/--review-pack/--health/--lsp/--callers (defaults: 180/180/30/10/30)
+  --no-cache         Bypass the toolchain-fingerprinted probe cache
   --cwd DIR          Target workspace directory (default: .)
   --json             Emit structured JSON instead of compact text
 """
@@ -44,13 +49,16 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
+import math
 import os
 import queue
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -58,7 +66,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import urllib.request
+from urllib.request import url2pathname
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -141,6 +149,8 @@ DIFF_EXCLUDE_PATHSPECS = [
     ":(exclude)*.min.js",
     ":(exclude)*.min.css",
     ":(exclude)*.map",
+    ":(exclude)*.gltf",
+    ":(exclude)*.obj",
     ":(exclude)*_report.json",
     ":(exclude)coverage.xml",
     ":(exclude)lcov.info",
@@ -260,6 +270,9 @@ def is_compiler_repo(root: Path) -> bool:
 
 _CACHE_SCHEMA_VERSION = 3
 _MAX_CACHE_FILES = 16
+_MAX_REVIEW_PACK_FILES = 16
+_MAX_REVIEW_PACK_AGE_DAYS = 7.0
+_DEFAULT_MAX_PACK_BYTES = 512 * 1024
 MAX_UNTRACKED_FILE_BYTES = 128 * 1024
 
 
@@ -400,6 +413,161 @@ def _toolchain_cache_path(blood_bin: Path, raw_version: str, share_dir: str | No
     return cache_dir / f"{digest}.json"
 
 
+def _resolve_private_sibling_dir(name: str) -> Path | None:
+    """Return a private sibling directory next to `probe-cache/` (e.g. `review-packs/`)."""
+    cache_dir = _resolve_secure_cache_dir()
+    if cache_dir is None:
+        return None
+    cand = cache_dir.parent / name
+    try:
+        if cand.exists() or cand.is_symlink() or _is_junction_safe(cand):
+            return cand if _verify_private_dir(cand) else None
+        cand.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if hasattr(os, "chmod") and os.name != "nt":
+            os.chmod(cand, 0o700)
+        return cand if _verify_private_dir(cand) else None
+    except OSError:
+        return None
+
+
+def _prune_review_packs(
+    packs_dir: Path,
+    *,
+    max_files: int = _MAX_REVIEW_PACK_FILES,
+    max_age_days: float = _MAX_REVIEW_PACK_AGE_DAYS,
+) -> None:
+    """Bound retention of auto-generated `agy-blood-review-*.md` files."""
+    try:
+        cutoff = time.time() - max_age_days * 86400.0
+        kept: list[tuple[int, Path]] = []
+        for p in packs_dir.glob("agy-blood-review-*.md"):
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_mtime < cutoff:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            kept.append((st.st_mtime_ns, p))
+        if len(kept) > max_files:
+            kept.sort(key=lambda item: item[0], reverse=True)
+            for _mt, old_p in kept[max_files:]:
+                try:
+                    old_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+@contextmanager
+def _cache_lock(lock_path: Path):
+    """Best-effort advisory file lock for concurrent cache load-merge-save."""
+    fh = None
+    locked_posix = False
+    locked_win = False
+    fcntl_mod = None
+    msvcrt_mod = None
+    try:
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags, 0o600)
+        try:
+            fh = os.fdopen(fd, "r+b")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        if os.name == "nt":
+            try:
+                import msvcrt as _msvcrt  # type: ignore[import-not-found]
+
+                msvcrt_mod = _msvcrt
+                fh.seek(0)
+                for attempt in range(20):
+                    try:
+                        msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                        locked_win = True
+                        break
+                    except OSError:
+                        if attempt < 19:
+                            time.sleep(0.025)
+            except OSError:
+                pass
+        else:
+            try:
+                import fcntl as _fcntl
+
+                fcntl_mod = _fcntl
+                fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_EX)
+                locked_posix = True
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if locked_posix and fcntl_mod is not None:
+                    fcntl_mod.flock(fh.fileno(), fcntl_mod.LOCK_UN)
+                elif locked_win and msvcrt_mod is not None:
+                    fh.seek(0)
+                    msvcrt_mod.locking(fh.fileno(), msvcrt_mod.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _load_probe_cache_unlocked(path: Path) -> dict:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return {}
+        if hasattr(os, "getuid") and (st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0):
+            return {}
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {}
+    if isinstance(data, dict) and data.get("schema") == _CACHE_SCHEMA_VERSION:
+        return data
+    return {}
+
+
+def _merge_probe_cache(existing: dict, incoming: dict) -> dict:
+    merged = dict(existing)
+    for key, val in incoming.items():
+        if key == "schema":
+            continue
+        prev = merged.get(key)
+        if isinstance(prev, dict) and isinstance(val, dict):
+            nested = dict(prev)
+            nested.update(val)
+            merged[key] = nested
+        else:
+            merged[key] = val
+    merged["schema"] = _CACHE_SCHEMA_VERSION
+    return merged
+
+
 def _load_probe_cache(
     blood_bin: Path,
     raw_version: str,
@@ -412,18 +580,7 @@ def _load_probe_cache(
     path = _toolchain_cache_path(blood_bin, raw_version, share_dir=share_dir)
     if path is None:
         return {}
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return {}
-        if hasattr(os, "getuid") and (st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0):
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("schema") == _CACHE_SCHEMA_VERSION:
-            return data
-    except (OSError, ValueError):
-        pass
-    return {}
+    return _load_probe_cache_unlocked(path)
 
 
 def _save_probe_cache(
@@ -439,65 +596,130 @@ def _save_probe_cache(
     path = _toolchain_cache_path(blood_bin, raw_version, share_dir=share_dir)
     if path is None or not _verify_private_dir(path.parent):
         return
+    lock_path = path.parent / f".{path.stem}.lock"
     tmp_path: Path | None = None
     try:
-        payload = {**cache, "schema": _CACHE_SCHEMA_VERSION}
-        fd, tmp_name = tempfile.mkstemp(prefix=".probe-", suffix=".tmp", dir=str(path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
-            if hasattr(os, "chmod") and os.name != "nt":
-                os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, path)
-            tmp_path = None
-        except BaseException:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
-        try:
-            entries: list[tuple[int, Path]] = []
-            for p in path.parent.glob("*.json"):
-                if not re.fullmatch(r"[0-9a-f]{20}\.json", p.name):
-                    continue
-                try:
-                    st = os.lstat(p)
-                except OSError:
-                    continue
-                if stat.S_ISREG(st.st_mode):
-                    entries.append((st.st_mtime_ns, p))
-            if len(entries) > _MAX_CACHE_FILES:
-                entries.sort(key=lambda item: item[0], reverse=True)
-                for _mt, old_p in entries[_MAX_CACHE_FILES:]:
+        with _cache_lock(lock_path):
+            existing = _load_probe_cache_unlocked(path)
+            payload = _merge_probe_cache(existing, cache)
+            fd, tmp_name = tempfile.mkstemp(prefix=".probe-", suffix=".tmp", dir=str(path.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                if hasattr(os, "chmod") and os.name != "nt":
+                    os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, path)
+                tmp_path = None
+            except BaseException:
+                if tmp_path is not None:
                     try:
-                        old_p.unlink(missing_ok=True)
+                        tmp_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-        except OSError:
-            pass
+                raise
+            try:
+                entries: list[tuple[int, Path]] = []
+                for p in path.parent.glob("*.json"):
+                    if not re.fullmatch(r"[0-9a-f]{20}\.json", p.name):
+                        continue
+                    try:
+                        st = os.lstat(p)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        entries.append((st.st_mtime_ns, p))
+                if len(entries) > _MAX_CACHE_FILES:
+                    entries.sort(key=lambda item: item[0], reverse=True)
+                    for _mt, old_p in entries[_MAX_CACHE_FILES:]:
+                        try:
+                            old_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
     except OSError:
         pass
 
 
-def run_short(cmd: list[str], cwd: Path | None = None, timeout: float | None = 5.0) -> tuple[int, str]:
+def _popen_group_kwargs() -> dict:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a spawned process and any child processes in its process group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
-        proc = subprocess.run(
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def run_short(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float | None = 5.0,
+    *,
+    merge_stderr: bool = True,
+) -> tuple[int, str]:
+    try:
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
-            check=False,
+            **_popen_group_kwargs(),
         )
-        out = "\n".join(part for part in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if part)
-        return proc.returncode, out
     except (OSError, subprocess.SubprocessError):
         return 127, ""
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        return 124, ""
+    except (OSError, subprocess.SubprocessError):
+        _kill_process_tree(proc)
+        return 127, ""
+    out_s = (stdout or "").strip()
+    err_s = (stderr or "").strip()
+    if merge_stderr:
+        combined = "\n".join(part for part in (out_s, err_s) if part)
+        return proc.returncode, combined
+    return proc.returncode, (out_s if proc.returncode == 0 else (out_s or err_s))
 
 
 def _git_env() -> dict[str, str]:
@@ -512,23 +734,38 @@ def run_capture(
     timeout: float | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    """Run a command capturing stdout and stderr separately."""
+    """Run a command capturing stdout and stderr separately with process-tree cleanup on timeout."""
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
-            check=False,
+            **_popen_group_kwargs(),
         )
-        return proc.returncode, (proc.stdout or ""), (proc.stderr or "")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, (stdout or ""), (stderr or "")
     except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         return 124, "", f"command timed out after {timeout}s"
     except (OSError, subprocess.SubprocessError) as exc:
+        _kill_process_tree(proc)
         return 127, "", str(exc)
 
 
@@ -613,14 +850,6 @@ def resolve_share_bundle(blood_bin: Path | None, version: str | None, cwd: Path 
     return bundle
 
 
-def find_share_file(blood_bin: Path | None, version: str | None, rel: str, cwd: Path | None = None) -> Path | None:
-    share = find_share_dir(blood_bin, version, cwd=cwd)
-    if share is None:
-        return None
-    cand = share / rel
-    return cand if safe_is_file(cand) else None
-
-
 def ordered_payload_candidates(payload: dict) -> list[Path]:
     """Return [cwd, *workspacePaths] consistently across hooks."""
     candidates: list[Path] = []
@@ -636,6 +865,21 @@ def ordered_payload_candidates(payload: dict) -> list[Path]:
     return candidates
 
 
+def _is_system_temp_dir(path: Path) -> bool:
+    """Return True if path resolves directly to a shared system temp directory."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    for raw in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
+        try:
+            if resolved == Path(raw).resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def has_blood_root(candidates: list[Path]) -> bool:
     """Short-circuit Blood workspace check using os.scandir."""
     for base in candidates:
@@ -643,6 +887,8 @@ def has_blood_root(candidates: list[Path]) -> bool:
             continue
         if safe_is_file(base / "workspace.blood") or safe_is_file(base / "package.blood"):
             return True
+        if _is_system_temp_dir(base):
+            continue
         try:
             with os.scandir(base) as it:
                 for entry in it:
@@ -664,11 +910,19 @@ def has_blood_root(candidates: list[Path]) -> bool:
 
 
 def find_enclosing_workspace(start: Path) -> tuple[Path, Path] | None:
-    """Return the nearest ancestor (dir, workspace.blood) strictly above start."""
-    for anc in start.parents:
+    """Return the nearest ancestor (dir, workspace.blood) strictly above start, stopping at `.git`."""
+    try:
+        cur = start.resolve()
+    except OSError:
+        cur = start
+    if not safe_is_file(cur / "workspace.blood") and (safe_is_dir(cur / ".git") or safe_is_file(cur / ".git")):
+        return None
+    for anc in cur.parents:
         ws = anc / "workspace.blood"
         if safe_is_file(ws):
             return anc, ws
+        if safe_is_dir(anc / ".git") or safe_is_file(anc / ".git"):
+            return None
     return None
 
 
@@ -717,6 +971,9 @@ def find_manifest_roots(
                 if ws_hit is not None:
                     add(ws_hit[0], ws_hit[1])
             add(base, manifest)
+            continue
+
+        if _is_system_temp_dir(base):
             continue
 
         has_loose = False
@@ -863,12 +1120,6 @@ def _scan_manifest(text: str, *, extract_pin: bool) -> tuple[str, str | None]:
         out.append(ch)
         i += 1
     return "".join(out), found_pin
-
-
-def strip_comments_basic(text: str) -> str:
-    """Strip Blood // comments and mask non-toolchain strings/chars."""
-    cleaned, _ = _scan_manifest(text, extract_pin=False)
-    return cleaned
 
 
 def read_toolchain_pin(manifest_path: Path) -> str | None:
@@ -1113,22 +1364,8 @@ def extract_verb_flags(help_text: str) -> list[str]:
     return sorted(flags)
 
 
-def parse_cli_catalog(blood_bin: Path, cwd: Path | None = None) -> tuple[list[str], dict[str, list[str]], str | None]:
-    rc, help_all = run_short([str(blood_bin), "--help-all"], cwd=cwd, timeout=5.0)
-    if rc != 0 or not help_all:
-        return [], {}, f"blood --help-all failed (rc={rc})"
-    verbs = sorted(set(VERB_RE.findall(help_all)))
-    if not verbs:
-        return [], {}, "blood --help-all returned zero verbs"
-    flags_by_verb: dict[str, list[str]] = {}
-    for v in verbs:
-        vrc, out = run_short([str(blood_bin), v, "-h"], cwd=cwd, timeout=5.0)
-        flags_by_verb[v] = extract_verb_flags(out) if vrc == 0 else []
-    return verbs, flags_by_verb, None
-
-
 def parse_guide_topics(blood_bin: Path, cwd: Path | None = None) -> tuple[list[dict[str, str]], str | None]:
-    rc, out = run_short([str(blood_bin), "guide", "list"], cwd=cwd, timeout=5.0)
+    rc, out = run_short([str(blood_bin), "guide", "list"], cwd=cwd, timeout=5.0, merge_stderr=False)
     if rc != 0 or not out:
         return [], f"blood guide list failed (rc={rc})"
     topics: list[dict[str, str]] = []
@@ -1141,33 +1378,8 @@ def parse_guide_topics(blood_bin: Path, cwd: Path | None = None) -> tuple[list[d
     return topics, None
 
 
-def parse_pkg_guide(blood_bin: Path, cwd: Path | None = None) -> tuple[list[str], list[dict[str, str]], str | None]:
-    rc, out = run_short([str(blood_bin), "guide", "packages"], cwd=cwd, timeout=5.0)
-    if rc != 0 or not out:
-        return [], [], f"blood guide packages failed (rc={rc})"
-    categories: list[str] = []
-    packages: list[dict[str, str]] = []
-    in_catalog = False
-    current = ""
-    for line in out.splitlines():
-        if line.strip() == "# Blood packages":
-            in_catalog = True
-            continue
-        if not in_catalog:
-            continue
-        if line.startswith("## "):
-            current = line[3:].strip()
-            categories.append(current)
-            continue
-        if current and line.startswith("- `"):
-            packages.append({"category": current, "entry": line[2:].strip()})
-    if not categories:
-        return [], [], "blood guide packages returned zero package categories"
-    return categories, packages, None
-
-
 def fetch_rewrite_passes(blood_bin: Path, cwd: Path | None = None, timeout: float = 3.0) -> tuple[list[str], str | None]:
-    rc, out = run_short([str(blood_bin), "rewrite", "--list"], cwd=cwd, timeout=timeout)
+    rc, out = run_short([str(blood_bin), "rewrite", "--list"], cwd=cwd, timeout=timeout, merge_stderr=False)
     if rc != 0 or not out:
         return [], f"blood rewrite --list failed (rc={rc})"
     passes = [
@@ -1258,7 +1470,7 @@ def _get_cached_help_all(blood_bin: Path, cache: dict, cwd: Path | None = None) 
     cached = cache.get("help_all")
     if isinstance(cached, str) and cached:
         return cached, None, False
-    rc, help_all = run_short([str(blood_bin), "--help-all"], cwd=cwd, timeout=5.0)
+    rc, help_all = run_short([str(blood_bin), "--help-all"], cwd=cwd, timeout=5.0, merge_stderr=False)
     if rc != 0 or not help_all:
         return None, f"blood --help-all failed (rc={rc})", False
     cache["help_all"] = help_all
@@ -1279,7 +1491,7 @@ def _get_cached_verb_helps(
     for v in verbs:
         if isinstance(verb_helps.get(v), str):
             continue
-        vrc, out = run_short([str(blood_bin), v, "-h"], cwd=cwd, timeout=5.0)
+        vrc, out = run_short([str(blood_bin), v, "-h"], cwd=cwd, timeout=5.0, merge_stderr=False)
         if vrc != 0:
             warnings.append(f"blood {v} -h failed (rc={vrc})")
             continue
@@ -1313,7 +1525,7 @@ def _get_cached_guide_body(
     existing = bodies.get(topic_id)
     if isinstance(existing, str) and existing:
         return existing, None, False
-    rc, body = run_short([str(blood_bin), "guide", topic_id], cwd=cwd, timeout=5.0)
+    rc, body = run_short([str(blood_bin), "guide", topic_id], cwd=cwd, timeout=5.0, merge_stderr=False)
     if rc != 0:
         return None, f"blood guide {topic_id} failed (rc={rc})", False
     if body:
@@ -1425,12 +1637,78 @@ def build_catalog(cwd: Path | None = None, *, no_cache: bool = False) -> dict:
     }
 
 
+_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "hashmap": ("map",),
+    "hash_map": ("map",),
+    "hashset": ("set",),
+    "hash_set": ("set",),
+    "arraylist": ("vec",),
+    "array_list": ("vec",),
+    "btree": ("btreemap", "orderedmap"),
+    "priorityqueue": ("binaryheap",),
+    "priority_queue": ("binaryheap",),
+    "deque": ("vecdeque",),
+}
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
+
+
+def _split_ident_parts(tok: str) -> list[str]:
+    """Split camelCase, snake_case, kebab-case, and dotted tokens into lowercase parts."""
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1\3 \2\4", tok)
+    return [p for p in re.split(r"[^a-z0-9]+", spaced.lower()) if p]
+
+
+def _stem_tok(tok: str) -> str:
+    """Conservative English/ident stemming for search tokens longer than 4 chars."""
+    if len(tok) <= 4 or not tok.isalpha():
+        return tok
+    if tok.endswith("ing") and len(tok) - 3 >= 3:
+        return tok[:-3]
+    if tok.endswith("ed") and len(tok) - 2 >= 3:
+        return tok[:-2]
+    if tok.endswith("es") and len(tok) - 2 >= 4:
+        if tok.endswith(("shes", "ches", "xes", "ses", "zes")):
+            return tok[:-2]
+        return tok[:-1]
+    if tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
 def _query_tokens(needle: str) -> list[str]:
     stripped = needle.strip().lower()
     if not stripped:
         return []
     parts = [p for p in re.split(r"\s+", stripped) if p]
     return parts
+
+
+def _raw_query_tokens(term: str) -> list[str]:
+    stripped = term.strip()
+    if not stripped:
+        return []
+    return [p for p in re.split(r"\s+", stripped) if p]
+
+
+def _token_subgroups(raw_tok: str) -> tuple[list[str], ...]:
+    """Return alternative matching subgroups for a token (aliases, split parts, stem)."""
+    low = raw_tok.lower()
+    alts: list[list[str]] = [[low]]
+    stem = _stem_tok(low)
+    if stem != low:
+        alts.append([stem])
+    alias_targets = _SEARCH_ALIASES.get(low) or _SEARCH_ALIASES.get(_norm_ident(low))
+    if alias_targets:
+        for tgt in alias_targets:
+            alts.append([tgt])
+    if not low.startswith("-"):
+        parts = _split_ident_parts(raw_tok)
+        if len(parts) > 1:
+            alts.append(parts)
+            stemmed_parts = [_stem_tok(p) for p in parts]
+            if stemmed_parts != parts:
+                alts.append(stemmed_parts)
+    return tuple(alts)
 
 
 def _norm_ident(text: str) -> str:
@@ -1455,7 +1733,13 @@ def _tok_norm_matches(tok: str, chunks: list[str]) -> bool:
     return any(nt in ch for ch in chunks)
 
 
-def _line_matches(line_low: str, needle: str, tokens: list[str]) -> bool:
+def _line_matches(
+    line_low: str,
+    needle: str,
+    tokens: list[str],
+    *,
+    raw_tokens: list[str] | None = None,
+) -> bool:
     if not tokens:
         return False
     if needle in line_low:
@@ -1464,13 +1748,42 @@ def _line_matches(line_low: str, needle: str, tokens: list[str]) -> bool:
         return True
     if needle.startswith("-"):
         return False
+
+    # Fast lowercase substring check for split/stemmed/aliased tokens before running regex normalization.
+    subgroups = [_token_subgroups(rt) for rt in (raw_tokens if raw_tokens else tokens)]
+    if all(any(all(sub in line_low for sub in grp) for grp in alts) for alts in subgroups):
+        return True
+
+    # Cheap pre-filter: skip expensive per-word re.sub when no token prefix can possibly match.
+    for tok, alts in zip(tokens, subgroups):
+        if tok in line_low:
+            continue
+        if any(all(sub in line_low for sub in grp) for grp in alts):
+            continue
+        nt = _norm_ident(tok)
+        if len(nt) < 4 or nt[:4] not in line_low:
+            return False
+
     chunks = _chunk_norms(line_low)
     if not chunks:
         return False
-    return all((tok in line_low) or _tok_norm_matches(tok, chunks) for tok in tokens)
+    return all(
+        (tok in line_low)
+        or any(all(sub in line_low for sub in grp) for grp in alts)
+        or _tok_norm_matches(tok, chunks)
+        for tok, alts in zip(tokens, subgroups)
+    )
 
 
-def _rank_hit(text: str, needle: str, tokens: list[str], order_idx: int, *, sig_mode: bool = False) -> tuple[int, int, int]:
+def _rank_hit(
+    text: str,
+    needle: str,
+    tokens: list[str],
+    order_idx: int,
+    *,
+    sig_mode: bool = False,
+    raw_tokens: list[str] | None = None,
+) -> tuple[int, int, int]:
     low = text.lower()
     head = low.split("(", 1)[0] if sig_mode else low[:80]
     if needle in head:
@@ -1482,15 +1795,64 @@ def _rank_hit(text: str, needle: str, tokens: list[str], order_idx: int, *, sig_
     elif all(tok in low for tok in tokens):
         tier = 3
     else:
-        head_chunks = _chunk_norms(head)
-        tier = 4 if all((tok in head) or _tok_norm_matches(tok, head_chunks) for tok in tokens) else 5
+        subgroups = [_token_subgroups(rt) for rt in (raw_tokens if raw_tokens else tokens)]
+        if all(any(all(sub in head for sub in grp) for grp in alts) for alts in subgroups):
+            tier = 4
+        else:
+            head_chunks = _chunk_norms(head)
+            tier = 4 if all((tok in head) or _tok_norm_matches(tok, head_chunks) for tok in tokens) else 5
     return (tier, len(text), order_idx)
+
+
+def _smart_cap_sig_line(clean: str, needle: str, raw_tokens: list[str], max_chars: int = 300) -> str:
+    """Cap overly long single-line .sig struct/signature dumps while preserving head and match context."""
+    if len(clean) <= max_chars:
+        return clean
+    head_len = min(130, max_chars // 2)
+    cut = clean.rfind(", ", 0, head_len)
+    if cut < 40:
+        cut = clean.rfind(" ", 0, head_len)
+    if cut < 40:
+        cut = head_len
+    head = clean[:cut].rstrip(" ,")
+    low = clean.lower()
+    pos = low.find(needle)
+    if pos == -1:
+        for rt in raw_tokens:
+            for grp in _token_subgroups(rt):
+                for sub in grp:
+                    p = low.find(sub)
+                    if p >= cut:
+                        pos = p
+                        break
+                if pos != -1:
+                    break
+            if pos != -1:
+                break
+    if pos == -1 or pos < cut:
+        return head + " ..."
+    avail = max_chars - len(head) - 10
+    if avail <= 40:
+        return head + " ..."
+    win_start = max(cut, pos - avail // 3)
+    sp = clean.find(" ", win_start, pos)
+    if sp != -1:
+        win_start = sp + 1
+    win_end = min(len(clean), win_start + avail)
+    if win_end < len(clean):
+        ep = clean.rfind(" ", pos, win_end)
+        if ep > pos + 4:
+            win_end = ep
+    tail_mark = " ..." if win_end < len(clean) else ""
+    return f"{head} ... {clean[win_start:win_end].strip()}{tail_mark}"
 
 
 def search_sig_file(path: Path | None, needle: str, limit: int) -> list[str]:
     if path is None or not safe_is_file(path):
         return []
-    tokens = _query_tokens(needle)
+    raw_tokens = _raw_query_tokens(needle)
+    needle_low = needle.strip().lower()
+    tokens = _query_tokens(needle_low)
     if not tokens:
         return []
     scored: list[tuple[tuple[int, int, int], str]] = []
@@ -1500,9 +1862,10 @@ def search_sig_file(path: Path | None, needle: str, limit: int) -> list[str]:
                 if line.startswith("#"):
                     continue
                 low = line.lower()
-                if _line_matches(low, needle, tokens):
+                if _line_matches(low, needle_low, tokens, raw_tokens=raw_tokens):
                     clean = line.rstrip()
-                    scored.append((_rank_hit(clean, needle, tokens, idx, sig_mode=True), clean))
+                    capped = _smart_cap_sig_line(clean, needle_low, raw_tokens)
+                    scored.append((_rank_hit(clean, needle_low, tokens, idx, sig_mode=True, raw_tokens=raw_tokens), capped))
     except OSError:
         return []
     scored.sort(key=lambda item: item[0])
@@ -1594,22 +1957,38 @@ def search_example_files(bundle: dict, needle: str, limit: int) -> tuple[list[st
     files = iter_example_files(bundle)
     if not files:
         return [], ["share/skill/examples/*.blood not found"], False
-    tokens = _query_tokens(needle)
-    scored: list[tuple[tuple[int, int, int], str]] = []
+    raw_tokens = _raw_query_tokens(needle)
+    needle_low = needle.strip().lower()
+    tokens = _query_tokens(needle_low)
+    scored: list[tuple[tuple[int, int, int, int], str]] = []
     warnings: list[str] = []
     per_file_cap = min(4, limit)
     order = 0
     for label, path in files:
-        file_hits: list[tuple[tuple[int, int, int], str]] = []
+        file_hits: list[tuple[tuple[int, int, int, int], str]] = []
         rel_posix = label[len("examples/") :] if label.startswith("examples/") else path.name
         stem_low = (rel_posix[:-6] if rel_posix.endswith(".blood") else rel_posix).lower()
+        if needle_low and needle_low in stem_low:
+            stem_tier = 0
+        elif tokens and _line_matches(stem_low, needle_low, tokens, raw_tokens=raw_tokens):
+            stem_tier = 1
+        else:
+            stem_tier = 2
         try:
             with path.open(encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, start=1):
                     low = f"{stem_low} {line.lower()}"
-                    if _line_matches(low, needle, tokens):
-                        entry = f"{label}:{lineno}: {line.strip()}"
-                        file_hits.append((_rank_hit(line.strip(), needle, tokens, order), entry))
+                    if _line_matches(low, needle_low, tokens, raw_tokens=raw_tokens):
+                        stripped_line = line.strip()
+                        entry = f"{label}:{lineno}: {stripped_line}"
+                        tier, line_len, ord_idx = _rank_hit(
+                            f"{stem_low} {stripped_line}",
+                            needle_low,
+                            tokens,
+                            order,
+                            raw_tokens=raw_tokens,
+                        )
+                        file_hits.append(((stem_tier, tier, line_len, ord_idx), entry))
                         order += 1
         except OSError as exc:
             warnings.append(f"failed to read {label}: {exc}")
@@ -1723,7 +2102,9 @@ def search_ref_files(bundle: dict, needle: str, limit: int) -> tuple[list[str], 
     files = iter_ref_files(bundle)
     if not files:
         return [], ["share/skill/references and share/migrations prose files not found"], False
-    tokens = _query_tokens(needle)
+    raw_tokens = _raw_query_tokens(needle)
+    needle_low = needle.strip().lower()
+    tokens = _query_tokens(needle_low)
     scored: list[tuple[tuple[int, int, int], str]] = []
     warnings: list[str] = []
     per_file_cap = min(5, limit)
@@ -1734,9 +2115,9 @@ def search_ref_files(bundle: dict, needle: str, limit: int) -> tuple[list[str], 
             with path.open(encoding="utf-8", errors="replace") as f:
                 for lineno, line in enumerate(f, start=1):
                     low = line.lower()
-                    if _line_matches(low, needle, tokens):
+                    if _line_matches(low, needle_low, tokens, raw_tokens=raw_tokens):
                         entry = f"{label}:{lineno}: {line.strip()}"
-                        file_hits.append((_rank_hit(line.strip(), needle, tokens, order), entry))
+                        file_hits.append((_rank_hit(line.strip(), needle_low, tokens, order, raw_tokens=raw_tokens), entry))
                         order += 1
         except OSError as exc:
             warnings.append(f"failed to read {label}: {exc}")
@@ -1756,7 +2137,9 @@ def search_deep_guides(
     cache: dict | None = None,
 ) -> tuple[list[str], list[str], bool]:
     """Search full bodies of all `blood guide <topic>` outputs."""
-    tokens = _query_tokens(needle)
+    raw_tokens = _raw_query_tokens(needle)
+    needle_low = needle.strip().lower()
+    tokens = _query_tokens(needle_low)
     scored: list[tuple[tuple[int, int, int], str]] = []
     warnings: list[str] = []
     per_topic_cap = min(5, limit)
@@ -1775,9 +2158,9 @@ def search_deep_guides(
         topic_hits: list[tuple[tuple[int, int, int], str]] = []
         for lineno, line in enumerate(body.splitlines(), start=1):
             low = line.lower()
-            if _line_matches(low, needle, tokens):
+            if _line_matches(low, needle_low, tokens, raw_tokens=raw_tokens):
                 entry = f"{topic_id}:{lineno}: {line.strip()}"
-                topic_hits.append((_rank_hit(line.strip(), needle, tokens, order), entry))
+                topic_hits.append((_rank_hit(line.strip(), needle_low, tokens, order, raw_tokens=raw_tokens), entry))
                 order += 1
         topic_hits.sort(key=lambda item: item[0])
         scored.extend(topic_hits[:per_topic_cap])
@@ -1797,7 +2180,9 @@ def run_search(
     blood_bin = locate_blood()
     if blood_bin is None:
         return {"error": "blood CLI not found"}
-    needle = term.strip().lower()
+    raw_needle = term.strip()
+    needle = raw_needle.lower()
+    raw_tokens = _raw_query_tokens(raw_needle)
     tokens = _query_tokens(needle)
     rc, ver_out = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=3.0)
     if rc != 0 or not ver_out:
@@ -1833,13 +2218,15 @@ def run_search(
             return {"error": herr or "blood --help-all failed"}
         cli_scored: list[tuple[tuple[int, int, int], str]] = []
         seen_cli: set[str] = set()
+        seen_cli_body: set[str] = set()
         order = 0
         for line in help_all.splitlines():
-            if _line_matches(line.lower(), needle, tokens):
+            if _line_matches(line.lower(), needle, tokens, raw_tokens=raw_tokens):
                 entry = line.strip()
                 if entry not in seen_cli:
                     seen_cli.add(entry)
-                    cli_scored.append((_rank_hit(entry, needle, tokens, order), entry))
+                    seen_cli_body.add(entry)
+                    cli_scored.append((_rank_hit(entry, needle, tokens, order, raw_tokens=raw_tokens), entry))
                     order += 1
         verbs = sorted(set(VERB_RE.findall(help_all)))
         verb_helps, vh_warns, d2 = _get_cached_verb_helps(blood_bin, verbs, cache, cwd=cwd)
@@ -1848,11 +2235,18 @@ def run_search(
         for v in verbs:
             out = verb_helps.get(v, "")
             for line in out.splitlines():
-                if _line_matches(line.lower(), needle, tokens):
-                    entry = f"[{v}] {line.strip()}"
+                if _line_matches(line.lower(), needle, tokens, raw_tokens=raw_tokens):
+                    stripped_line = line.strip()
+                    if stripped_line.startswith("global:"):
+                        if stripped_line in seen_cli_body:
+                            continue
+                        seen_cli_body.add(stripped_line)
+                        entry = stripped_line
+                    else:
+                        entry = f"[{v}] {stripped_line}"
                     if entry not in seen_cli:
                         seen_cli.add(entry)
-                        cli_scored.append((_rank_hit(line.strip(), needle, tokens, order), entry))
+                        cli_scored.append((_rank_hit(stripped_line, needle, tokens, order, raw_tokens=raw_tokens), entry))
                         order += 1
         cli_scored.sort(key=lambda item: item[0])
         result["cli"] = [entry for _r, entry in cli_scored[:limit]]
@@ -1864,27 +2258,27 @@ def run_search(
             return {"error": gerr}
         for t in topics:
             combined = f"{t['id']}: {t['summary']}"
-            if _line_matches(combined.lower(), needle, tokens):
+            if _line_matches(combined.lower(), needle, tokens, raw_tokens=raw_tokens):
                 result["guide"].append(combined)
                 if len(result["guide"]) >= limit:
                     break
         if deep_guides or not result["guide"]:
             deep_hits, deep_warns, d4 = search_deep_guides(
-                blood_bin, topics, needle, limit, cwd=cwd, cache=cache
+                blood_bin, topics, raw_needle, limit, cwd=cwd, cache=cache
             )
             cache_dirty = cache_dirty or d4
             result["guide_deep"] = deep_hits
             warnings.extend(deep_warns)
 
     if scope in ("all", "refs") or (deep_guides and scope == "guide"):
-        ref_hits, ref_warns, has_refs = search_ref_files(bundle, needle, limit)
+        ref_hits, ref_warns, has_refs = search_ref_files(bundle, raw_needle, limit)
         result["refs"] = ref_hits
         warnings.extend(ref_warns)
         if scope == "refs" and not has_refs:
             missing_requested_scope = True
 
     if scope in ("all", "examples") or (deep_guides and scope == "refs"):
-        ex_hits, ex_warns, has_ex = search_example_files(bundle, needle, limit)
+        ex_hits, ex_warns, has_ex = search_example_files(bundle, raw_needle, limit)
         result["examples"] = ex_hits
         warnings.extend(ex_warns)
         if scope == "examples" and not has_ex:
@@ -1901,8 +2295,8 @@ def run_search(
         pkg_scored: list[tuple[tuple[int, int, int], str]] = []
         for idx, p in enumerate(pkgs):
             combined = f"[{p['category']}] {p['entry']}"
-            if _line_matches(combined.lower(), needle, tokens):
-                pkg_scored.append((_rank_hit(p["entry"], needle, tokens, idx), combined))
+            if _line_matches(combined.lower(), needle, tokens, raw_tokens=raw_tokens):
+                pkg_scored.append((_rank_hit(p["entry"], needle, tokens, idx, raw_tokens=raw_tokens), combined))
         pkg_scored.sort(key=lambda item: item[0])
         result["packages"] = [entry for _r, entry in pkg_scored[:limit]]
         pkg_sig = Path(bundle["pkg_sig"]) if bundle["pkg_sig"] else None
@@ -1911,7 +2305,7 @@ def run_search(
             if scope == "pkg":
                 missing_requested_scope = True
         else:
-            result["pkg"] = search_sig_file(pkg_sig, needle, limit)
+            result["pkg"] = search_sig_file(pkg_sig, raw_needle, limit)
 
     if scope in ("all", "std"):
         std_sig = Path(bundle["std_sig"]) if bundle["std_sig"] else None
@@ -1920,7 +2314,7 @@ def run_search(
             if scope == "std":
                 missing_requested_scope = True
         else:
-            result["std"] = search_sig_file(std_sig, needle, limit)
+            result["std"] = search_sig_file(std_sig, raw_needle, limit)
 
     if cache_dirty:
         _save_probe_cache(blood_bin, raw_ver, cache, no_cache=no_cache, share_dir=bundle.get("share_dir"))
@@ -1945,10 +2339,22 @@ _MULTI_HUMP_CAMEL_RE = re.compile(r"^[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*$")
 _PAREN_RULE_CODE_RE = re.compile(r"\(`([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)`\)")
 _RUNTIME_TRAP_CODE_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
 _MAX_EXPLAIN_CHARS = 480
+_MAX_EXPLAIN_EFFECT_CHARS = 720
+_EXPLAIN_KIND_OVERRIDES = {
+    "std.map": "security_advisory",
+    "std.orderedmap": "security_advisory",
+    "std.set": "security_advisory",
+    "vec.first": "api_omission",
+    "vec.last": "api_omission",
+    "vec.iter": "api_omission",
+    "map.iter": "api_omission",
+    "str.clear": "effect_pitfall",
+}
 _LINE_EXPLAIN_KINDS = frozenset(
     {
         "checker_error",
         "runtime_trap",
+        "ownership_trap",
         "cli_refusal",
         "cascade",
         "lint_rule",
@@ -2042,6 +2448,7 @@ def _index_live_cli_diagnostics(
     blood_bin: Path | None,
     cwd: Path | None,
     cache: dict | None,
+    dirty_out: list[bool] | None = None,
 ) -> None:
     local_cache = cache if cache is not None else {}
 
@@ -2051,7 +2458,9 @@ def _index_live_cli_diagnostics(
             return bodies[topic]
         if blood_bin is None:
             return ""
-        body, _err, _dirty = _get_cached_guide_body(blood_bin, topic, local_cache, cwd=cwd)
+        body, _err, d = _get_cached_guide_body(blood_bin, topic, local_cache, cwd=cwd)
+        if d and dirty_out is not None:
+            dirty_out[0] = True
         return body or ""
 
     def _get_verb_help(verb: str) -> str:
@@ -2060,7 +2469,9 @@ def _index_live_cli_diagnostics(
             return vh[verb]
         if blood_bin is None:
             return ""
-        out_map, _warns, _dirty = _get_cached_verb_helps(blood_bin, [verb], local_cache, cwd=cwd)
+        out_map, _warns, d = _get_cached_verb_helps(blood_bin, [verb], local_cache, cwd=cwd)
+        if d and dirty_out is not None:
+            dirty_out[0] = True
         return out_map.get(verb, "")
 
     upgrading = _get_guide("upgrading")
@@ -2136,12 +2547,25 @@ def _index_live_cli_diagnostics(
                 )
 
 
+def _concise_summary(summary: str, fix: str) -> str:
+    """Keep `summary` concise when it would otherwise duplicate a long `fix` verbatim."""
+    s_clean = _collapse_ws(summary)
+    f_clean = _collapse_ws(fix)
+    if s_clean != f_clean or len(s_clean) <= 160:
+        return s_clean
+    sents = _SENTENCE_SPLIT_RE.split(s_clean)
+    if sents and len(sents[0]) <= 180 and sents[0] != f_clean:
+        return sents[0]
+    return _trim_word_boundary(s_clean, 160)
+
+
 def load_live_diagnostic_index(
     bundle: dict,
     *,
     blood_bin: Path | None = None,
     cwd: Path | None = None,
     cache: dict | None = None,
+    dirty_out: list[bool] | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Parse live errors.md, traps.md, language.md, and optional CLI docs into a code -> entries map."""
     index: dict[str, list[dict[str, str]]] = {}
@@ -2150,9 +2574,14 @@ def load_live_diagnostic_index(
         key = code.strip().lower()
         if not key:
             return
+        norm_entry = dict(entry)
+        override_kind = _EXPLAIN_KIND_OVERRIDES.get(key)
+        if override_kind:
+            norm_entry["kind"] = override_kind
+        norm_entry["summary"] = _concise_summary(norm_entry["summary"], norm_entry["fix"])
         bucket = index.setdefault(key, [])
-        if not any(e["source"] == entry["source"] and e["fix"] == entry["fix"] for e in bucket):
-            bucket.append(entry)
+        if not any(e["source"] == norm_entry["source"] and e["fix"] == norm_entry["fix"] for e in bucket):
+            bucket.append(norm_entry)
 
     refs_dir_s = bundle.get("refs_dir")
     if refs_dir_s:
@@ -2243,13 +2672,18 @@ def load_live_diagnostic_index(
                                 if _is_specific_diag_code(c) and c not in title_codes and c not in desc_codes:
                                     desc_codes.append(c)
                             for c in title_codes:
-                                trimmed_desc = _trim_word_boundary(desc, _MAX_EXPLAIN_CHARS)
+                                max_len = (
+                                    _MAX_EXPLAIN_EFFECT_CHARS
+                                    if _EXPLAIN_KIND_OVERRIDES.get(c.strip().lower()) == "effect_pitfall"
+                                    else _MAX_EXPLAIN_CHARS
+                                )
+                                trimmed_desc = _trim_word_boundary(desc, max_len)
                                 add(
                                     c,
                                     {
                                         "code": c,
                                         "kind": section,
-                                        "summary": _trim_word_boundary(f"{title}: {desc}", _MAX_EXPLAIN_CHARS),
+                                        "summary": _trim_word_boundary(f"{title}: {desc}", max_len),
                                         "fix": trimmed_desc,
                                         "source": "skill/references/traps.md",
                                     },
@@ -2363,7 +2797,9 @@ def load_live_diagnostic_index(
                         cleaned_fb = _collapse_ws(fallback.replace("**", ""))
                         if cleaned_fb:
                             parts.append(cleaned_fb)
-                    clone_fix = " ".join(parts).strip()
+                    if table_prefers:
+                        parts.append("Prefer borrowing/moving methods: " + "; ".join(table_prefers[:4]) + ".")
+                    clone_fix = _trim_word_boundary(" ".join(parts).strip(), _MAX_EXPLAIN_CHARS)
                     if clone_fix:
                         add(
                             "needless_clone",
@@ -2424,7 +2860,7 @@ def load_live_diagnostic_index(
 
     # 4. Enrich from live CLI guides/help (upgrading, perf, lint -h) when available or cached
     if blood_bin is not None or cache is not None:
-        _index_live_cli_diagnostics(add, blood_bin=blood_bin, cwd=cwd, cache=cache)
+        _index_live_cli_diagnostics(add, blood_bin=blood_bin, cwd=cwd, cache=cache, dirty_out=dirty_out)
 
     return index
 
@@ -2442,9 +2878,12 @@ def explain_from_text(
     blood_bin: Path | None = None,
     cwd: Path | None = None,
     cache: dict | None = None,
+    dirty_out: list[bool] | None = None,
 ) -> list[dict[str, str]]:
     """Resolve one diagnostic code, phrase, or list of raw diagnostic lines against the live index."""
-    index = load_live_diagnostic_index(bundle, blood_bin=blood_bin, cwd=cwd, cache=cache)
+    index = load_live_diagnostic_index(
+        bundle, blood_bin=blood_bin, cwd=cwd, cache=cache, dirty_out=dirty_out
+    )
     if not index:
         return []
     norm_index: dict[str, list[dict[str, str]]] = {}
@@ -2526,10 +2965,18 @@ def explain_from_text(
     return hits
 
 
-def _cache_snapshot(cache: dict) -> tuple[int, int]:
+def _cache_snapshot(cache: dict) -> tuple:
     gb = cache.get("guide_bodies")
     vh = cache.get("verb_helps")
-    return (len(gb) if isinstance(gb, dict) else 0, len(vh) if isinstance(vh, dict) else 0)
+    gb_sig = tuple(sorted((str(k), len(str(v))) for k, v in gb.items())) if isinstance(gb, dict) else ()
+    vh_sig = tuple(sorted((str(k), len(str(v))) for k, v in vh.items())) if isinstance(vh, dict) else ()
+    return (
+        len(str(cache.get("help_all") or "")),
+        len(cache.get("guide_topics") or ()),
+        len(cache.get("rewrite_passes") or ()),
+        gb_sig,
+        vh_sig,
+    )
 
 
 def run_explain(query: str, cwd: Path, limit: int = 10, *, no_cache: bool = False) -> tuple[dict, int]:
@@ -2552,11 +2999,11 @@ def run_explain(query: str, cwd: Path, limit: int = 10, *, no_cache: bool = Fals
             "matches": [],
         }, 1
     cache = _load_probe_cache(blood_bin, raw_ver, no_cache=no_cache, share_dir=bundle.get("share_dir")) if raw_ver else {}
-    snap_before = _cache_snapshot(cache)
+    dirty_box = [False]
 
     if not query.strip():
-        index = load_live_diagnostic_index(bundle, blood_bin=blood_bin, cwd=cwd, cache=cache)
-        if raw_ver and _cache_snapshot(cache) != snap_before:
+        index = load_live_diagnostic_index(bundle, blood_bin=blood_bin, cwd=cwd, cache=cache, dirty_out=dirty_box)
+        if raw_ver and dirty_box[0]:
             _save_probe_cache(blood_bin, raw_ver, cache, no_cache=no_cache, share_dir=bundle.get("share_dir"))
         by_kind_sets: dict[str, set[str]] = {}
         all_codes: dict[str, str] = {}
@@ -2564,10 +3011,9 @@ def run_explain(query: str, cwd: Path, limit: int = 10, *, no_cache: bool = Fals
             if not entries:
                 continue
             canon = entries[0]["code"]
+            canon_kind = entries[0].get("kind") or "other"
             all_codes.setdefault(key, canon)
-            for e in entries:
-                kind = e.get("kind") or "other"
-                by_kind_sets.setdefault(kind, set()).add(e["code"])
+            by_kind_sets.setdefault(canon_kind, set()).add(canon)
         by_kind = {k: sorted(v, key=lambda s: s.lower()) for k, v in sorted(by_kind_sets.items())}
         codes = sorted(all_codes.values(), key=lambda s: s.lower())
         return {
@@ -2579,8 +3025,10 @@ def run_explain(query: str, cwd: Path, limit: int = 10, *, no_cache: bool = Fals
             "codes": codes,
         }, 0
 
-    matches = explain_from_text(bundle, query, limit=limit, blood_bin=blood_bin, cwd=cwd, cache=cache)
-    if raw_ver and _cache_snapshot(cache) != snap_before:
+    matches = explain_from_text(
+        bundle, query, limit=limit, blood_bin=blood_bin, cwd=cwd, cache=cache, dirty_out=dirty_box
+    )
+    if raw_ver and dirty_box[0]:
         _save_probe_cache(blood_bin, raw_ver, cache, no_cache=no_cache, share_dir=bundle.get("share_dir"))
     if not matches:
         return {
@@ -2644,29 +3092,220 @@ def _is_bench_dead_item(item: object) -> bool:
     return name.startswith("bench_") or name.split(".")[-1].startswith("bench_")
 
 
-def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
+_EXPORT_ATTR_RE = re.compile(r"(?<![A-Za-z0-9_])@export\b")
+_ATTR_HEAD_RE = re.compile(r"@[A-Za-z_][A-Za-z0-9_]*")
+_FN_DEF_RE = re.compile(
+    r"(?:pub\s+)?(?:(?:async|inline|unsafe|pure)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)"
+)
+
+
+def _strip_blood_comments_and_strings(text: str) -> str:
+    """Replace Blood comments, strings, raw strings, and char literals with spaces, preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    out.append("  ")
+                    i += 2
+                    depth += 1
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    depth -= 1
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == "'":
+            j = i + 1
+            if j < n and text[j] == "\\":
+                j += 2
+            elif j < n:
+                j += 1
+            if j < n and text[j] == "'":
+                out.append(" " * (j + 1 - i))
+                i = j + 1
+                continue
+        prev_is_b_prefix = (
+            i >= 1
+            and text[i - 1] == "b"
+            and (i == 1 or not (text[i - 2].isalnum() or text[i - 2] == "_"))
+        )
+        if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_") or prev_is_b_prefix):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                closing = '"' + ("#" * (j - (i + 1)))
+                end = text.find(closing, j + 1)
+                raw_end = n if end == -1 else end + len(closing)
+                out.append("".join("\n" if c == "\n" else " " for c in text[i:raw_end]))
+                i = raw_end
+                continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j = min(j + 2, n)
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append("".join("\n" if c == "\n" else " " for c in text[i:j]))
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _skip_balanced_parens(text: str, pos: int) -> int | None:
+    """Given text[pos] == '(', return index immediately after the matching ')', or None."""
+    n = len(text)
+    if pos >= n or text[pos] != "(":
+        return pos
+    depth = 0
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _file_exported_fn_names(cwd: Path, rel_file: str, cache: dict[str, set[str]]) -> set[str]:
+    """Return function names (or Type.method names) annotated with `@export` inside a source file."""
+    if not rel_file:
+        return set()
+    if rel_file in cache:
+        return cache[rel_file]
+    names: set[str] = set()
+    p = Path(rel_file)
+    target = p if p.is_absolute() else (cwd / p)
+    if safe_is_file(target):
+        try:
+            raw = target.read_text(encoding="utf-8", errors="replace")
+            masked = _strip_blood_comments_and_strings(raw)
+            n = len(masked)
+            for m in _EXPORT_ATTR_RE.finditer(masked):
+                i = m.end()
+                while i < n and masked[i].isspace():
+                    i += 1
+                if i < n and masked[i] == "(":
+                    after = _skip_balanced_parens(masked, i)
+                    if after is None:
+                        continue
+                    i = after
+                ok_chain = True
+                while True:
+                    while i < n and masked[i].isspace():
+                        i += 1
+                    am = _ATTR_HEAD_RE.match(masked, i)
+                    if not am:
+                        break
+                    i = am.end()
+                    while i < n and masked[i].isspace():
+                        i += 1
+                    if i < n and masked[i] == "(":
+                        after = _skip_balanced_parens(masked, i)
+                        if after is None:
+                            ok_chain = False
+                            break
+                        i = after
+                if not ok_chain:
+                    continue
+                fm = _FN_DEF_RE.match(masked, i)
+                if fm:
+                    names.add(fm.group(1))
+        except OSError:
+            pass
+    cache[rel_file] = names
+    return names
+
+
+def _is_exported_map_def(cwd: Path, def_item: dict, export_cache: dict[str, set[str]]) -> bool:
+    if def_item.get("kind") != "fn":
+        return False
+    f_name = str(def_item.get("file") or "")
+    exported = _file_exported_fn_names(cwd, f_name, export_cache)
+    if not exported:
+        return False
+    full_name = str(def_item.get("name") or "")
+    if not full_name:
+        return False
+    if full_name in exported:
+        return True
+    parts = [seg for seg in full_name.split(".") if seg]
+    if len(parts) < 2:
+        return False
+    if f"{parts[-2]}.{parts[-1]}" in exported:
+        return True
+    short_name = parts[-1]
+    if short_name not in exported:
+        return False
+    parent_seg = parts[-2]
+    if parent_seg[:1].isupper():
+        return False
+    if len(parts) == 2:
+        return True
+    mod_raw = str(def_item.get("module") or "").replace("\\", "/")
+    mod_segs = {s for s in re.split(r"[./]", mod_raw) if s and s != "."}
+    norm_file = f_name.replace("\\", "/")
+    file_parts = {s for s in Path(norm_file).parts[:-1] if s and s != "."}
+    file_stem = Path(norm_file).stem
+    return parent_seg in mod_segs or parent_seg in file_parts or (bool(file_stem) and parent_seg == file_stem)
+
+
+def run_health(
+    cwd: Path,
+    limit: int = 10,
+    *,
+    timeout: float = 30.0,
+    include_deps: bool = False,
+) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
         return {"ok": False, "cwd": str(cwd), "error": "blood CLI not found"}, 1
 
-    map_cmd = [str(blood_bin), "--json", "map", "--hotspots", "--smells", "--deps", "--limit", str(limit)]
+    fetch_limit = limit if include_deps else min(200, max(limit * 5, 50))
+    map_cmd = [str(blood_bin), "--json", "map", "--hotspots", "--smells", "--deps", "--limit", str(fetch_limit)]
     lint_cmd = [str(blood_bin), "--json", "lint", "--dead"]
     if os.environ.get("BLOOD_DAEMON") == "1":
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_map = pool.submit(run_capture, map_cmd, cwd, 30.0)
-            fut_lint = pool.submit(run_capture, lint_cmd, cwd, 30.0)
+            fut_map = pool.submit(run_capture, map_cmd, cwd, timeout)
+            fut_lint = pool.submit(run_capture, lint_cmd, cwd, timeout)
             map_rc, map_out, map_err = fut_map.result()
             lint_rc, lint_out, lint_err = fut_lint.result()
         # Safety net: if either parallel call still hit store lock contention, retry sequentially once.
         if map_rc == 2 and "query engine is unavailable" in f"{map_out}\n{map_err}".lower():
-            map_rc, map_out, map_err = run_capture(map_cmd, cwd=cwd, timeout=30.0)
+            map_rc, map_out, map_err = run_capture(map_cmd, cwd=cwd, timeout=timeout)
         if lint_rc == 2 and "query engine is unavailable" in f"{lint_out}\n{lint_err}".lower():
-            lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=30.0)
+            lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=timeout)
     else:
         # Without BLOOD_DAEMON=1, Blood's query store holds an exclusive file lock per invocation;
         # sequential execution avoids guaranteed lock contention and is measurably faster.
-        map_rc, map_out, map_err = run_capture(map_cmd, cwd=cwd, timeout=30.0)
-        lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=30.0)
+        map_rc, map_out, map_err = run_capture(map_cmd, cwd=cwd, timeout=timeout)
+        lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=timeout)
 
     try:
         map_data = json.loads(map_out) if map_out.strip() else {}
@@ -2679,13 +3318,20 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
     lint_parsed = lint_info["parsed"] if isinstance(lint_info["parsed"], dict) else {}
     dead_obj = lint_parsed.get("dead") if isinstance(lint_parsed.get("dead"), dict) else {}
     raw_dead_list = dead_obj.get("dead") if isinstance(dead_obj.get("dead"), list) else []
-    dead_list = [d for d in raw_dead_list if not _is_vendored_pkg_path(_dead_item_path(d))]
-    bench_dead_count = sum(1 for d in dead_list if _is_bench_dead_item(d))
+    dead_list = (
+        list(raw_dead_list)
+        if include_deps
+        else [d for d in raw_dead_list if not _is_vendored_pkg_path(_dead_item_path(d))]
+    )
+    dead_non_bench = [d for d in dead_list if not _is_bench_dead_item(d)]
+    dead_bench = [d for d in dead_list if _is_bench_dead_item(d)]
+    dead_bench_count = len(dead_bench)
     dead_count = len(dead_list) if raw_dead_list else lint_info["dead_count"]
+    dead_ordered = dead_non_bench + dead_bench
     test_only_list = dead_obj.get("test_only") if isinstance(dead_obj.get("test_only"), list) else []
 
     raw_cycles = map_data.get("cycles") if isinstance(map_data.get("cycles"), list) else []
-    cycles = [c for c in raw_cycles if not _cycle_is_vendored(c)]
+    cycles = list(raw_cycles) if include_deps else [c for c in raw_cycles if not _cycle_is_vendored(c)]
     hotspots_raw = map_data.get("hotspots") if isinstance(map_data.get("hotspots"), list) else []
     smells_raw = map_data.get("smells") if isinstance(map_data.get("smells"), list) else []
 
@@ -2695,20 +3341,29 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
             continue
         metric = str(bucket.get("metric") or "unknown")
         defs = bucket.get("defs") if isinstance(bucket.get("defs"), list) else []
-        hotspots[metric] = [
-            {
-                "name": d.get("name"),
-                "file": d.get("file"),
-                "kind": d.get("kind"),
-                "callers": d.get("callers"),
-                "callees": d.get("callees"),
-                "cc": d.get("cc"),
-                "exprs": d.get("exprs"),
-            }
-            for d in defs[:limit]
-            if isinstance(d, dict)
-        ]
+        kept: list[dict] = []
+        for d in defs:
+            if not isinstance(d, dict):
+                continue
+            f_name = str(d.get("file") or "")
+            if not include_deps and _is_vendored_pkg_path(f_name):
+                continue
+            kept.append(
+                {
+                    "name": d.get("name"),
+                    "file": d.get("file"),
+                    "kind": d.get("kind"),
+                    "callers": d.get("callers"),
+                    "callees": d.get("callees"),
+                    "cc": d.get("cc"),
+                    "exprs": d.get("exprs"),
+                }
+            )
+            if len(kept) >= limit:
+                break
+        hotspots[metric] = kept
 
+    export_cache: dict[str, set[str]] = {}
     smells: dict[str, list[dict]] = {}
     for bucket in smells_raw:
         if not isinstance(bucket, dict):
@@ -2721,13 +3376,15 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
             if not isinstance(m_item, dict):
                 continue
             mod_name = str(m_item.get("name") or "")
-            if _is_vendored_pkg_path(mod_name):
+            if not include_deps and _is_vendored_pkg_path(mod_name):
                 continue
             entries.append(
                 {
                     "module": mod_name,
                     "defs": m_item.get("defs"),
                     "pub": m_item.get("pub"),
+                    "depth": m_item.get("depth"),
+                    "wrappers": m_item.get("wrappers"),
                     "max_cc": m_item.get("max_cc"),
                     "max_cc_name": m_item.get("max_cc_name"),
                     "test_only": m_item.get("test_only"),
@@ -2739,7 +3396,11 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
             if not isinstance(d_item, dict):
                 continue
             f_name = str(d_item.get("file") or "")
-            if _is_vendored_pkg_path(f_name):
+            if not include_deps and _is_vendored_pkg_path(f_name):
+                continue
+            if metric == "zero_prod_callers" and (
+                _is_bench_dead_item(d_item) or _is_exported_map_def(cwd, d_item, export_cache)
+            ):
                 continue
             entries.append({"name": d_item.get("name"), "file": f_name, "cc": d_item.get("cc")})
             if len(entries) >= limit:
@@ -2752,6 +3413,7 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
     result = {
         "ok": ok,
         "cwd": str(cwd),
+        "include_deps": include_deps,
         "map_rc": map_rc,
         "lint_rc": lint_rc,
         "cycles": cycles[:limit],
@@ -2763,9 +3425,10 @@ def run_health(cwd: Path, limit: int = 10) -> tuple[dict, int]:
             "warnings": lint_info["warnings"],
             "advice": lint_info["advice"],
             "dead_count": dead_count,
-            "bench_dead_count": bench_dead_count,
+            "dead_bench_count": dead_bench_count,
+            "bench_dead_count": dead_bench_count,
             "test_only_count": len(test_only_list),
-            "dead_sample": dead_list[:limit],
+            "dead_sample": dead_ordered[:limit],
         },
         "errors": [
             msg
@@ -2811,6 +3474,10 @@ _LSP_DIAG_SEVERITIES = {
 }
 
 _LSP_MAX_BODY_BYTES = 16 * 1024 * 1024
+_LSP_MAX_STDERR_BYTES = 16 * 1024
+_LSP_FATAL_STDERR_RE = re.compile(
+    r"(?im)^\s*(?:(?:error|fatal):|panicked at |discover failed|thread\b.*\bpanicked\b|blood lsp:(?!\s*(?:info|warn(?:ing)?|note):).*(?:discover failed|error:|fatal:|panic))"
+)
 
 
 def _as_int(val: object, default: int = 0) -> int:
@@ -2828,7 +3495,7 @@ def _uri_to_path(uri: str) -> str:
     if not uri.startswith("file://"):
         return uri
     parsed = urllib.parse.urlparse(uri)
-    local_path = urllib.request.url2pathname(parsed.path)
+    local_path = url2pathname(parsed.path)
     if parsed.netloc and parsed.netloc.lower() != "localhost":
         if os.name == "nt":
             return f"\\\\{parsed.netloc}{local_path}"
@@ -2909,13 +3576,28 @@ def _lsp_reader_loop(stream, out_q: queue.Queue) -> None:
         out_q.put(None)
 
 
+def _lsp_stderr_loop(stream, buf: bytearray, lock: threading.Lock) -> None:
+    """Drain `blood lsp` stderr into a bounded 16 KiB ring buffer so the child never blocks."""
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                return
+            with lock:
+                buf.extend(chunk)
+                if len(buf) > _LSP_MAX_STDERR_BYTES:
+                    del buf[: len(buf) - _LSP_MAX_STDERR_BYTES]
+    except Exception:
+        return
+
+
 def _lsp_wait_response(
     msg_q: queue.Queue,
     req_id: int,
     deadline: float,
     notifications: list[dict] | None = None,
 ) -> tuple[dict | None, bool]:
-    """Wait for LSP response with id==req_id, optionally recording server notifications."""
+    """Wait for LSP response with id==req_id, ignoring server-initiated requests & recording notifications."""
     while True:
         rem = deadline - time.monotonic()
         if rem <= 0:
@@ -2926,7 +3608,7 @@ def _lsp_wait_response(
             return None, True
         if msg is None:
             return None, False
-        if msg.get("id") == req_id:
+        if "method" not in msg and msg.get("id") == req_id:
             return msg, False
         if notifications is not None and "method" in msg and "id" not in msg:
             notifications.append(msg)
@@ -3023,11 +3705,13 @@ def run_lsp_query(
     cwd: Path,
     *,
     file_path: Path | None = None,
+    overlay_path: Path | None = None,
     line: int | None = None,
     col: int | None = None,
     query: str = "",
     limit: int = 20,
     timeout: float = 10.0,
+    no_cache: bool = False,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -3035,13 +3719,27 @@ def run_lsp_query(
 
     target_file: Path | None = None
     file_text = ""
+    overlay_text: str | None = None
     if action in ("hover", "def", "definition", "doc-symbols", "diagnostics", "folding") and file_path is None:
         return {"ok": False, "action": action, "error": f"--file is required for --lsp {action}"}, 2
+    if overlay_path is not None:
+        if file_path is None:
+            return {"ok": False, "action": action, "error": "--overlay requires --file"}, 2
+        resolved_overlay = (overlay_path if overlay_path.is_absolute() else (cwd / overlay_path)).resolve()
+        if not safe_is_file(resolved_overlay):
+            return {"ok": False, "action": action, "error": f"overlay file not found: {resolved_overlay}"}, 2
+        try:
+            overlay_text = resolved_overlay.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "action": action, "error": f"failed to read overlay file {resolved_overlay}: {exc}"}, 2
     if file_path is not None:
         target_file = (file_path if file_path.is_absolute() else (cwd / file_path)).resolve()
         if not safe_is_file(target_file):
             return {"ok": False, "action": action, "error": f"file not found: {target_file}"}, 2
-        file_text = target_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            file_text = target_file.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return {"ok": False, "action": action, "error": f"failed to read file {target_file}: {exc}"}, 2
     if action in ("hover", "def", "definition"):
         if line is None or col is None or line < 1 or col < 1:
             return {"ok": False, "action": action, "error": f"1-based --line and --col are required for --lsp {action}"}, 2
@@ -3054,9 +3752,12 @@ def run_lsp_query(
         cand = _find_first_workspace_blood_file(scan_root, skip_nested_manifests=skip_nested)
         if cand is not None:
             target_file = cand
-            file_text = target_file.read_text(encoding="utf-8", errors="replace")
+            try:
+                file_text = target_file.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                return {"ok": False, "action": action, "error": f"failed to read file {target_file}: {exc}"}, 2
 
-    if action == "ws-symbols" and file_path is None and manifest_root_tmp is not None:
+    if action in ("ws-symbols", "capabilities") and file_path is None and manifest_root_tmp is not None:
         lsp_root = manifest_root_tmp
     else:
         manifest_root, _ = find_nearest_manifest(target_file.parent if target_file else cwd)
@@ -3069,19 +3770,30 @@ def run_lsp_query(
             cwd=str(lsp_root),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            **_popen_group_kwargs(),
         )
     except OSError as exc:
         return {"ok": False, "action": action, "error": f"failed to launch blood lsp: {exc}"}, 1
 
     msg_q: queue.Queue = queue.Queue()
+    stderr_buf = bytearray()
+    stderr_lock = threading.Lock()
     reader = threading.Thread(target=_lsp_reader_loop, args=(proc.stdout, msg_q), daemon=True)
+    stderr_reader = threading.Thread(
+        target=_lsp_stderr_loop, args=(proc.stderr, stderr_buf, stderr_lock), daemon=True
+    )
     reader.start()
+    stderr_reader.start()
     timed_out_flag = False
+    killed_by_us = False
     line_cache: dict[str, list[str]] = {}
     if target_file is not None:
-        line_cache[str(target_file)] = file_text.splitlines()
+        active_text = overlay_text if overlay_text is not None else file_text
+        line_cache[str(target_file)] = active_text.splitlines()
 
+    result: dict = {"ok": False, "action": action, "error": "lsp query did not complete"}
+    exit_code = 1
     try:
         _lsp_send(
             proc,
@@ -3096,327 +3808,352 @@ def run_lsp_query(
         timed_out_flag = timed_out_flag or init_to
         init_err = _lsp_error_message(init_resp, init_to, "initialize")
         if init_err:
-            return {"ok": False, "action": action, "error": init_err}, 1
-        _lsp_send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            result, exit_code = {"ok": False, "action": action, "error": init_err}, 1
+        else:
+            _lsp_send(proc, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            init_res = init_resp.get("result") if isinstance(init_resp, dict) else {}
+            if not isinstance(init_res, dict):
+                init_res = {}
 
-        if target_file is not None:
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/didOpen",
-                    "params": {
-                        "textDocument": {
-                            "uri": target_file.as_uri(),
-                            "languageId": "blood",
-                            "version": 1,
-                            "text": file_text,
-                        }
-                    },
-                },
-            )
-
-        if action == "hover":
-            assert target_file is not None and line is not None and col is not None
-            lines = line_cache[str(target_file)]
-            line_text = lines[line - 1] if 0 <= line - 1 < len(lines) else ""
-            pos = {"line": line - 1, "character": _utf16_col(line_text, col)}
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "textDocument/hover",
-                    "params": {"textDocument": {"uri": target_file.as_uri()}, "position": pos},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "textDocument/hover")
-            if err_msg:
-                return {"ok": False, "action": "hover", "file": str(target_file), "line": line, "col": col, "error": err_msg}, 1
-            res = resp.get("result") if isinstance(resp, dict) else None
-            if not isinstance(res, dict):
-                return {"ok": False, "action": "hover", "file": str(target_file), "line": line, "col": col, "hover": None}, 1
-            contents = res.get("contents")
-            if isinstance(contents, dict):
-                hover_text = str(contents.get("value") or "")
-            elif isinstance(contents, list):
-                hover_text = "\n".join(str(c.get("value", c) if isinstance(c, dict) else c) for c in contents)
+            if action == "capabilities":
+                result, exit_code = {
+                    "ok": True,
+                    "action": "capabilities",
+                    "server_info": init_res.get("serverInfo"),
+                    "capabilities": init_res.get("capabilities") or {},
+                }, 0
             else:
-                hover_text = str(contents or "")
-            return {
-                "ok": bool(hover_text),
-                "action": "hover",
-                "file": str(target_file),
-                "line": line,
-                "col": col,
-                "hover": hover_text,
-                "range": res.get("range"),
-            }, (0 if hover_text else 1)
+                if target_file is not None:
+                    open_text = overlay_text if overlay_text is not None else file_text
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/didOpen",
+                            "params": {
+                                "textDocument": {
+                                    "uri": target_file.as_uri(),
+                                    "languageId": "blood",
+                                    "version": 1,
+                                    "text": open_text,
+                                }
+                            },
+                        },
+                    )
 
-        if action in ("def", "definition"):
-            assert target_file is not None and line is not None and col is not None
-            lines = line_cache[str(target_file)]
-            line_text = lines[line - 1] if 0 <= line - 1 < len(lines) else ""
-            pos = {"line": line - 1, "character": _utf16_col(line_text, col)}
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "textDocument/definition",
-                    "params": {"textDocument": {"uri": target_file.as_uri()}, "position": pos},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "textDocument/definition")
-            if err_msg:
-                return {"ok": False, "action": "def", "file": str(target_file), "line": line, "col": col, "error": err_msg}, 1
-            res = resp.get("result") if isinstance(resp, dict) else None
-            raw_locs = res if isinstance(res, list) else ([res] if isinstance(res, dict) else [])
-            locs: list[dict] = []
-            for loc in raw_locs:
-                if not isinstance(loc, dict):
-                    continue
-                uri = loc.get("uri") or loc.get("targetUri") or ""
-                rng = loc.get("range") or loc.get("targetSelectionRange") or {}
-                st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
-                en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
-                fpath = _uri_to_path(str(uri))
-                st_line = _as_int(st.get("line"), 0) + 1
-                en_line = _as_int(en.get("line"), 0) + 1
-                locs.append(
-                    {
-                        "file": fpath,
-                        "line": st_line,
-                        "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
-                        "end_line": en_line,
-                        "end_col": _resolve_codepoint_col(fpath, en_line, _as_int(en.get("character"), 0), line_cache),
-                    }
-                )
-            return {
-                "ok": bool(locs),
-                "action": "def",
-                "file": str(target_file),
-                "line": line,
-                "col": col,
-                "locations": locs,
-            }, (0 if locs else 1)
+                if action == "hover":
+                    assert target_file is not None and line is not None and col is not None
+                    lines = line_cache[str(target_file)]
+                    line_text = lines[line - 1] if 0 <= line - 1 < len(lines) else ""
+                    pos = {"line": line - 1, "character": _utf16_col(line_text, col)}
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "textDocument/hover",
+                            "params": {"textDocument": {"uri": target_file.as_uri()}, "position": pos},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "textDocument/hover")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "hover", "file": str(target_file), "line": line, "col": col, "error": err_msg}, 1
+                    else:
+                        res = resp.get("result") if isinstance(resp, dict) else None
+                        if not isinstance(res, dict):
+                            result, exit_code = {"ok": False, "action": "hover", "file": str(target_file), "line": line, "col": col, "hover": None}, 1
+                        else:
+                            contents = res.get("contents")
+                            if isinstance(contents, dict):
+                                hover_text = str(contents.get("value") or "")
+                            elif isinstance(contents, list):
+                                hover_text = "\n".join(str(c.get("value", c) if isinstance(c, dict) else c) for c in contents)
+                            else:
+                                hover_text = str(contents or "")
+                            result, exit_code = {
+                                "ok": bool(hover_text),
+                                "action": "hover",
+                                "file": str(target_file),
+                                "line": line,
+                                "col": col,
+                                "hover": hover_text,
+                                "range": res.get("range"),
+                            }, (0 if hover_text else 1)
 
-        if action == "doc-symbols":
-            assert target_file is not None
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "textDocument/documentSymbol",
-                    "params": {"textDocument": {"uri": target_file.as_uri()}},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "textDocument/documentSymbol")
-            if err_msg:
-                return {"ok": False, "action": "doc-symbols", "file": str(target_file), "error": err_msg}, 1
-            raw_res = resp.get("result") if isinstance(resp, dict) else None
-            if raw_res is not None and not isinstance(raw_res, list):
-                return {"ok": False, "action": "doc-symbols", "file": str(target_file), "error": "unexpected non-list result"}, 1
-            raw_syms = raw_res or []
-            syms: list[dict] = []
-            for s in raw_syms[:limit]:
-                if not isinstance(s, dict):
-                    continue
-                rng = s.get("range") or (s.get("location") or {}).get("range") or {}
-                st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
-                en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
-                kind_num = _as_int(s.get("kind"), 0)
-                syms.append(
-                    {
-                        "name": s.get("name"),
-                        "detail": s.get("detail") or "",
-                        "kind": _LSP_SYMBOL_KINDS.get(kind_num, str(s.get("kind", ""))),
-                        "line": _as_int(st.get("line"), 0) + 1,
-                        "end_line": _as_int(en.get("line"), 0) + 1,
-                    }
-                )
-            return {
-                "ok": True,
-                "action": "doc-symbols",
-                "file": str(target_file),
-                "total": len(raw_syms),
-                "symbols": syms,
-            }, 0
+                elif action in ("def", "definition"):
+                    assert target_file is not None and line is not None and col is not None
+                    lines = line_cache[str(target_file)]
+                    line_text = lines[line - 1] if 0 <= line - 1 < len(lines) else ""
+                    pos = {"line": line - 1, "character": _utf16_col(line_text, col)}
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "textDocument/definition",
+                            "params": {"textDocument": {"uri": target_file.as_uri()}, "position": pos},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "textDocument/definition")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "def", "file": str(target_file), "line": line, "col": col, "error": err_msg}, 1
+                    else:
+                        res = resp.get("result") if isinstance(resp, dict) else None
+                        raw_locs = res if isinstance(res, list) else ([res] if isinstance(res, dict) else [])
+                        locs: list[dict] = []
+                        for loc in raw_locs:
+                            if not isinstance(loc, dict):
+                                continue
+                            uri = loc.get("uri") or loc.get("targetUri") or ""
+                            rng = loc.get("range") or loc.get("targetSelectionRange") or {}
+                            st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+                            en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
+                            fpath = _uri_to_path(str(uri))
+                            st_line = _as_int(st.get("line"), 0) + 1
+                            en_line = _as_int(en.get("line"), 0) + 1
+                            locs.append(
+                                {
+                                    "file": fpath,
+                                    "line": st_line,
+                                    "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
+                                    "end_line": en_line,
+                                    "end_col": _resolve_codepoint_col(fpath, en_line, _as_int(en.get("character"), 0), line_cache),
+                                }
+                            )
+                        result, exit_code = {
+                            "ok": bool(locs),
+                            "action": "def",
+                            "file": str(target_file),
+                            "line": line,
+                            "col": col,
+                            "locations": locs,
+                        }, (0 if locs else 1)
 
-        if action == "diagnostics":
-            assert target_file is not None
-            notifications: list[dict] = []
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "textDocument/documentSymbol",
-                    "params": {"textDocument": {"uri": target_file.as_uri()}},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline, notifications=notifications)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "textDocument/documentSymbol")
-            if err_msg:
-                return {"ok": False, "action": "diagnostics", "file": str(target_file), "error": err_msg}, 1
-            target_uri = target_file.as_uri()
-            latest_by_uri: dict[str, list[dict]] = {}
-            for notif in notifications:
-                if notif.get("method") != "textDocument/publishDiagnostics":
-                    continue
-                params = notif.get("params")
-                if not isinstance(params, dict):
-                    continue
-                uri = str(params.get("uri") or "")
-                raw_list = params.get("diagnostics")
-                if isinstance(raw_list, list):
-                    latest_by_uri[uri] = [d for d in raw_list if isinstance(d, dict)]
+                elif action == "doc-symbols":
+                    assert target_file is not None
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "textDocument/documentSymbol",
+                            "params": {"textDocument": {"uri": target_file.as_uri()}},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "textDocument/documentSymbol")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "doc-symbols", "file": str(target_file), "error": err_msg}, 1
+                    else:
+                        raw_res = resp.get("result") if isinstance(resp, dict) else None
+                        if raw_res is not None and not isinstance(raw_res, list):
+                            result, exit_code = {"ok": False, "action": "doc-symbols", "file": str(target_file), "error": "unexpected non-list result"}, 1
+                        else:
+                            raw_syms = raw_res or []
+                            syms: list[dict] = []
+                            for s in raw_syms[:limit]:
+                                if not isinstance(s, dict):
+                                    continue
+                                rng = s.get("range") or (s.get("location") or {}).get("range") or {}
+                                st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+                                en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
+                                kind_num = _as_int(s.get("kind"), 0)
+                                syms.append(
+                                    {
+                                        "name": s.get("name"),
+                                        "detail": s.get("detail") or "",
+                                        "kind": _LSP_SYMBOL_KINDS.get(kind_num, str(s.get("kind", ""))),
+                                        "line": _as_int(st.get("line"), 0) + 1,
+                                        "end_line": _as_int(en.get("line"), 0) + 1,
+                                    }
+                                )
+                            result, exit_code = {
+                                "ok": True,
+                                "action": "doc-symbols",
+                                "file": str(target_file),
+                                "total": len(raw_syms),
+                                "symbols": syms,
+                            }, 0
 
-            def _convert_diag_entries(uris: list[str]) -> list[dict]:
-                items: list[dict] = []
-                for uri in uris:
-                    fpath = _uri_to_path(uri)
-                    for d in latest_by_uri.get(uri) or []:
-                        rng = d.get("range") if isinstance(d.get("range"), dict) else {}
-                        st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
-                        en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
-                        st_line = _as_int(st.get("line"), 0) + 1
-                        en_line = _as_int(en.get("line"), 0) + 1
-                        sev_num = _as_int(d.get("severity"), 0)
-                        raw_code = d.get("code")
-                        items.append(
-                            {
-                                "file": fpath,
-                                "line": st_line,
-                                "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
-                                "end_line": en_line,
-                                "end_col": _resolve_codepoint_col(fpath, en_line, _as_int(en.get("character"), 0), line_cache),
-                                "severity": _LSP_DIAG_SEVERITIES.get(sev_num, "unknown"),
-                                "code": "" if raw_code is None else str(raw_code),
-                                "source": str(d.get("source") or ""),
-                                "message": str(d.get("message") or ""),
-                            }
-                        )
-                return items
+                elif action == "diagnostics":
+                    assert target_file is not None
+                    notifications: list[dict] = []
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "textDocument/documentSymbol",
+                            "params": {"textDocument": {"uri": target_file.as_uri()}},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline, notifications=notifications)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "textDocument/documentSymbol")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "diagnostics", "file": str(target_file), "error": err_msg}, 1
+                    else:
+                        target_uri = target_file.as_uri()
+                        latest_by_uri: dict[str, list[dict]] = {}
+                        for notif in notifications:
+                            if notif.get("method") != "textDocument/publishDiagnostics":
+                                continue
+                            params = notif.get("params")
+                            if not isinstance(params, dict):
+                                continue
+                            uri = str(params.get("uri") or "")
+                            raw_list = params.get("diagnostics")
+                            if isinstance(raw_list, list):
+                                latest_by_uri[uri] = [d for d in raw_list if isinstance(d, dict)]
 
-            matched_uris = [u for u in latest_by_uri if _lsp_uri_matches_file(u, target_uri, target_file)]
-            matched_set = set(matched_uris)
-            unmatched_uris = [u for u in latest_by_uri if u not in matched_set]
-            diags = _convert_diag_entries(matched_uris)
-            other_diags = _convert_diag_entries(unmatched_uris)
-            error_count = sum(1 for d in diags if d["severity"] == "error")
-            warning_count = sum(1 for d in diags if d["severity"] == "warning")
-            hint_lines = [f"{d['code']} {d['message']}".strip() for d in diags]
-            hints = _gate_hints(blood_bin, lsp_root, hint_lines) if hint_lines else []
-            payload: dict = {
-                "ok": True,
-                "action": "diagnostics",
-                "file": str(target_file),
-                "count": len(diags),
-                "error_count": error_count,
-                "warning_count": warning_count,
-                "diagnostics": diags,
-                "hints": hints,
-            }
-            if other_diags:
-                payload["other_diagnostics"] = other_diags
-            return payload, 0
+                        def _convert_diag_entries(uris: list[str]) -> list[dict]:
+                            items: list[dict] = []
+                            for uri in uris:
+                                fpath = _uri_to_path(uri)
+                                for d in latest_by_uri.get(uri) or []:
+                                    rng = d.get("range") if isinstance(d.get("range"), dict) else {}
+                                    st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+                                    en = rng.get("end") if isinstance(rng.get("end"), dict) else {}
+                                    st_line = _as_int(st.get("line"), 0) + 1
+                                    en_line = _as_int(en.get("line"), 0) + 1
+                                    sev_num = _as_int(d.get("severity"), 0)
+                                    raw_code = d.get("code")
+                                    items.append(
+                                        {
+                                            "file": fpath,
+                                            "line": st_line,
+                                            "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
+                                            "end_line": en_line,
+                                            "end_col": _resolve_codepoint_col(fpath, en_line, _as_int(en.get("character"), 0), line_cache),
+                                            "severity": _LSP_DIAG_SEVERITIES.get(sev_num, "unknown"),
+                                            "code": "" if raw_code is None else str(raw_code),
+                                            "source": str(d.get("source") or ""),
+                                            "message": str(d.get("message") or ""),
+                                        }
+                                    )
+                            return items
 
-        if action == "folding":
-            assert target_file is not None
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "textDocument/foldingRange",
-                    "params": {"textDocument": {"uri": target_file.as_uri()}},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "textDocument/foldingRange")
-            if err_msg:
-                return {"ok": False, "action": "folding", "file": str(target_file), "error": err_msg}, 1
-            raw_res = resp.get("result") if isinstance(resp, dict) else None
-            if raw_res is not None and not isinstance(raw_res, list):
-                return {"ok": False, "action": "folding", "file": str(target_file), "error": "unexpected non-list result"}, 1
-            raw_ranges = raw_res or []
-            ranges: list[dict] = []
-            for r in raw_ranges[:limit]:
-                if not isinstance(r, dict):
-                    continue
-                ranges.append(
-                    {
-                        "start_line": _as_int(r.get("startLine"), 0) + 1,
-                        "end_line": _as_int(r.get("endLine"), 0) + 1,
-                        "kind": str(r.get("kind") or ""),
-                    }
-                )
-            return {
-                "ok": True,
-                "action": "folding",
-                "file": str(target_file),
-                "total": len(raw_ranges),
-                "ranges": ranges,
-            }, 0
+                        matched_uris = [u for u in latest_by_uri if _lsp_uri_matches_file(u, target_uri, target_file)]
+                        matched_set = set(matched_uris)
+                        unmatched_uris = [u for u in latest_by_uri if u not in matched_set]
+                        diags = _convert_diag_entries(matched_uris)
+                        other_diags = _convert_diag_entries(unmatched_uris)
+                        error_count = sum(1 for d in diags if d["severity"] == "error")
+                        warning_count = sum(1 for d in diags if d["severity"] == "warning")
+                        hint_lines = [f"{d['code']} {d['message']}".strip() for d in diags]
+                        hints = _gate_hints(blood_bin, lsp_root, hint_lines, no_cache=no_cache) if hint_lines else []
+                        payload: dict = {
+                            "ok": True,
+                            "action": "diagnostics",
+                            "file": str(target_file),
+                            "count": len(diags),
+                            "error_count": error_count,
+                            "warning_count": warning_count,
+                            "diagnostics": diags,
+                            "hints": hints,
+                        }
+                        if overlay_path is not None:
+                            payload["overlay"] = str(overlay_path)
+                        if other_diags:
+                            payload["other_diagnostics"] = other_diags
+                        result, exit_code = payload, 0
 
-        if action == "ws-symbols":
-            _lsp_send(
-                proc,
-                {
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "workspace/symbol",
-                    "params": {"query": query},
-                },
-            )
-            resp, to = _lsp_wait_response(msg_q, 2, deadline)
-            timed_out_flag = timed_out_flag or to
-            err_msg = _lsp_error_message(resp, to, "workspace/symbol")
-            if err_msg:
-                return {"ok": False, "action": "ws-symbols", "query": query, "error": err_msg}, 1
-            raw_res = resp.get("result") if isinstance(resp, dict) else None
-            if raw_res is not None and not isinstance(raw_res, list):
-                return {"ok": False, "action": "ws-symbols", "query": query, "error": "unexpected non-list result"}, 1
-            raw_syms = raw_res or []
-            syms = []
-            for s in raw_syms[:limit]:
-                if not isinstance(s, dict):
-                    continue
-                loc = s.get("location") if isinstance(s.get("location"), dict) else {}
-                rng = loc.get("range") if isinstance(loc.get("range"), dict) else {}
-                st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
-                fpath = _uri_to_path(str(loc.get("uri") or ""))
-                st_line = _as_int(st.get("line"), 0) + 1
-                kind_num = _as_int(s.get("kind"), 0)
-                syms.append(
-                    {
-                        "name": s.get("name"),
-                        "container": s.get("containerName") or "",
-                        "kind": _LSP_SYMBOL_KINDS.get(kind_num, str(s.get("kind", ""))),
-                        "file": fpath,
-                        "line": st_line,
-                        "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
-                    }
-                )
-            return {
-                "ok": True,
-                "action": "ws-symbols",
-                "query": query,
-                "total": len(raw_syms),
-                "symbols": syms,
-            }, 0
+                elif action == "folding":
+                    assert target_file is not None
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "textDocument/foldingRange",
+                            "params": {"textDocument": {"uri": target_file.as_uri()}},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "textDocument/foldingRange")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "folding", "file": str(target_file), "error": err_msg}, 1
+                    else:
+                        raw_res = resp.get("result") if isinstance(resp, dict) else None
+                        if raw_res is not None and not isinstance(raw_res, list):
+                            result, exit_code = {"ok": False, "action": "folding", "file": str(target_file), "error": "unexpected non-list result"}, 1
+                        else:
+                            raw_ranges = raw_res or []
+                            ranges: list[dict] = []
+                            for r in raw_ranges[:limit]:
+                                if not isinstance(r, dict):
+                                    continue
+                                ranges.append(
+                                    {
+                                        "start_line": _as_int(r.get("startLine"), 0) + 1,
+                                        "end_line": _as_int(r.get("endLine"), 0) + 1,
+                                        "kind": str(r.get("kind") or ""),
+                                    }
+                                )
+                            result, exit_code = {
+                                "ok": True,
+                                "action": "folding",
+                                "file": str(target_file),
+                                "total": len(raw_ranges),
+                                "ranges": ranges,
+                            }, 0
 
-        return {"ok": False, "action": action, "error": f"unsupported --lsp action: {action}"}, 2
+                elif action == "ws-symbols":
+                    _lsp_send(
+                        proc,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "workspace/symbol",
+                            "params": {"query": query},
+                        },
+                    )
+                    resp, to = _lsp_wait_response(msg_q, 2, deadline)
+                    timed_out_flag = timed_out_flag or to
+                    err_msg = _lsp_error_message(resp, to, "workspace/symbol")
+                    if err_msg:
+                        result, exit_code = {"ok": False, "action": "ws-symbols", "query": query, "error": err_msg}, 1
+                    else:
+                        raw_res = resp.get("result") if isinstance(resp, dict) else None
+                        if raw_res is not None and not isinstance(raw_res, list):
+                            result, exit_code = {"ok": False, "action": "ws-symbols", "query": query, "error": "unexpected non-list result"}, 1
+                        else:
+                            raw_syms = raw_res or []
+                            syms = []
+                            for s in raw_syms[:limit]:
+                                if not isinstance(s, dict):
+                                    continue
+                                loc = s.get("location") if isinstance(s.get("location"), dict) else {}
+                                rng = loc.get("range") if isinstance(loc.get("range"), dict) else {}
+                                st = rng.get("start") if isinstance(rng.get("start"), dict) else {}
+                                fpath = _uri_to_path(str(loc.get("uri") or ""))
+                                st_line = _as_int(st.get("line"), 0) + 1
+                                kind_num = _as_int(s.get("kind"), 0)
+                                syms.append(
+                                    {
+                                        "name": s.get("name"),
+                                        "container": s.get("containerName") or "",
+                                        "kind": _LSP_SYMBOL_KINDS.get(kind_num, str(s.get("kind", ""))),
+                                        "file": fpath,
+                                        "line": st_line,
+                                        "col": _resolve_codepoint_col(fpath, st_line, _as_int(st.get("character"), 0), line_cache),
+                                    }
+                                )
+                            result, exit_code = {
+                                "ok": True,
+                                "action": "ws-symbols",
+                                "query": query,
+                                "total": len(raw_syms),
+                                "symbols": syms,
+                            }, 0
+                else:
+                    result, exit_code = {"ok": False, "action": action, "error": f"unsupported --lsp action: {action}"}, 2
     finally:
         if not timed_out_flag and proc.poll() is None:
             try:
@@ -3429,40 +4166,59 @@ def run_lsp_query(
                 proc.stdin.close()
             except Exception:
                 pass
-        # Terminate/kill the child BEFORE closing proc.stdout so the daemon reader
-        # thread hits EOF and releases BufferedReader's internal lock immediately.
-        if not timed_out_flag and proc.poll() is None:
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        if os.name == "nt" and proc.poll() is None:
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5.0,
-                    check=False,
-                )
-            except Exception:
-                pass
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
+        # Terminate/kill the child tree BEFORE closing stdout/stderr so daemon reader
+        # threads hit EOF and release BufferedReader's internal locks immediately.
+        if timed_out_flag:
+            killed_by_us = True
+            _kill_process_tree(proc)
+        else:
+            if proc.returncode is None:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.returncode is None:
+                killed_by_us = True
+                _kill_process_tree(proc)
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         reader.join(timeout=1.0)
+        stderr_reader.join(timeout=1.0)
         if proc.stdout is not None and not reader.is_alive():
             try:
                 proc.stdout.close()
             except Exception:
                 pass
+        if proc.stderr is not None and not stderr_reader.is_alive():
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+    with stderr_lock:
+        stderr_text = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
+    stderr_snippet = _trim_word_boundary(stderr_text, 400) if stderr_text else ""
+    fatal_stderr = bool(stderr_text and _LSP_FATAL_STDERR_RE.search(stderr_text))
+    bad_exit = (not timed_out_flag) and (not killed_by_us) and proc.returncode not in (None, 0)
+
+    if exit_code != 0 and stderr_snippet and isinstance(result.get("error"), str):
+        if stderr_snippet not in result["error"]:
+            result["error"] = f"{result['error']} | stderr: {stderr_snippet}"
+    elif (fatal_stderr or bad_exit) and exit_code == 0:
+        detail = stderr_snippet or f"blood lsp exited {proc.returncode}"
+        err_payload: dict = {
+            "ok": False,
+            "action": action,
+            "error": f"blood lsp reported error (rc={proc.returncode}): {detail}",
+        }
+        if target_file is not None:
+            err_payload["file"] = str(target_file)
+        return err_payload, 1
+
+    return result, exit_code
 
 
 def _locate_git() -> str:
@@ -3625,6 +4381,7 @@ def run_doctor(cwd: Path) -> dict:
     governor = lp["scaling_governor"]
 
     warnings: list[str] = []
+    tips: list[str] = []
     if blood_bin is None:
         warnings.append("blood CLI not found on PATH or standard install locations")
     elif b["version_rc"] != 0:
@@ -3645,7 +4402,7 @@ def run_doctor(cwd: Path) -> dict:
             f"BLOOD_DAEMON={daemon_val!r} is unrecognized (use '1' to enable or '0'/unset to disable)"
         )
     elif manifest_root is not None and not daemon_val:
-        warnings.append("BLOOD_DAEMON unset (set BLOOD_DAEMON=1 to speed up repeated check/build)")
+        tips.append("BLOOD_DAEMON unset (set BLOOD_DAEMON=1 to speed up repeated check/build)")
     if c.get("warning"):
         warnings.append(c["warning"])
     if wasm_ld_warning:
@@ -3716,6 +4473,7 @@ def run_doctor(cwd: Path) -> dict:
         "blood_lint_json": {"present": has_lint_cfg, "path": str(lint_cfg_path) if has_lint_cfg else None},
         "linux_perf": {"perf_event_paranoid": paranoid_val, "scaling_governor": governor},
         "warnings": warnings,
+        "tips": tips,
     }
 
 
@@ -3750,6 +4508,8 @@ def parse_lint_diagnostics(
     raw_stderr: str,
     key_candidates: tuple[str, ...] = ("diagnostics", "errors"),
     label: str = "blood",
+    *,
+    require_dead_dict: bool = False,
 ) -> dict:
     """Safely parse `blood --json check|lint` payloads without TypeError on unexpected shapes."""
     schema_errors: list[str] = []
@@ -3829,7 +4589,12 @@ def parse_lint_diagnostics(
             else:
                 schema_errors.append(f"field `dead.dead` expected list, got {type(dead_items_raw).__name__}")
     elif dead_obj is not None:
-        dead_count = _safe_count(dead_obj, "dead", schema_errors)
+        if require_dead_dict:
+            schema_errors.append(f"field `dead` expected object, got {type(dead_obj).__name__}")
+        else:
+            dead_count = _safe_count(dead_obj, "dead", schema_errors)
+    elif require_dead_dict:
+        schema_errors.append(f"missing required `dead` object in {label} --dead JSON output")
 
     if not diags and (isinstance(parsed.get("error"), str) or isinstance(parsed.get("message"), str)):
         err = parsed.get("error") or "error"
@@ -3856,6 +4621,21 @@ _WASM_KIND_NAMES = {
     2: "memory",
     3: "global",
     4: "tag",
+}
+_WASM_SECTION_ORDER = {
+    1: 0,   # type
+    2: 1,   # import
+    3: 2,   # function
+    4: 3,   # table
+    5: 4,   # memory
+    13: 5,  # tag (exception handling)
+    6: 6,   # global
+    7: 7,   # export
+    8: 8,   # start
+    9: 9,   # element
+    12: 10, # data_count
+    10: 11, # code
+    11: 12, # data
 }
 
 
@@ -3891,26 +4671,38 @@ def _skip_sleb128(data: bytes, pos: int, end: int, *, bits: int = 33) -> int:
     raise ValueError(f"signed LEB128 s{bits} exceeds {max_bytes} bytes")
 
 
-def _read_wasm_name(data: bytes, pos: int, end: int) -> tuple[str, int]:
+def _read_wasm_name_strict(data: bytes, pos: int, end: int) -> tuple[str, int]:
     length, pos = _read_uleb128(data, pos, end)
     if pos + length > end:
         raise ValueError("truncated wasm name")
     raw_name = data[pos : pos + length]
-    return raw_name.decode("utf-8", errors="replace"), pos + length
+    try:
+        decoded = raw_name.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"invalid UTF-8 in wasm name: {exc}") from exc
+    return decoded, pos + length
 
 
-def _skip_wasm_limits(data: bytes, pos: int, end: int) -> int:
+def _parse_wasm_limits(data: bytes, pos: int, end: int, *, is_memory: bool = False) -> tuple[int, int, int | None, int]:
     if pos >= end:
         raise ValueError("truncated wasm limits flags")
     flags = data[pos]
     pos += 1
     if (flags & ~0x07) != 0 or ((flags & 0x02) and not (flags & 0x01)):
-        raise ValueError("invalid Wasm limits flags")
+        raise ValueError(f"invalid Wasm limits flags: 0x{flags:02x}")
+    if is_memory and flags not in (0x00, 0x01, 0x03, 0x04, 0x05, 0x07):
+        raise ValueError(f"invalid Wasm memory limits flags: 0x{flags:02x}")
     bits = 64 if (flags & 0x04) else 32
-    _min, pos = _read_uleb128(data, pos, end, bits=bits)
+    min_val, pos = _read_uleb128(data, pos, end, bits=bits)
+    max_val: int | None = None
     if flags & 0x01:
-        _max, pos = _read_uleb128(data, pos, end, bits=bits)
-    return pos
+        max_val, pos = _read_uleb128(data, pos, end, bits=bits)
+        if max_val < min_val:
+            raise ValueError(f"invalid Wasm limits: max ({max_val}) < min ({min_val})")
+    if is_memory and not (flags & 0x04):
+        if min_val > 65536 or (max_val is not None and max_val > 65536):
+            raise ValueError(f"Wasm 32-bit memory pages exceed 65536 (min={min_val}, max={max_val})")
+    return flags, min_val, max_val, pos
 
 
 def _skip_wasm_valtype(data: bytes, pos: int, end: int) -> int:
@@ -3923,13 +4715,52 @@ def _skip_wasm_valtype(data: bytes, pos: int, end: int) -> int:
     return pos
 
 
+def _skip_wasm_init_expr(data: bytes, pos: int, end: int) -> int:
+    """Validate and skip a WebAssembly constant initializer expression ending with 0x0b."""
+    while pos < end:
+        op = data[pos]
+        pos += 1
+        if op == 0x0B:
+            return pos
+        if op == 0x41:  # i32.const
+            pos = _skip_sleb128(data, pos, end, bits=32)
+        elif op == 0x42:  # i64.const
+            pos = _skip_sleb128(data, pos, end, bits=64)
+        elif op == 0x43:  # f32.const
+            if pos + 4 > end:
+                raise ValueError("truncated f32.const in wasm init expr")
+            pos += 4
+        elif op == 0x44:  # f64.const
+            if pos + 8 > end:
+                raise ValueError("truncated f64.const in wasm init expr")
+            pos += 8
+        elif op == 0xD0:  # ref.null
+            pos = _skip_sleb128(data, pos, end, bits=33)
+        elif op in (0xD2, 0x23):  # ref.func / global.get
+            _idx, pos = _read_uleb128(data, pos, end)
+        elif op in (0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E):  # extended-const add/sub/mul
+            continue
+        elif op == 0xFD:  # v128.const
+            subop, pos = _read_uleb128(data, pos, end)
+            if subop != 12:
+                raise ValueError(f"unsupported SIMD opcode 0xfd {subop} in wasm init expr")
+            if pos + 16 > end:
+                raise ValueError("truncated v128.const in wasm init expr")
+            pos += 16
+        else:
+            raise ValueError(f"invalid opcode 0x{op:02x} in wasm init expr")
+    raise ValueError("unterminated wasm init expr (missing 0x0b)")
+
+
 def run_check_wasm(
     wasm_path: Path,
     *,
     zero_imports: bool = False,
     require_exports: tuple[str, ...] | list[str] = (),
+    max_bytes: int | None = None,
+    max_gzip_bytes: int | None = None,
 ) -> tuple[dict, int]:
-    """Parse and verify a Wasm binary's header, import/export/code sections, and sizes."""
+    """Structurally verify a Wasm binary's header, section order, indices, code bodies, and budgets."""
     req_list = list(require_exports)
     base: dict = {
         "ok": False,
@@ -3943,9 +4774,14 @@ def run_check_wasm(
         "imports": [],
         "export_count": 0,
         "exports": [],
+        "custom_sections": [],
+        "memory": None,
+        "start_func": None,
         "zero_imports_required": bool(zero_imports),
         "required_exports": req_list,
         "missing_exports": list(req_list),
+        "max_bytes": max_bytes,
+        "max_gzip_bytes": max_gzip_bytes,
         "error": None,
     }
     try:
@@ -3955,8 +4791,9 @@ def run_check_wasm(
         return base, 1
 
     raw_bytes = len(raw)
+    gzip_bytes = len(gzip.compress(raw, compresslevel=9))
     base["raw_bytes"] = raw_bytes
-    base["gzip_bytes"] = len(gzip.compress(raw, compresslevel=9))
+    base["gzip_bytes"] = gzip_bytes
 
     valid_header = raw_bytes >= 8 and raw[:4] == b"\x00asm" and raw[4:8] == b"\x01\x00\x00\x00"
     base["valid_header"] = valid_header
@@ -3966,13 +4803,31 @@ def run_check_wasm(
 
     imports: list[dict[str, str]] = []
     exports: list[dict] = []
+    custom_sections: list[dict] = []
+    memory_summary: dict | None = None
+    start_func: int | None = None
     code_section_bytes = 0
     code_function_count = 0
     parse_error: str | None = None
 
+    num_types = 0
+    imported_funcs = 0
+    imported_tables = 0
+    imported_mems = 0
+    imported_globals = 0
+    imported_tags = 0
+    defined_funcs = 0
+    defined_tables = 0
+    defined_mems = 0
+    defined_globals = 0
+    defined_tags = 0
+    data_count_val: int | None = None
+    data_seg_count: int | None = None
+
     pos = 8
     end = raw_bytes
     seen_sections: set[int] = set()
+    last_order_idx = -1
     try:
         while pos < end:
             sec_id = raw[pos]
@@ -3981,15 +4836,43 @@ def run_check_wasm(
             sec_end = pos + sec_size
             if sec_end > end:
                 raise ValueError(f"truncated wasm section {sec_id}: claims {sec_size} bytes, {end - pos} available")
-            if sec_id in (2, 7, 10):
-                if sec_id in seen_sections:
-                    raise ValueError(f"duplicate Wasm section id {sec_id}")
-                seen_sections.add(sec_id)
-            if sec_id == 2:
-                count, p = _read_uleb128(raw, pos, sec_end)
+
+            if sec_id == 0:
+                cname, _p = _read_wasm_name_strict(raw, pos, sec_end)
+                custom_sections.append({"name": cname, "bytes": sec_size})
+                pos = sec_end
+                continue
+
+            order_idx = _WASM_SECTION_ORDER.get(sec_id)
+            if order_idx is None:
+                raise ValueError(f"unknown wasm section id {sec_id}")
+            if sec_id in seen_sections:
+                raise ValueError(f"duplicate Wasm section id {sec_id}")
+            if order_idx <= last_order_idx:
+                raise ValueError(f"out-of-order Wasm section id {sec_id}")
+            seen_sections.add(sec_id)
+            last_order_idx = order_idx
+
+            p = pos
+            if sec_id == 1:  # type
+                num_types, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(num_types):
+                    if p >= sec_end or raw[p] != 0x60:
+                        raise ValueError("invalid wasm functype tag (expected 0x60)")
+                    p += 1
+                    n_params, p = _read_uleb128(raw, p, sec_end)
+                    for _ in range(n_params):
+                        p = _skip_wasm_valtype(raw, p, sec_end)
+                    n_results, p = _read_uleb128(raw, p, sec_end)
+                    for _ in range(n_results):
+                        p = _skip_wasm_valtype(raw, p, sec_end)
+                if p != sec_end:
+                    raise ValueError("malformed wasm type section trailing bytes")
+            elif sec_id == 2:  # import
+                count, p = _read_uleb128(raw, p, sec_end)
                 for _ in range(count):
-                    mod, p = _read_wasm_name(raw, p, sec_end)
-                    field, p = _read_wasm_name(raw, p, sec_end)
+                    mod, p = _read_wasm_name_strict(raw, p, sec_end)
+                    field, p = _read_wasm_name_strict(raw, p, sec_end)
                     if p >= sec_end:
                         raise ValueError("truncated wasm import kind")
                     kind_b = raw[p]
@@ -3998,29 +4881,101 @@ def run_check_wasm(
                     if kind_name is None:
                         raise ValueError(f"unknown wasm import kind: {kind_b}")
                     if kind_b == 0:
-                        _typeidx, p = _read_uleb128(raw, p, sec_end)
+                        typeidx, p = _read_uleb128(raw, p, sec_end)
+                        if typeidx >= num_types:
+                            raise ValueError(f"wasm func import typeidx {typeidx} out of range (types={num_types})")
+                        imported_funcs += 1
                     elif kind_b == 1:
                         p = _skip_wasm_valtype(raw, p, sec_end)
-                        p = _skip_wasm_limits(raw, p, sec_end)
+                        _fl, _mn, _mx, p = _parse_wasm_limits(raw, p, sec_end, is_memory=False)
+                        imported_tables += 1
                     elif kind_b == 2:
-                        p = _skip_wasm_limits(raw, p, sec_end)
+                        flags, min_p, max_p, p = _parse_wasm_limits(raw, p, sec_end, is_memory=True)
+                        if memory_summary is None:
+                            memory_summary = {
+                                "imported": True,
+                                "min_pages": min_p,
+                                "max_pages": max_p,
+                                "shared": bool(flags & 0x02),
+                                "memory64": bool(flags & 0x04),
+                            }
+                        imported_mems += 1
                     elif kind_b == 3:
                         p = _skip_wasm_valtype(raw, p, sec_end)
-                        if p >= sec_end:
-                            raise ValueError("truncated wasm global mutability")
+                        if p >= sec_end or raw[p] not in (0x00, 0x01):
+                            raise ValueError("invalid wasm imported global mutability")
                         p += 1
+                        imported_globals += 1
                     elif kind_b == 4:
-                        if p >= sec_end:
-                            raise ValueError("truncated wasm tag attribute")
+                        if p >= sec_end or raw[p] != 0x00:
+                            raise ValueError("invalid wasm tag attribute")
                         p += 1
-                        _typeidx, p = _read_uleb128(raw, p, sec_end)
+                        typeidx, p = _read_uleb128(raw, p, sec_end)
+                        if typeidx >= num_types:
+                            raise ValueError(f"wasm tag import typeidx {typeidx} out of range (types={num_types})")
+                        imported_tags += 1
                     imports.append({"module": mod, "name": field, "kind": kind_name})
                 if p != sec_end:
                     raise ValueError("malformed wasm import section trailing bytes")
-            elif sec_id == 7:
-                count, p = _read_uleb128(raw, pos, sec_end)
+            elif sec_id == 3:  # function
+                defined_funcs, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(defined_funcs):
+                    typeidx, p = _read_uleb128(raw, p, sec_end)
+                    if typeidx >= num_types:
+                        raise ValueError(f"wasm function typeidx {typeidx} out of range (types={num_types})")
+                if p != sec_end:
+                    raise ValueError("malformed wasm function section trailing bytes")
+            elif sec_id == 4:  # table
+                defined_tables, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(defined_tables):
+                    p = _skip_wasm_valtype(raw, p, sec_end)
+                    _fl, _mn, _mx, p = _parse_wasm_limits(raw, p, sec_end, is_memory=False)
+                if p != sec_end:
+                    raise ValueError("malformed wasm table section trailing bytes")
+            elif sec_id == 5:  # memory
+                defined_mems, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(defined_mems):
+                    flags, min_p, max_p, p = _parse_wasm_limits(raw, p, sec_end, is_memory=True)
+                    if memory_summary is None:
+                        memory_summary = {
+                            "imported": False,
+                            "min_pages": min_p,
+                            "max_pages": max_p,
+                            "shared": bool(flags & 0x02),
+                            "memory64": bool(flags & 0x04),
+                        }
+                if p != sec_end:
+                    raise ValueError("malformed wasm memory section trailing bytes")
+            elif sec_id == 13:  # tag (exception handling)
+                defined_tags, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(defined_tags):
+                    if p >= sec_end or raw[p] != 0x00:
+                        raise ValueError("invalid wasm tag attribute")
+                    p += 1
+                    typeidx, p = _read_uleb128(raw, p, sec_end)
+                    if typeidx >= num_types:
+                        raise ValueError(f"wasm tag typeidx {typeidx} out of range (types={num_types})")
+                if p != sec_end:
+                    raise ValueError("malformed wasm tag section trailing bytes")
+            elif sec_id == 6:  # global
+                defined_globals, p = _read_uleb128(raw, p, sec_end)
+                for _ in range(defined_globals):
+                    p = _skip_wasm_valtype(raw, p, sec_end)
+                    if p >= sec_end or raw[p] not in (0x00, 0x01):
+                        raise ValueError("invalid wasm global mutability")
+                    p += 1
+                    p = _skip_wasm_init_expr(raw, p, sec_end)
+                if p != sec_end:
+                    raise ValueError("malformed wasm global section trailing bytes")
+            elif sec_id == 7:  # export
+                count, p = _read_uleb128(raw, p, sec_end)
+                total_funcs = imported_funcs + defined_funcs
+                total_tables = imported_tables + defined_tables
+                total_mems = imported_mems + defined_mems
+                total_globals = imported_globals + defined_globals
+                total_tags = imported_tags + defined_tags
                 for _ in range(count):
-                    ename, p = _read_wasm_name(raw, p, sec_end)
+                    ename, p = _read_wasm_name_strict(raw, p, sec_end)
                     if p >= sec_end:
                         raise ValueError("truncated wasm export kind")
                     kind_b = raw[p]
@@ -4029,14 +4984,136 @@ def run_check_wasm(
                     if kind_name is None:
                         raise ValueError(f"unknown wasm export kind: {kind_b}")
                     idx, p = _read_uleb128(raw, p, sec_end)
+                    bounds = {0: total_funcs, 1: total_tables, 2: total_mems, 3: total_globals, 4: total_tags}[kind_b]
+                    if idx >= bounds:
+                        raise ValueError(f"wasm export {ename!r} {kind_name} idx {idx} out of range (count={bounds})")
                     exports.append({"name": ename, "kind": kind_name, "index": idx})
                 if p != sec_end:
                     raise ValueError("malformed wasm export section trailing bytes")
-            elif sec_id == 10:
+            elif sec_id == 8:  # start
+                start_func, p = _read_uleb128(raw, p, sec_end)
+                total_funcs = imported_funcs + defined_funcs
+                if start_func >= total_funcs:
+                    raise ValueError(f"wasm start funcidx {start_func} out of range (funcs={total_funcs})")
+                if p != sec_end:
+                    raise ValueError("malformed wasm start section trailing bytes")
+            elif sec_id == 9:  # element
+                seg_count, p = _read_uleb128(raw, p, sec_end)
+                total_funcs = imported_funcs + defined_funcs
+                total_tables = imported_tables + defined_tables
+                for _ in range(seg_count):
+                    seg_kind, p = _read_uleb128(raw, p, sec_end)
+                    if seg_kind == 0:
+                        if total_tables < 1:
+                            raise ValueError("wasm active element segment references missing table 0")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                        fc, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(fc):
+                            fidx, p = _read_uleb128(raw, p, sec_end)
+                            if fidx >= total_funcs:
+                                raise ValueError(f"wasm element funcidx {fidx} out of range (funcs={total_funcs})")
+                    elif seg_kind in (1, 3):
+                        if p >= sec_end or raw[p] != 0x00:
+                            raise ValueError("invalid wasm elemkind")
+                        p += 1
+                        fc, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(fc):
+                            fidx, p = _read_uleb128(raw, p, sec_end)
+                            if fidx >= total_funcs:
+                                raise ValueError(f"wasm element funcidx {fidx} out of range (funcs={total_funcs})")
+                    elif seg_kind == 2:
+                        tidx, p = _read_uleb128(raw, p, sec_end)
+                        if tidx >= total_tables:
+                            raise ValueError(f"wasm element tableidx {tidx} out of range (tables={total_tables})")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                        if p >= sec_end or raw[p] != 0x00:
+                            raise ValueError("invalid wasm elemkind")
+                        p += 1
+                        fc, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(fc):
+                            fidx, p = _read_uleb128(raw, p, sec_end)
+                            if fidx >= total_funcs:
+                                raise ValueError(f"wasm element funcidx {fidx} out of range (funcs={total_funcs})")
+                    elif seg_kind == 4:
+                        if total_tables < 1:
+                            raise ValueError("wasm active element segment references missing table 0")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                        ec, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(ec):
+                            p = _skip_wasm_init_expr(raw, p, sec_end)
+                    elif seg_kind in (5, 7):
+                        p = _skip_wasm_valtype(raw, p, sec_end)
+                        ec, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(ec):
+                            p = _skip_wasm_init_expr(raw, p, sec_end)
+                    elif seg_kind == 6:
+                        tidx, p = _read_uleb128(raw, p, sec_end)
+                        if tidx >= total_tables:
+                            raise ValueError(f"wasm element tableidx {tidx} out of range (tables={total_tables})")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                        p = _skip_wasm_valtype(raw, p, sec_end)
+                        ec, p = _read_uleb128(raw, p, sec_end)
+                        for _ in range(ec):
+                            p = _skip_wasm_init_expr(raw, p, sec_end)
+                    else:
+                        raise ValueError(f"unknown wasm element segment kind: {seg_kind}")
+                if p != sec_end:
+                    raise ValueError("malformed wasm element section trailing bytes")
+            elif sec_id == 12:  # data_count
+                data_count_val, p = _read_uleb128(raw, p, sec_end)
+                if p != sec_end:
+                    raise ValueError("malformed wasm data_count section trailing bytes")
+            elif sec_id == 10:  # code
                 code_section_bytes = sec_size
-                if sec_size > 0:
-                    code_function_count, _ = _read_uleb128(raw, pos, sec_end)
+                code_function_count, p = _read_uleb128(raw, p, sec_end)
+                if code_function_count != defined_funcs:
+                    raise ValueError(
+                        f"wasm code body count ({code_function_count}) != function section count ({defined_funcs})"
+                    )
+                for b_idx in range(code_function_count):
+                    body_size, p = _read_uleb128(raw, p, sec_end)
+                    body_end = p + body_size
+                    if body_end > sec_end:
+                        raise ValueError(f"truncated wasm code body {b_idx}")
+                    local_decl_count, bp = _read_uleb128(raw, p, body_end)
+                    for _ in range(local_decl_count):
+                        _rep, bp = _read_uleb128(raw, bp, body_end)
+                        bp = _skip_wasm_valtype(raw, bp, body_end)
+                    if bp >= body_end or raw[body_end - 1] != 0x0B:
+                        raise ValueError(f"wasm code body {b_idx} missing terminating 0x0b end opcode")
+                    p = body_end
+                if p != sec_end:
+                    raise ValueError("malformed wasm code section trailing bytes")
+            elif sec_id == 11:  # data
+                data_seg_count, p = _read_uleb128(raw, p, sec_end)
+                total_mems = imported_mems + defined_mems
+                for _ in range(data_seg_count):
+                    mode, p = _read_uleb128(raw, p, sec_end)
+                    if mode == 0:
+                        if total_mems < 1:
+                            raise ValueError("wasm active data segment references missing memory 0")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                    elif mode == 1:
+                        pass
+                    elif mode == 2:
+                        memidx, p = _read_uleb128(raw, p, sec_end)
+                        if memidx >= total_mems:
+                            raise ValueError(f"wasm data memidx {memidx} out of range (mems={total_mems})")
+                        p = _skip_wasm_init_expr(raw, p, sec_end)
+                    else:
+                        raise ValueError(f"unknown wasm data segment mode: {mode}")
+                    init_len, p = _read_uleb128(raw, p, sec_end)
+                    if p + init_len > sec_end:
+                        raise ValueError("truncated wasm data segment bytes")
+                    p += init_len
+                if p != sec_end:
+                    raise ValueError("malformed wasm data section trailing bytes")
             pos = sec_end
+
+        if data_count_val is not None and (data_seg_count or 0) != data_count_val:
+            raise ValueError(
+                f"wasm data_count ({data_count_val}) != data segment count ({data_seg_count or 0})"
+            )
     except ValueError as exc:
         parse_error = str(exc)
 
@@ -4045,21 +5122,28 @@ def run_check_wasm(
     reasons: list[str] = []
     if parse_error:
         reasons.append(parse_error)
-    if code_section_bytes <= 0:
-        reasons.append("missing or empty code section")
-    elif code_function_count <= 0:
-        reasons.append("empty Wasm code section (0 functions)")
+    code_ok = (defined_funcs == 0) or (code_section_bytes > 0 and code_function_count == defined_funcs)
+    if defined_funcs > 0:
+        if code_section_bytes <= 0:
+            reasons.append("missing or empty code section")
+        elif code_function_count <= 0:
+            reasons.append("empty Wasm code section (0 functions)")
     if zero_imports and imports:
         reasons.append(f"expected zero imports, found {len(imports)}")
     if missing_exports:
         reasons.append(f"missing required export(s): {', '.join(missing_exports)}")
+    if max_bytes is not None and raw_bytes > max_bytes:
+        reasons.append(f"raw size {raw_bytes} exceeds --max-bytes {max_bytes}")
+    if max_gzip_bytes is not None and gzip_bytes > max_gzip_bytes:
+        reasons.append(f"gzip size {gzip_bytes} exceeds --max-gzip-bytes {max_gzip_bytes}")
 
     ok = (
         parse_error is None
-        and code_section_bytes > 0
-        and code_function_count > 0
+        and code_ok
         and not missing_exports
         and (not zero_imports or not imports)
+        and (max_bytes is None or raw_bytes <= max_bytes)
+        and (max_gzip_bytes is None or gzip_bytes <= max_gzip_bytes)
     )
     base.update(
         {
@@ -4070,6 +5154,9 @@ def run_check_wasm(
             "imports": imports,
             "export_count": len(exports),
             "exports": exports,
+            "custom_sections": custom_sections,
+            "memory": memory_summary,
+            "start_func": start_func,
             "missing_exports": missing_exports,
             "error": "; ".join(reasons) if reasons else None,
         }
@@ -4077,7 +5164,7 @@ def run_check_wasm(
     return base, (0 if ok else 1)
 
 
-def _gate_hints(blood_bin: Path, cwd: Path, diags: list[str]) -> list[dict[str, str]]:
+def _gate_hints(blood_bin: Path, cwd: Path, diags: list[str], *, no_cache: bool = False) -> list[dict[str, str]]:
     if not diags:
         return []
     rc, ver_out = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=2.0)
@@ -4088,11 +5175,11 @@ def _gate_hints(blood_bin: Path, cwd: Path, diags: list[str]) -> list[dict[str, 
         if m:
             version = m.group(1)
     bundle = resolve_share_bundle(blood_bin, version, cwd=cwd)
-    cache = _load_probe_cache(blood_bin, raw_ver, share_dir=bundle.get("share_dir")) if raw_ver else {}
-    snap_before = _cache_snapshot(cache)
-    hints = explain_from_text(bundle, diags, limit=5, blood_bin=blood_bin, cwd=cwd, cache=cache)
-    if raw_ver and _cache_snapshot(cache) != snap_before:
-        _save_probe_cache(blood_bin, raw_ver, cache, share_dir=bundle.get("share_dir"))
+    cache = _load_probe_cache(blood_bin, raw_ver, no_cache=no_cache, share_dir=bundle.get("share_dir")) if raw_ver else {}
+    dirty_box = [False]
+    hints = explain_from_text(bundle, diags, limit=5, blood_bin=blood_bin, cwd=cwd, cache=cache, dirty_out=dirty_box)
+    if raw_ver and dirty_box[0]:
+        _save_probe_cache(blood_bin, raw_ver, cache, no_cache=no_cache, share_dir=bundle.get("share_dir"))
     return hints
 
 
@@ -4103,6 +5190,13 @@ def run_gate(
     all_reaching: bool = False,
     dead: bool = False,
     timeout: float = 180.0,
+    *,
+    all_errors: bool = False,
+    frozen: bool = False,
+    read_only_store: bool = False,
+    release: bool = False,
+    keep_going: bool = False,
+    no_cache: bool = False,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -4111,6 +5205,7 @@ def run_gate(
                 "ok": False,
                 "cwd": str(cwd),
                 "stage_failed": "setup",
+                "stages_failed": ["setup"],
                 "steps": {},
                 "diags": ["blood CLI not found on PATH or standard install locations"],
                 "hints": [],
@@ -4119,11 +5214,19 @@ def run_gate(
             1,
         )
 
+    global_flags: list[str] = []
+    if all_errors:
+        global_flags.append("--all-errors")
+    if frozen:
+        global_flags.append("--frozen")
+    if read_only_store:
+        global_flags.append("--read-only-store")
+
     steps: dict = {}
 
     # 1. check
     t0 = time.monotonic()
-    crc, c_out, c_err = run_capture([str(blood_bin), "--json", "check"], cwd=cwd, timeout=timeout)
+    crc, c_out, c_err = run_capture([str(blood_bin), "--json", *global_flags, "check"], cwd=cwd, timeout=timeout)
     c_ms = int((time.monotonic() - t0) * 1000)
     if crc == 124:
         c_diags = [f"blood check timed out after {timeout}s"]
@@ -4133,6 +5236,7 @@ def run_gate(
                 "ok": False,
                 "cwd": str(cwd),
                 "stage_failed": "check",
+                "stages_failed": ["check"],
                 "steps": steps,
                 "diags": c_diags,
                 "hints": [],
@@ -4147,6 +5251,7 @@ def run_gate(
         and c_info["json_ok"]
         and c_info["schema_error"] is None
         and c_info["ok_field"] is not False
+        and c_info["errors"] == 0
     )
     if not c_ok:
         if c_info["schema_error"]:
@@ -4160,19 +5265,42 @@ def run_gate(
                 "ok": False,
                 "cwd": str(cwd),
                 "stage_failed": "check",
+                "stages_failed": ["check"],
                 "steps": steps,
                 "diags": c_diags,
-                "hints": _gate_hints(blood_bin, cwd, c_diags),
+                "hints": _gate_hints(blood_bin, cwd, c_diags, no_cache=no_cache),
                 "next_cmd": "blood check",
             },
             1,
         )
 
+    all_diags: list[str] = []
+    t_diags_saved: list[str] = []
+    stages_failed: list[str] = []
+    stage_failed: str | None = None
+    first_exit_code = 1
+    first_next_cmd: str | None = None
+
+    def _collect_stage_hints(*diag_lists: list[str]) -> list[dict[str, str]]:
+        merged: list[dict[str, str]] = []
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        for stage_diags in diag_lists:
+            if not stage_diags:
+                continue
+            for h in _gate_hints(blood_bin, cwd, stage_diags, no_cache=no_cache):
+                sig = tuple(sorted((str(k), str(v)) for k, v in h.items()))
+                if sig not in seen:
+                    seen.add(sig)
+                    merged.append(h)
+        return merged
+
     # 2. test (unless --skip-tests)
     if skip_tests:
         steps["test"] = {"ok": True, "skipped": True, "rc": None, "elapsed_ms": 0, "summary": None}
     else:
-        test_cmd = [str(blood_bin), "--format=compact", "test"]
+        test_cmd = [str(blood_bin), "--format=compact", *global_flags, "test"]
+        if release:
+            test_cmd.append("--release")
         for k in k_filters or []:
             test_cmd.append(f"-k={k}")
         if all_reaching:
@@ -4190,65 +5318,81 @@ def run_gate(
                 "zero_matching": False,
                 "timed_out": True,
             }
-            return (
-                {
-                    "ok": False,
-                    "cwd": str(cwd),
-                    "stage_failed": "test",
-                    "steps": steps,
-                    "diags": [f"blood test timed out after {timeout}s"],
-                    "hints": [],
-                    "next_cmd": "blood test",
-                },
-                1,
-            )
-        combined = "\n".join(part for part in (t_out.strip(), t_err.strip()) if part)
-        summary: dict | None = None
-        sm = TEST_SUMMARY_RE.search(combined)
-        if sm:
-            keys = ("listed", "picked", "executed", "passed", "failed", "skipped", "refused")
-            summary = {k: int(sm.group(idx)) for idx, k in enumerate(keys, start=1)}
-        zero_matching = trc == 2 and "no matching tests" in combined.lower()
-        t_ok = trc == 0
-        steps["test"] = {
-            "ok": t_ok,
-            "skipped": False,
-            "rc": trc,
-            "elapsed_ms": t_ms,
-            "summary": summary,
-            "zero_matching": zero_matching,
-        }
-        if not t_ok:
-            t_diags = [line.strip() for line in combined.splitlines() if line.strip()]
-            if zero_matching:
-                t_diags = ["blood test exited 2: zero matching tests", *t_diags]
-            elif not t_diags:
-                t_diags = [f"blood test exited {trc}"]
-            rerun_m = TEST_RERUN_RE.search(combined)
-            if rerun_m:
-                next_cmd = rerun_m.group(1).strip()
-            elif zero_matching:
-                next_cmd = "blood test --list"
-            elif summary and summary["failed"] > 0:
-                next_cmd = "blood test --failed"
-            else:
-                next_cmd = "blood test"
-            exit_code = 2 if trc == 2 else 1
-            return (
-                {
-                    "ok": False,
-                    "cwd": str(cwd),
-                    "stage_failed": "test",
-                    "steps": steps,
-                    "diags": t_diags,
-                    "hints": _gate_hints(blood_bin, cwd, t_diags),
-                    "next_cmd": next_cmd,
-                },
-                exit_code,
-            )
+            stages_failed.append("test")
+            stage_failed = "test"
+            first_exit_code = 1
+            first_next_cmd = "blood test"
+            all_diags.append(f"blood test timed out after {timeout}s")
+            if not keep_going:
+                return (
+                    {
+                        "ok": False,
+                        "cwd": str(cwd),
+                        "stage_failed": "test",
+                        "stages_failed": list(stages_failed),
+                        "steps": steps,
+                        "diags": all_diags,
+                        "hints": [],
+                        "next_cmd": "blood test",
+                    },
+                    1,
+                )
+        else:
+            combined = "\n".join(part for part in (t_out.strip(), t_err.strip()) if part)
+            summary: dict | None = None
+            sm = TEST_SUMMARY_RE.search(combined)
+            if sm:
+                keys = ("listed", "picked", "executed", "passed", "failed", "skipped", "refused")
+                summary = {k: int(sm.group(idx)) for idx, k in enumerate(keys, start=1)}
+            zero_matching = trc == 2 and "no matching tests" in combined.lower()
+            t_ok = trc == 0
+            steps["test"] = {
+                "ok": t_ok,
+                "skipped": False,
+                "rc": trc,
+                "elapsed_ms": t_ms,
+                "summary": summary,
+                "zero_matching": zero_matching,
+            }
+            if not t_ok:
+                t_diags = [line.strip() for line in combined.splitlines() if line.strip()]
+                if zero_matching:
+                    t_diags = ["blood test exited 2: zero matching tests", *t_diags]
+                elif not t_diags:
+                    t_diags = [f"blood test exited {trc}"]
+                rerun_m = TEST_RERUN_RE.search(combined)
+                if rerun_m:
+                    next_cmd = rerun_m.group(1).strip()
+                elif zero_matching:
+                    next_cmd = "blood test --list"
+                elif summary and summary["failed"] > 0:
+                    next_cmd = "blood test --failed"
+                else:
+                    next_cmd = "blood test"
+                exit_code = 2 if trc == 2 else 1
+                stages_failed.append("test")
+                if not keep_going:
+                    return (
+                        {
+                            "ok": False,
+                            "cwd": str(cwd),
+                            "stage_failed": "test",
+                            "stages_failed": list(stages_failed),
+                            "steps": steps,
+                            "diags": t_diags,
+                            "hints": _gate_hints(blood_bin, cwd, t_diags, no_cache=no_cache),
+                            "next_cmd": next_cmd,
+                        },
+                        exit_code,
+                    )
+                stage_failed = "test"
+                first_exit_code = exit_code
+                first_next_cmd = next_cmd
+                t_diags_saved = t_diags
+                all_diags.extend(t_diags)
 
     # 3. lint (+ optional --dead)
-    lint_cmd = [str(blood_bin), "--json", "lint"]
+    lint_cmd = [str(blood_bin), "--json", *global_flags, "lint"]
     if dead:
         lint_cmd.append("--dead")
     t2 = time.monotonic()
@@ -4265,19 +5409,32 @@ def run_gate(
             "dead_count": 0,
             "timed_out": True,
         }
+        stages_failed.append("lint")
+        all_diags.append(f"blood lint timed out after {timeout}s")
+        if stage_failed is None or first_exit_code == 2:
+            stage_failed = "lint"
+            first_exit_code = 1
+            first_next_cmd = "blood lint"
         return (
             {
                 "ok": False,
                 "cwd": str(cwd),
-                "stage_failed": "lint",
+                "stage_failed": stage_failed,
+                "stages_failed": list(stages_failed),
                 "steps": steps,
-                "diags": [f"blood lint timed out after {timeout}s"],
-                "hints": [],
-                "next_cmd": "blood lint",
+                "diags": all_diags,
+                "hints": _collect_stage_hints(t_diags_saved),
+                "next_cmd": first_next_cmd or "blood lint",
             },
-            1,
+            first_exit_code,
         )
-    l_info = parse_lint_diagnostics(l_out, l_err, ("findings", "diagnostics", "errors"), label="blood lint")
+    l_info = parse_lint_diagnostics(
+        l_out,
+        l_err,
+        ("findings", "diagnostics", "errors"),
+        label="blood lint",
+        require_dead_dict=dead,
+    )
     l_diags = list(l_info["diags"])
     errors = l_info["errors"]
     warnings = l_info["warnings"]
@@ -4307,23 +5464,45 @@ def run_gate(
         "dead_count": dead_count,
     }
     if not l_ok:
+        stages_failed.append("lint")
         if dead and dead_count > 0 and errors == 0 and warnings == 0:
-            next_cmd = "blood lint --dead"
+            lint_next_cmd = "blood lint --dead"
         elif warnings > 0:
-            next_cmd = "blood lint --fix --dry-run"
+            lint_next_cmd = "blood lint --fix --dry-run"
         else:
-            next_cmd = "blood lint"
+            lint_next_cmd = "blood lint"
+        if stage_failed is None or first_exit_code == 2:
+            stage_failed = "lint"
+            first_exit_code = 1
+            first_next_cmd = lint_next_cmd
+        all_diags.extend(l_diags)
         return (
             {
                 "ok": False,
                 "cwd": str(cwd),
-                "stage_failed": "lint",
+                "stage_failed": stage_failed,
+                "stages_failed": list(stages_failed),
                 "steps": steps,
-                "diags": l_diags,
-                "hints": _gate_hints(blood_bin, cwd, l_diags),
-                "next_cmd": next_cmd,
+                "diags": all_diags,
+                "hints": _collect_stage_hints(t_diags_saved, l_diags),
+                "next_cmd": first_next_cmd,
             },
-            1,
+            first_exit_code,
+        )
+
+    if stage_failed is not None:
+        return (
+            {
+                "ok": False,
+                "cwd": str(cwd),
+                "stage_failed": stage_failed,
+                "stages_failed": list(stages_failed),
+                "steps": steps,
+                "diags": all_diags,
+                "hints": _collect_stage_hints(t_diags_saved),
+                "next_cmd": first_next_cmd,
+            },
+            first_exit_code,
         )
 
     return (
@@ -4331,6 +5510,7 @@ def run_gate(
             "ok": True,
             "cwd": str(cwd),
             "stage_failed": None,
+            "stages_failed": [],
             "steps": steps,
             "diags": [],
             "hints": [],
@@ -4428,12 +5608,106 @@ def _collect_untracked_section(cwd: Path, *, timeout: float | None = 180.0) -> t
     return "\n".join(parts), len(rels)
 
 
+def _compact_check_json_for_review(raw_stdout: str, *, full_work: bool = False) -> str:
+    """Compact Blood's verbose `work:{...}` counter bag in review packs while keeping diagnostics & RSS."""
+    if full_work or not raw_stdout.strip():
+        return raw_stdout
+    try:
+        parsed = json.loads(raw_stdout)
+    except json.JSONDecodeError:
+        return raw_stdout
+    if not isinstance(parsed, dict):
+        return raw_stdout
+    work = parsed.get("work")
+    if isinstance(work, dict) and len(work) > 6:
+        keep_keys = (
+            "decoded_units",
+            "verified_units",
+            "projected_units",
+            "blobs_read",
+            "k2_pages_read",
+            "k2_bytes_read",
+        )
+        compact_work: dict = {k: work[k] for k in keep_keys if k in work}
+        compact_work["_compacted_keys"] = len(work)
+        compact_work["_note"] = "pass --full-work for all work counters"
+        parsed = dict(parsed)
+        parsed["work"] = compact_work
+        return json.dumps(parsed, separators=(",", ":"))
+    return raw_stdout
+
+
+def _utf8_prefix(raw: bytes, limit_bytes: int) -> bytes:
+    if limit_bytes <= 0:
+        return b""
+    cut = raw[:limit_bytes]
+    idx = len(cut) - 1
+    floor = max(0, len(cut) - 4)
+    while idx >= floor and (cut[idx] & 0xC0) == 0x80:
+        idx -= 1
+    if idx >= floor and idx >= 0:
+        lead = cut[idx]
+        if 0xC2 <= lead <= 0xDF:
+            expected = 2
+        elif 0xE0 <= lead <= 0xEF:
+            expected = 3
+        elif 0xF0 <= lead <= 0xF4:
+            expected = 4
+        else:
+            expected = 0
+        if expected and (len(cut) - idx) < expected:
+            cut = cut[:idx]
+    return cut
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool, int]:
+    raw = text.encode("utf-8")
+    orig_len = len(raw)
+    if max_bytes <= 0:
+        return "", (orig_len > 0), orig_len
+    if orig_len <= max_bytes:
+        return text, False, orig_len
+    marker = f"\n... (review pack truncated at {max_bytes} bytes of {orig_len} bytes; pass --max-pack-bytes to raise)\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if marker_bytes >= max_bytes:
+        short_marker = b"\n... (truncated)\n"
+        if len(short_marker) <= max_bytes:
+            budget = max_bytes - len(short_marker)
+            cut = _utf8_prefix(raw, budget)
+            return cut.decode("utf-8", errors="replace") + short_marker.decode("ascii"), True, orig_len
+        return _utf8_prefix(raw, max_bytes).decode("utf-8", errors="replace"), True, orig_len
+    budget = max_bytes - marker_bytes
+    cut = _utf8_prefix(raw, budget)
+    nl = cut.rfind(b"\n")
+    if nl > budget // 2:
+        cut = cut[:nl]
+    return cut.decode("utf-8", errors="replace") + marker, True, orig_len
+
+
+def _resolve_workspace_scope(cwd: Path) -> Path:
+    """When run from a subpackage inside a `workspace.blood`, scope git status/diff to the workspace root."""
+    m_root, m_path = find_nearest_manifest(cwd)
+    if m_path is not None and m_root is not None:
+        if m_path.name == "workspace.blood":
+            return m_root
+        ws_hit = find_enclosing_workspace(m_root)
+        if ws_hit is not None:
+            return ws_hit[0]
+    ws_hit = find_enclosing_workspace(cwd)
+    if ws_hit is not None:
+        return ws_hit[0]
+    return cwd
+
+
 def run_review_pack(
     cwd: Path,
     out_path: Path | None = None,
     skip_tests: bool = False,
     base_ref: str | None = None,
     timeout: float = 180.0,
+    *,
+    max_pack_bytes: int = _DEFAULT_MAX_PACK_BYTES,
+    full_work: bool = False,
 ) -> tuple[dict, int]:
     blood_bin = locate_blood()
     if blood_bin is None:
@@ -4442,70 +5716,131 @@ def run_review_pack(
     _, ver_out, _ = run_capture([str(blood_bin), "--version"], cwd=cwd, timeout=5.0)
     ver_line = ver_out.splitlines()[0].strip() if ver_out.strip() else "unknown"
 
+    git_scope_dir = _resolve_workspace_scope(cwd)
     git_env = _git_env()
     git_bin = _locate_git()
-    gs_rc, gs_out, gs_err = run_capture([git_bin, "status", "-s", "--", "."], cwd=cwd, timeout=timeout, env=git_env)
+    gs_rc, gs_out, gs_err = run_capture(
+        [git_bin, "status", "-s", "--", "."], cwd=git_scope_dir, timeout=timeout, env=git_env
+    )
     git_in_repo = gs_rc == 0
     untracked_section = ""
     untracked_count = 0
     diff_label = "git diff (untruncated source)"
     if git_in_repo:
         if base_ref:
-            if base_ref.startswith("-"):
-                return {"ok": False, "error": f"invalid --base ref {base_ref!r}: must not start with '-'"}, 1
-            ref_rc, ref_sha_out, ref_err = run_capture(
-                [git_bin, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
-                cwd=cwd,
-                timeout=min(5.0, timeout),
-                env=git_env,
-            )
-            if ref_rc != 0 or not ref_sha_out.strip():
-                return {
-                    "ok": False,
-                    "error": f"invalid --base commit ref {base_ref!r}: {ref_err.strip() or f'rc={ref_rc}'}",
-                }, 1
-            resolved_base = ref_sha_out.strip()
-            mb_rc, mb_out, _ = run_capture(
-                [git_bin, "merge-base", resolved_base, "HEAD"], cwd=cwd, timeout=min(5.0, timeout), env=git_env
-            )
-            if mb_rc == 0 and mb_out.strip():
-                diff_target = mb_out.strip()
-                diff_label = f"git diff merge-base({base_ref}, HEAD)..working-tree (untruncated source)"
+            if "..." in base_ref or ".." in base_ref:
+                sep = "..." if "..." in base_ref else ".."
+                parts = base_ref.split(sep)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    return {"ok": False, "error": f"invalid --base range {base_ref!r}: expected A{sep}B"}, 1
+                ref_a, ref_b = parts
+                if ref_a.startswith("-") or ref_b.startswith("-"):
+                    return {"ok": False, "error": f"invalid --base range {base_ref!r}: refs must not start with '-'"}, 1
+                shas: list[str] = []
+                for ref_part in (ref_a, ref_b):
+                    r_rc, r_sha, r_err = run_capture(
+                        [git_bin, "rev-parse", "--verify", "--end-of-options", f"{ref_part}^{{commit}}"],
+                        cwd=git_scope_dir,
+                        timeout=min(5.0, timeout),
+                        env=git_env,
+                    )
+                    if r_rc != 0 or not r_sha.strip():
+                        return {
+                            "ok": False,
+                            "error": f"invalid --base commit ref {ref_part!r}: {r_err.strip() or f'rc={r_rc}'}",
+                        }, 1
+                    shas.append(r_sha.strip())
+                sha_a, sha_b = shas
+                if sep == "...":
+                    mb_rc, mb_out, mb_err = run_capture(
+                        [git_bin, "merge-base", sha_a, sha_b],
+                        cwd=git_scope_dir,
+                        timeout=min(5.0, timeout),
+                        env=git_env,
+                    )
+                    if mb_rc != 0 or not mb_out.strip():
+                        return {
+                            "ok": False,
+                            "error": f"no merge base found for --base range {base_ref!r}: {mb_err.strip() or f'rc={mb_rc}'}",
+                        }, 1
+                    left_sha = mb_out.strip()
+                    diff_label = f"git diff merge-base({ref_a}, {ref_b})..{ref_b} (untruncated source)"
+                else:
+                    left_sha = sha_a
+                    diff_label = f"git diff {ref_a}..{ref_b} (untruncated source)"
+                gd_rc, gd_out, gd_err = run_capture(
+                    [git_bin, "diff", "--end-of-options", left_sha, sha_b, "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                    cwd=git_scope_dir,
+                    timeout=timeout,
+                    env=git_env,
+                )
+                if gd_rc != 0:
+                    return {
+                        "ok": False,
+                        "error": f"git diff against --base {base_ref!r} failed (rc={gd_rc}): {gd_err.strip()}",
+                    }, 1
             else:
-                diff_target = resolved_base
-                diff_label = f"git diff {base_ref}..working-tree (untruncated source)"
-            gd_rc, gd_out, gd_err = run_capture(
-                [git_bin, "diff", "--end-of-options", diff_target, "--", ".", *DIFF_EXCLUDE_PATHSPECS],
-                cwd=cwd,
-                timeout=timeout,
-                env=git_env,
-            )
-            if gd_rc != 0:
-                return {
-                    "ok": False,
-                    "error": f"git diff against --base {base_ref!r} failed (rc={gd_rc}): {gd_err.strip()}",
-                }, 1
+                if base_ref.startswith("-"):
+                    return {"ok": False, "error": f"invalid --base ref {base_ref!r}: must not start with '-'"}, 1
+                ref_rc, ref_sha_out, ref_err = run_capture(
+                    [git_bin, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+                    cwd=git_scope_dir,
+                    timeout=min(5.0, timeout),
+                    env=git_env,
+                )
+                if ref_rc != 0 or not ref_sha_out.strip():
+                    return {
+                        "ok": False,
+                        "error": f"invalid --base commit ref {base_ref!r}: {ref_err.strip() or f'rc={ref_rc}'}",
+                    }, 1
+                resolved_base = ref_sha_out.strip()
+                mb_rc, mb_out, _ = run_capture(
+                    [git_bin, "merge-base", resolved_base, "HEAD"],
+                    cwd=git_scope_dir,
+                    timeout=min(5.0, timeout),
+                    env=git_env,
+                )
+                if mb_rc == 0 and mb_out.strip():
+                    diff_target = mb_out.strip()
+                    diff_label = f"git diff merge-base({base_ref}, HEAD)..working-tree (untruncated source)"
+                else:
+                    diff_target = resolved_base
+                    diff_label = f"git diff {base_ref}..working-tree (untruncated source)"
+                gd_rc, gd_out, gd_err = run_capture(
+                    [git_bin, "diff", "--end-of-options", diff_target, "--", ".", *DIFF_EXCLUDE_PATHSPECS],
+                    cwd=git_scope_dir,
+                    timeout=timeout,
+                    env=git_env,
+                )
+                if gd_rc != 0:
+                    return {
+                        "ok": False,
+                        "error": f"git diff against --base {base_ref!r} failed (rc={gd_rc}): {gd_err.strip()}",
+                    }, 1
         else:
             head_rc, _, _ = run_capture(
-                [git_bin, "rev-parse", "--verify", "HEAD"], cwd=cwd, timeout=min(5.0, timeout), env=git_env
+                [git_bin, "rev-parse", "--verify", "HEAD"],
+                cwd=git_scope_dir,
+                timeout=min(5.0, timeout),
+                env=git_env,
             )
             if head_rc == 0:
                 gd_rc, gd_out, gd_err = run_capture(
                     [git_bin, "diff", "HEAD", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
-                    cwd=cwd,
+                    cwd=git_scope_dir,
                     timeout=timeout,
                     env=git_env,
                 )
             else:
                 gdc_rc, gdc_out, gdc_err = run_capture(
                     [git_bin, "diff", "--cached", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
-                    cwd=cwd,
+                    cwd=git_scope_dir,
                     timeout=timeout,
                     env=git_env,
                 )
                 gdu_rc, gdu_out, gdu_err = run_capture(
                     [git_bin, "diff", "--", ".", *DIFF_EXCLUDE_PATHSPECS],
-                    cwd=cwd,
+                    cwd=git_scope_dir,
                     timeout=timeout,
                     env=git_env,
                 )
@@ -4514,7 +5849,7 @@ def run_review_pack(
                 if gd_out:
                     gd_out += "\n"
                 gd_err = "\n".join(part.rstrip("\n") for part in (gdc_err, gdu_err) if part.strip())
-        untracked_section, untracked_count = _collect_untracked_section(cwd, timeout=timeout)
+        untracked_section, untracked_count = _collect_untracked_section(git_scope_dir, timeout=timeout)
     else:
         if base_ref:
             return {"ok": False, "error": f"--base {base_ref!r} requires a git repository"}, 1
@@ -4529,12 +5864,14 @@ def run_review_pack(
     else:
         t_rc, t_out, t_err = run_capture([str(blood_bin), "--format=compact", "test"], cwd=cwd, timeout=timeout)
 
+    c_display = _compact_check_json_for_review(c_out, full_work=full_work)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sections = [
         "# agy-blood review pack",
         "",
         f"- Generated: {now_utc}",
         f"- Directory: `{cwd}`",
+        f"- Git scope: `{git_scope_dir}`",
         f"- Blood: {ver_line}",
         f"- Diff base: `{base_ref}`" if base_ref else "- Diff base: `HEAD`",
         f"- Diff excludes (generated blobs only): `{' '.join(DIFF_EXCLUDE_PATHSPECS)}`",
@@ -4546,7 +5883,7 @@ def run_review_pack(
         sections.append(untracked_section)
     sections.extend(
         [
-            _format_cmd_section("blood --json check", c_rc, c_out, c_err),
+            _format_cmd_section("blood --json check", c_rc, c_display, c_err),
             _format_cmd_section("blood --json lint", l_rc, l_out, l_err),
         ]
     )
@@ -4554,7 +5891,8 @@ def run_review_pack(
         sections.append("## blood --format=compact test\n\n(skipped via --skip-tests)\n")
     else:
         sections.append(_format_cmd_section("blood --format=compact test", int(t_rc or 0), t_out, t_err))
-    content = "\n".join(sections)
+    raw_content = "\n".join(sections)
+    content, truncated, original_bytes = _truncate_utf8_bytes(raw_content, max_pack_bytes)
 
     try:
         if out_path is not None:
@@ -4582,7 +5920,8 @@ def run_review_pack(
                     except OSError:
                         pass
         else:
-            default_dir = _resolve_secure_cache_dir() or Path(tempfile.gettempdir())
+            default_dir = _resolve_private_sibling_dir("review-packs") or Path(tempfile.gettempdir())
+            _prune_review_packs(default_dir)
             fd, tmp_name = tempfile.mkstemp(prefix="agy-blood-review-", suffix=".md", dir=str(default_dir))
             dest = Path(tmp_name)
             fd_owned = True
@@ -4591,6 +5930,8 @@ def run_review_pack(
                 fd_owned = False
                 with f:
                     f.write(content)
+                if hasattr(os, "chmod") and os.name != "nt":
+                    os.chmod(dest, 0o600)
             except OSError:
                 if fd_owned:
                     try:
@@ -4602,6 +5943,7 @@ def run_review_pack(
                 except OSError:
                     pass
                 raise
+            _prune_review_packs(default_dir)
     except OSError as exc:
         return {"ok": False, "error": f"failed to write review pack: {exc}"}, 1
 
@@ -4611,6 +5953,7 @@ def run_review_pack(
         and c_info["json_ok"]
         and c_info["schema_error"] is None
         and c_info["ok_field"] is not False
+        and c_info["errors"] == 0
     )
     l_info = parse_lint_diagnostics(l_out, l_err, ("findings", "diagnostics", "errors"), label="blood lint")
     l_ok = (
@@ -4628,7 +5971,10 @@ def run_review_pack(
             "gate_ok": gate_ok,
             "path": str(dest),
             "bytes": len(content.encode("utf-8")),
+            "original_bytes": original_bytes,
+            "truncated": truncated,
             "git_in_repo": git_in_repo,
+            "git_scope": str(git_scope_dir),
             "diff_bytes": len(gd_out.encode("utf-8")),
             "untracked_count": untracked_count,
             "check_rc": c_rc,
@@ -4638,6 +5984,37 @@ def run_review_pack(
         },
         0,
     )
+
+
+def run_callers(
+    sym: str,
+    cwd: Path,
+    *,
+    kind: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[dict, int]:
+    """Query reverse references/callers via `blood show --callers --json`."""
+    if not sym.strip() or sym.strip().startswith("-"):
+        return {"ok": False, "error": "invalid_symbol", "message": f"invalid symbol name: {sym!r}"}, 2
+    blood_bin = locate_blood()
+    if blood_bin is None:
+        return {"ok": False, "error": "missing_blood", "message": "blood CLI not found"}, 1
+    cmd = [str(blood_bin), "show", "--callers"]
+    if kind:
+        cmd.extend(["--kind", kind])
+    cmd.extend(["--json", "--", sym])
+    rc, out, err = run_capture(cmd, cwd=cwd, timeout=timeout)
+    if rc == 124:
+        return {"ok": False, "error": "timeout", "message": f"blood show --callers timed out after {timeout}s"}, 1
+    if out.strip():
+        try:
+            parsed = json.loads(out)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parsed, (0 if rc == 0 else rc)
+    msg = (err or out).strip() or f"blood show --callers exited {rc}"
+    return {"ok": False, "error": "callers_failed", "message": msg}, (rc or 1)
 
 
 def format_env(data: dict) -> str:
@@ -4737,6 +6114,10 @@ def format_doctor(data: dict) -> str:
         lines.append(f"- Warnings ({len(data['warnings'])}):")
         for w in data["warnings"]:
             lines.append(f"  * {w}")
+    if data.get("tips"):
+        lines.append(f"- Tips ({len(data['tips'])}):")
+        for t in data["tips"]:
+            lines.append(f"  * {t}")
     return "\n".join(lines)
 
 
@@ -4812,13 +6193,25 @@ def format_health(data: dict) -> str:
             lines.append(f"- Hotspots[{metric}]: {top}")
     for metric, items in data["smells"].items():
         if items:
-            top = ", ".join(
-                f"{it['module']}(max_cc={it.get('max_cc')})"
-                if "module" in it
-                else f"{it.get('name')}(cc={it.get('cc')})"
-                for it in items[:5]
-            )
-            lines.append(f"- Smells[{metric}]: {top}")
+            formatted_items: list[str] = []
+            for it in items[:5]:
+                if "module" in it:
+                    if metric == "shallow":
+                        formatted_items.append(
+                            f"{it['module']}(defs={it.get('defs')},pub={it.get('pub')},test_only={it.get('test_only')})"
+                        )
+                    elif metric == "wrapper_ratio":
+                        w = it.get("wrappers")
+                        d = it.get("defs")
+                        if isinstance(w, int) and isinstance(d, int) and d > 0:
+                            formatted_items.append(f"{it['module']}(wrappers={w}/{d}={w / d:.2f})")
+                        else:
+                            formatted_items.append(f"{it['module']}(wrappers={w},defs={d})")
+                    else:
+                        formatted_items.append(f"{it['module']}(max_cc={it.get('max_cc')})")
+                else:
+                    formatted_items.append(f"{it.get('name')}(cc={it.get('cc')})")
+            lines.append(f"- Smells[{metric}]: {', '.join(formatted_items)}")
     if lint["dead_sample"]:
         dead_names = ", ".join(
             str(d.get("name") or d) if isinstance(d, dict) else str(d) for d in lint["dead_sample"][:8]
@@ -4829,15 +6222,46 @@ def format_health(data: dict) -> str:
 
 def format_check_wasm(data: dict) -> str:
     status = "OK" if data.get("ok") else "FAIL"
+    budget_parts: list[str] = []
+    if data.get("max_bytes") is not None:
+        budget_parts.append(f"max_raw={data['max_bytes']}")
+    if data.get("max_gzip_bytes") is not None:
+        budget_parts.append(f"max_gzip={data['max_gzip_bytes']}")
+    budget_s = f" [{', '.join(budget_parts)}]" if budget_parts else ""
     lines = [
         f"Wasm: {status} ({data.get('path', '')})",
-        f"- Size: raw={data.get('raw_bytes', 0)} bytes, gzip={data.get('gzip_bytes', 0)} bytes",
+        f"- Size: raw={data.get('raw_bytes', 0)} bytes, gzip={data.get('gzip_bytes', 0)} bytes{budget_s}",
         f"- Code: {data.get('code_section_bytes', 0)} bytes, functions={data.get('code_function_count', 0)}",
-        f"- Imports ({data.get('import_count', 0)}): "
-        + (", ".join(f"{i['module']}.{i['name']}:{i['kind']}" for i in (data.get("imports") or [])[:10]) or "none"),
-        f"- Exports ({data.get('export_count', 0)}): "
-        + (", ".join(f"{e['name']}:{e['kind']}" for e in (data.get("exports") or [])[:15]) or "none"),
     ]
+    mem = data.get("memory")
+    if isinstance(mem, dict):
+        mx = mem.get("max_pages")
+        mx_s = str(mx) if mx is not None else "unbounded"
+        tags = []
+        if mem.get("imported"):
+            tags.append("imported")
+        if mem.get("shared"):
+            tags.append("shared")
+        if mem.get("memory64"):
+            tags.append("mem64")
+        tag_s = f" ({', '.join(tags)})" if tags else ""
+        lines.append(f"- Memory: min={mem.get('min_pages')} max={mx_s} pages{tag_s}")
+    if data.get("start_func") is not None:
+        lines.append(f"- Start func: {data['start_func']}")
+    custom = data.get("custom_sections") or []
+    if custom:
+        lines.append(
+            f"- Custom sections ({len(custom)}): "
+            + ", ".join(f"{c['name']}({c['bytes']}B)" for c in custom[:10])
+        )
+    lines.extend(
+        [
+            f"- Imports ({data.get('import_count', 0)}): "
+            + (", ".join(f"{i['module']}.{i['name']}:{i['kind']}" for i in (data.get("imports") or [])[:10]) or "none"),
+            f"- Exports ({data.get('export_count', 0)}): "
+            + (", ".join(f"{e['name']}:{e['kind']}" for e in (data.get("exports") or [])[:15]) or "none"),
+        ]
+    )
     if data.get("missing_exports"):
         lines.append(f"- Missing exports: {', '.join(data['missing_exports'])}")
     if data.get("error"):
@@ -4845,10 +6269,40 @@ def format_check_wasm(data: dict) -> str:
     return "\n".join(lines)
 
 
+def format_callers(data: dict, *, limit: int = 15) -> str:
+    if data.get("ok") is False or "error" in data:
+        return f"Callers: {data.get('error') or 'error'} — {data.get('message') or 'failed'}"
+    callers = data.get("callers") if isinstance(data.get("callers"), list) else []
+    count = data.get("count", len(callers))
+    lines = [f"Callers of {data.get('target')} (edges={data.get('edges')}, count={count}):"]
+    for c in callers[:limit]:
+        if not isinstance(c, dict):
+            continue
+        lines.append(f"  [{c.get('kind', '?')}] {c.get('name', '?')} ({c.get('file', '?')}:{c.get('line', '?')})")
+    if len(callers) > limit:
+        lines.append(f"  (+{len(callers) - limit} more)")
+    return "\n".join(lines)
+
+
 def format_lsp(data: dict) -> str:
     action = data.get("action", "")
     if not data.get("ok"):
         return f"LSP {action}: {data.get('error') or 'no result'}"
+    if action == "capabilities":
+        info = data.get("server_info") if isinstance(data.get("server_info"), dict) else {}
+        caps = data.get("capabilities") if isinstance(data.get("capabilities"), dict) else {}
+        name = info.get("name") or "unknown"
+        ver = info.get("version") or "unknown"
+        providers = sorted(k for k, v in caps.items() if k.endswith("Provider") and v)
+        sync = caps.get("textDocumentSync")
+        return "\n".join(
+            [
+                f"LSP capabilities: {name} {ver}",
+                f"- positionEncoding: {caps.get('positionEncoding') or 'default'}",
+                f"- textDocumentSync: {json.dumps(sync) if isinstance(sync, dict) else sync}",
+                f"- providers ({len(providers)}): {', '.join(providers) or 'none'}",
+            ]
+        )
     if action == "hover":
         return f"Hover {data['file']}:{data['line']}:{data['col']}:\n{data['hover']}"
     if action == "def":
@@ -4906,10 +6360,29 @@ def format_gate(data: dict) -> str:
     for name, st in data["steps"].items():
         if st.get("skipped"):
             lines.append(f"- {name}: skipped")
-        else:
-            lines.append(f"- {name}: {'ok' if st['ok'] else 'FAIL'} (rc={st['rc']}, {st['elapsed_ms']}ms)")
-    for d in data["diags"]:
+            continue
+        extras = [f"rc={st['rc']}", f"{st['elapsed_ms']}ms"]
+        if name == "check":
+            extras.append(f"diags={st.get('diag_count', 0)}")
+        elif name == "test":
+            summ = st.get("summary")
+            if isinstance(summ, dict):
+                extras.append(
+                    f"passed={summ.get('passed', 0)}/{summ.get('executed', 0)} "
+                    f"failed={summ.get('failed', 0)} skipped={summ.get('skipped', 0)} refused={summ.get('refused', 0)}"
+                )
+        elif name == "lint":
+            extras.append(
+                f"errors={st.get('errors', 0)} warnings={st.get('warnings', 0)} "
+                f"advice={st.get('advice', 0)} dead={st.get('dead_count', 0)}"
+            )
+        lines.append(f"- {name}: {'ok' if st['ok'] else 'FAIL'} ({', '.join(extras)})")
+    diags = data.get("diags") or []
+    cap = 20
+    for d in diags[:cap]:
         lines.append(f"  {d}")
+    if len(diags) > cap:
+        lines.append(f"  (+{len(diags) - cap} more)")
     hints = data.get("hints") or []
     if hints:
         lines.append("- Hints:")
@@ -4931,32 +6404,57 @@ def main() -> int:
     mode.add_argument("--doctor", action="store_true", help="Run single fast preflight check and report actionable warnings")
     mode.add_argument("--gate", action="store_true", help="Run check -> test -> lint gate with live inline hints (fails loudly on test exit 2)")
     mode.add_argument("--health", action="store_true", help="Run workspace architecture health (map --hotspots --smells --deps + lint --dead)")
-    mode.add_argument("--lsp", choices=("hover", "def", "definition", "doc-symbols", "ws-symbols", "diagnostics", "folding"), help="One-shot zero-daemon `blood lsp` query")
-    mode.add_argument("--check-wasm", metavar="PATH", help="Verify a Wasm binary's header, sections, imports, exports, and sizes")
-    mode.add_argument("--review-pack", action="store_true", help="Write untruncated git status/diff and raw check/lint/test outputs")
+    mode.add_argument("--lsp", choices=("hover", "def", "definition", "doc-symbols", "ws-symbols", "diagnostics", "folding", "capabilities"), help="One-shot zero-daemon `blood lsp` query")
+    mode.add_argument("--callers", metavar="SYM", help="Query reverse references/callers via `blood show --callers --json`")
+    mode.add_argument("--check-wasm", metavar="PATH", help="Structurally verify a Wasm binary's sections, indices, code bodies, imports, exports, and sizes")
+    mode.add_argument("--review-pack", action="store_true", help="Write git status/diff and check/lint/test outputs")
     parser.add_argument("--scope", choices=("all", "cli", "guide", "std", "pkg", "refs", "examples"), default="all")
     parser.add_argument("--deep-guides", action="store_true", help="Search full bodies of all `blood guide <topic>` outputs and upstream refs/migrations")
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds for --gate and --review-pack commands (default: 180)")
-    parser.add_argument("--no-cache", action="store_true", help="Bypass toolchain-fingerprinted temp probe cache")
+    parser.add_argument("--timeout", type=float, default=None, help="Timeout in seconds for --gate/--review-pack/--health/--lsp/--callers (defaults: 180/180/30/10/30)")
+    parser.add_argument("--no-cache", action="store_true", help="Bypass toolchain-fingerprinted probe cache")
     parser.add_argument("--cwd", default=".")
     parser.add_argument("--file", metavar="PATH", help="Target .blood file for --lsp hover|def|doc-symbols|diagnostics|folding (optional seed file for ws-symbols)")
+    parser.add_argument("--overlay", metavar="PATH", help="Unsaved buffer file path for --lsp (sends full-sync textDocument/didChange after didOpen)")
     parser.add_argument("--line", type=int, help="1-based line number for --lsp hover|def")
     parser.add_argument("--col", type=int, help="1-based column number for --lsp hover|def")
     parser.add_argument("--query", default="", help="Symbol filter string for --lsp ws-symbols")
+    parser.add_argument("--kind", choices=("calls", "types", "traits", "impls", "all"), default=None, help="Edge kind filter for --callers")
+    parser.add_argument("--include-deps", action="store_true", help="Include vendored `.blood/pkgs/` entries in --health")
     parser.add_argument("--zero-imports", action="store_true", help="Fail --check-wasm if the Wasm module declares any imports")
     parser.add_argument("--require-export", action="append", default=[], metavar="SYM", help="Require export symbol in --check-wasm (repeatable)")
+    parser.add_argument("--max-bytes", type=int, default=None, metavar="N", help="Fail --check-wasm if raw byte size exceeds N")
+    parser.add_argument("--max-gzip-bytes", type=int, default=None, metavar="N", help="Fail --check-wasm if gzip byte size exceeds N")
     parser.add_argument("--k", action="append", default=[], metavar="SUBSTR", help="Filter tests by substring in --gate (repeatable)")
     parser.add_argument("--all-reaching", action="store_true", help="Pass --all-reaching to `blood test` in --gate")
+    parser.add_argument("--all-errors", action="store_true", help="Pass --all-errors to `blood check/test/lint` in --gate")
+    parser.add_argument("--frozen", action="store_true", help="Pass --frozen to `blood check/test/lint` in --gate")
+    parser.add_argument("--read-only-store", action="store_true", help="Pass --read-only-store to `blood check/test/lint` in --gate")
+    parser.add_argument("--release", action="store_true", help="Pass --release to `blood test` in --gate")
+    parser.add_argument("--keep-going", action="store_true", help="Run `blood lint` even if `blood test` fails in --gate")
     parser.add_argument("--skip-tests", action="store_true", help="Skip `blood test` in --gate or --review-pack")
     parser.add_argument("--dead", action="store_true", help="Pass --dead to `blood lint` in --gate")
-    parser.add_argument("--base", metavar="REF", help="Git base ref for --review-pack (e.g. main, origin/main; default: HEAD)")
-    parser.add_argument("--out", metavar="PATH", help="Output path for --review-pack (default: temp file)")
+    parser.add_argument("--base", metavar="REF", help="Git base ref or A..B / A...B range for --review-pack (default: HEAD)")
+    parser.add_argument("--out", metavar="PATH", help="Output path for --review-pack (default: sibling review-packs/ dir)")
+    parser.add_argument("--max-pack-bytes", type=int, default=_DEFAULT_MAX_PACK_BYTES, metavar="N", help="Max UTF-8 byte size for --review-pack (default: 524288)")
+    parser.add_argument("--full-work", action="store_true", help="Keep full verbose `work:{...}` counters from `blood --json check` in --review-pack")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    if args.timeout <= 0 or args.timeout != args.timeout:
-        parser.error("--timeout must be a positive number")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        parser.error("--timeout must be a positive finite number")
+    if args.max_bytes is not None and args.max_bytes <= 0:
+        parser.error("--max-bytes must be a positive integer")
+    if args.max_gzip_bytes is not None and args.max_gzip_bytes <= 0:
+        parser.error("--max-gzip-bytes must be a positive integer")
+    if args.max_pack_bytes <= 0:
+        parser.error("--max-pack-bytes must be a positive integer")
+
+    gate_timeout = args.timeout if args.timeout is not None else 180.0
+    review_timeout = args.timeout if args.timeout is not None else 180.0
+    health_timeout = args.timeout if args.timeout is not None else 30.0
+    lsp_timeout = args.timeout if args.timeout is not None else 10.0
+    callers_timeout = args.timeout if args.timeout is not None else 30.0
 
     raw_limit = args.limit if args.limit is not None else (120 if args.examples is not None else 15)
     limit = max(1, min(raw_limit, 400 if args.examples is not None else 200))
@@ -4980,7 +6478,7 @@ def main() -> int:
         text = format_doctor(data)
         exit_code = 0 if data["ok"] else 1
     elif args.health:
-        data, exit_code = run_health(cwd, limit=limit)
+        data, exit_code = run_health(cwd, limit=limit, timeout=health_timeout, include_deps=args.include_deps)
         text = format_health(data)
     elif args.check_wasm is not None:
         wpath = Path(args.check_wasm).expanduser()
@@ -4990,17 +6488,25 @@ def main() -> int:
             wpath,
             zero_imports=args.zero_imports,
             require_exports=args.require_export,
+            max_bytes=args.max_bytes,
+            max_gzip_bytes=args.max_gzip_bytes,
         )
         text = format_check_wasm(data)
+    elif args.callers is not None:
+        data, exit_code = run_callers(args.callers, cwd=cwd, kind=args.kind, timeout=callers_timeout)
+        text = format_callers(data, limit=limit)
     elif args.lsp:
         data, exit_code = run_lsp_query(
             args.lsp,
             cwd=cwd,
             file_path=Path(args.file) if args.file else None,
+            overlay_path=Path(args.overlay) if args.overlay else None,
             line=args.line,
             col=args.col,
             query=args.query,
             limit=limit,
+            timeout=lsp_timeout,
+            no_cache=args.no_cache,
         )
         text = format_lsp(data)
     elif args.gate:
@@ -5010,7 +6516,13 @@ def main() -> int:
             k_filters=args.k,
             all_reaching=args.all_reaching,
             dead=args.dead,
-            timeout=args.timeout,
+            timeout=gate_timeout,
+            all_errors=args.all_errors,
+            frozen=args.frozen,
+            read_only_store=args.read_only_store,
+            release=args.release,
+            keep_going=args.keep_going,
+            no_cache=args.no_cache,
         )
         text = format_gate(data)
     elif args.review_pack:
@@ -5019,10 +6531,13 @@ def main() -> int:
             out_path=Path(args.out) if args.out else None,
             skip_tests=args.skip_tests,
             base_ref=args.base,
-            timeout=args.timeout,
+            timeout=review_timeout,
+            max_pack_bytes=args.max_pack_bytes,
+            full_work=args.full_work,
         )
         if data.get("ok"):
-            text = f"{data['path']} (gate_ok={'true' if data.get('gate_ok') else 'false'})"
+            trunc_s = ", truncated=true" if data.get("truncated") else ""
+            text = f"{data['path']} (gate_ok={'true' if data.get('gate_ok') else 'false'}{trunc_s})"
         else:
             text = f"error: {data.get('error', 'review-pack failed')}"
     else:

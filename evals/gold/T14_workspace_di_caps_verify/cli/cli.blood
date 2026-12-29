@@ -1,0 +1,13 @@
+namespace cli
+
+pub fn run_summary(xs: [u64], bps: u64, cap: Option<u64>) -> u64 {
+    provide { core.RatePolicy.Fixed(bps, cap) } {
+        core.score_with_bonus(xs)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let items: [u64; 3] = [10u64, 20u64, 30u64]
+    let total = run_summary(items, 1000u64, .None)
+    std.sys.Stdio.write_out("total=$total\n")?
+}

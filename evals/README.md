@@ -4,9 +4,9 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 
 ## Layout
 
-- `tasks.json` — 12 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
+- `tasks.json` — 16 task definitions with neutral domain prompts and axis tags (no hints naming `blood_probe.py`, `PairedRun`, `SlotMap`, `SecureMap`, `caps` loophole workarounds, `MemFs`, `send_from`, `Option<Ptr>`, etc.).
 - `fixtures/<task_id>/` — minimal Blood packages/workspaces containing the starting code and real bugs.
-- `oracles/<task_id>/` — hidden tests, capability probes, and `T6`/`T12` single-bug mutants used only **after** an agent finishes.
+- `oracles/<task_id>/` — hidden tests, capability probes, and `T6`/`T12`/`T14` single-bug mutants used only **after** an agent finishes.
 - `gold/<task_id>/` — minimal reference solutions proving every task is solvable and every oracle is real.
 - `grade.py` — 0-token objective runner executing real `blood` CLI verbs with a fresh isolated `--db <tmp>/db` per trial/stage. Reuses `scripts/blood_probe.py` (`locate_blood`, `parse_lint_diagnostics`, `fetch_rewrite_passes`), derives `UNAUDITED_CRYPTO_TLS_PKGS` dynamically from `hooks/blood_guard.py`, supports raw strings and char literals in `tokenize_manifest`, parses Wasm sections in pure Python LEB128, queries live `blood rewrite --list`, rejects unexpected `blood-lint.json` suppression configs, and skips POSIX-only `TrapChild` checks cleanly on Windows.
 - `run_ab.py` — ABBA workspace preparer (`prepare`) and `transcript_full.jsonl` scorer (`score`). Never invents fake scores.
@@ -27,6 +27,10 @@ Compact, self-contained, zero-showcase-repo benchmark suite for measuring whethe
 | `T10_wasm_bytes_coop` | `wasm_bytes_coop` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, real `blood build --target wasm32-wasip1` emitting valid `\x00asm` binary (plus live `node:wasi` execution when `node` is present), hidden native + `--engine vm` tests for LE KV framing, strict UTF-8 / trailing-byte rejection, and Wasm-safe cooperative `Channel` draining under both `Tasks.Deterministic` and isolated `PoolTasks`. |
 | `T11_simd_overflow_wasm` | `simd_overflow_wasm` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`, no `--allow-undefined`), `blood check`, `blood lint`, `blood build --target wasm32-unknown-unknown --emit cdylib` verified via pure-Python LEB128 parser (`0` imports, non-empty code section, exports `wasm_bounds_check_f32`, `wasm_mix_hash_u32`, `memory`), live zero-import Node instantiation when `node` is present, and hidden `--dev` + `--release` Blood tests for SIMD NaN/Inf detection and wrapping `u32` hashing. |
 | `T12_verify_sim_model` | `verify_release_model` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, agent test suite passing in **both** `--dev` and `--release` with `refused == 0`, hidden 60-seed `MemFs` model-checking oracle against `BTreeMap` in both `--dev` and `--release`, and **3 per-bug mutation controls** (`delete_resurrect`, `compact_loses_key`, `value_with_equals`) that the agent's tests must each catch (`exit_code == 1`, `failed > 0`). |
+| `T13_stateful_layer_linear_cleanup` | `stateful_layer_linear` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, hidden oracle tests verifying stateful `provide` layer initialization, `defer` cleanup of linear `Sink`, `Channel.close_drain` for un-drained linear `Lease` items (normal and early `fail` exit), full-channel rejection without leaking or double-counting, and `Shared.release_mutex_with` finalization of `Vault.seal`. |
+| `T14_workspace_di_caps_verify` | `workspace_di_caps_verify` | Workspace manifest check (`toolchain` hoisted to `workspace.blood`, `core` locked to `caps: []` with `test_caps: [.Scheduler]` and `test_deps: [verify]`, `cli` scoped to `caps: [.Stdio]` with `core` dep `caps: []`), `blood check`, `blood lint`, `verify.property`/`verify.compare`/`verify.breaks` check in `core` tests, `core` agent tests passing and catching `drop_last` mutant (`exit_code == 1`, `failed > 0`), hidden deterministic VM + native `PoolTasks` + custom `RatePolicy` DI oracle tests, and `.Fs` capability probe rejecting host FS access in `core`. |
+| `T15_contracts_refinement_soa` | `contracts_refinement_soa` | Strict pure manifest check (`caps: []`), `blood check`, `blood lint`, hidden oracle verifying refined `Pct` (`0..=100`, `.check(n)`), `ScoreRow.SoA`, `requires`/`ensures` contracts, `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` zero-copy `view str`, `@budget(max_heap_allocs: 0)` `std.slice.copy_bytes`, and POSIX `TrapChild` checks asserting `.RequiresViolation` on `weighted_score` and `.AssertionFailed` on `Pct` constructor (skipped on Windows). |
+| `T16_ffi_sizing_abi_keep` | `ffi_sizing_abi_keep` | Strict manifest check (`caps: []`, exact non-wildcard `ffi.symbols`), tamper-proof `native_sink.c` restore, `blood check`, `blood lint`, `blood build --emit cdylib --emit-header`, C header check (`<stdbool.h>` + exported symbols), and compiled `clang -std=c11 -Wall -Wextra -Werror` harness verifying exact C `bool` ABI signature, `NULL`/`Malformed` handling, two-phase `-needed` sizing ABI (with canary bytes), UTF-8 `floor_char_boundary` truncation, and `defer keep(buf)` lifetime across `NativeSink.begin`/`finish` with `blood_last_trap_code() == 0`. |
 
 ## Quick Verification
 
@@ -42,8 +46,8 @@ Every task must satisfy:
 
 ## Arm Isolation Rules (ABBA)
 
-- Arm **A** (control): clean workspace without `agy-blood`. `run_ab.py prepare` fails closed if `--out` has any ancestor containing `.agents/plugins/agy-blood*` or if `~/.gemini/config/plugins/agy-blood*` ships without `"disabled": true`.
-- Arm **B** (treatment): identical fixture copy with `agy-blood` installed locally at `.agents/plugins/agy-blood` and `"disabled": false`.
+- Arm **A** (control): clean workspace without `agy-blood`. `run_ab.py prepare` fails closed if `--out` has any ancestor containing `.agents/plugins/agy-blood*` or if a global `~/.gemini/config/plugins/*` `agy-blood` plugin appears enabled (respecting `config.json`'s `plugins.<dirname>.enabled` bool override first, then falling back to `plugin.json`'s `disabled` field).
+- Arm **B** (treatment): identical fixture copy with `agy-blood` installed locally at `.agents/plugins/agy-blood-eval-b` with `"name": "agy-blood-eval-b"` and `"disabled": false` (avoiding both global `config.json` dirname overrides and global plugin `name` collisions).
 - Order: `A, B, B, A` per task (`ABBA`) to cancel cache/warmth/time drift.
 - Each trial runs with a fresh isolated `--db` directory and receives only `tasks.json`'s neutral `prompt`. Oracles are never placed inside agent workspaces.
 
@@ -52,8 +56,8 @@ python3 evals/run_ab.py prepare --out /tmp/eval_abba --json
 python3 evals/run_ab.py score --results /tmp/eval_abba/completed.json --json
 ```
 
-`run_ab.py score` **refuses truncated `transcript.jsonl` and records containing `truncated_fields`**, requires `transcript_full.jsonl` with at least one `PLANNER_RESPONSE` turn, restricts token accounting strictly to `PLANNER_RESPONSE`, scopes `skill_reads` to `agy-blood` `SKILL.md` files, validates `binary_pass` strictly (`bool` or `0`/`1`), and enforces identical task ID sets across Arm A and Arm B in `macro_summary`. It reports:
-`turn1_cold_tax`, `uncached_in`, `cache_read`, `output`, `total_tokens`, `turns`, `tool_calls`, `nonzero_cmd_count`, `search_web_calls`, `blood_probe_calls`, `blood_probe_modes`, `skill_reads`, `hook_denials`, `hook_asks`, `binary_pass`, and balanced `1 task = 1 outcome` macro pass rate per arm. `grade_workspace` defaults to a `120`s timeout (override via `--grade-timeout` on `score`).
+`run_ab.py score` **refuses truncated `transcript.jsonl` and records containing `truncated_fields`**, requires `transcript_full.jsonl` with at least one `PLANNER_RESPONSE` turn, restricts token accounting strictly to `PLANNER_RESPONSE`, scopes `skill_reads` to `agy-blood` / `agy-blood-ws` / `agy-blood-eval-b` `SKILL.md` files, flags Arm A contamination on any `skill_reads`, `blood_probe_calls`, `hook_denials`, `hook_asks`, or `SessionStart` marker (`"Blood workspace detected (agy-blood)"`), validates `binary_pass` strictly (`bool` or `0`/`1`), and enforces identical task ID sets across Arm A and Arm B in `macro_summary`. It reports:
+`turn1_cold_tax`, `uncached_in`, `cache_read`, `output`, `total_tokens`, `turns`, `tool_calls`, `nonzero_cmd_count`, `search_web_calls`, `blood_probe_calls`, `blood_probe_modes`, `skill_reads`, `hook_denials`, `hook_asks`, `session_start_markers`, `binary_pass`, and balanced `1 task = 1 outcome` macro pass rate per arm. `grade_workspace` defaults to a `120`s timeout (override via `--grade-timeout` on `score`).
 
 ## Decision Rule
 
