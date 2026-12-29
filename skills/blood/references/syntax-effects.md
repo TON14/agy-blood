@@ -10,8 +10,12 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 - **Header trap:** inside `if`, `while`, `match`, and `for` headers, parenthesize the callback or call — `if xs.any({ x => x > 0 }) { ... }` or `if (xs.any { x => x > 0 }) { ... }`. A newline before `{` does not attach a trailing closure.
 - **Stored closures:** `fn(A) -> B` cannot capture, declare `needs`, or declare `fails`. Call a struct field via `let run = job.run; run(x)`. `from { ... }` then `fails E` bind to the rightmost `->` (`A -> B from { x } fails E`); unbraced `from x` stays on the enclosing `fn`.
 
-## Patterns, Keywords & Lender Elision
+## Patterns, Keywords, Types & Lender Elision
 
+- **Silent pattern trap (#7118):** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) ALWAYS binds a local `CONST`, never a `const` or unit variant — write `{ CONST: CONST }`.
+- **Scalar view peeling & `??`/`catch`/`for` (`v0.0.26`):** views of `()`, `bool`, int, and float peel in patterns, `??`, and `?` (`#9371`); `??` checks its fallback against the widened join type; postfix `tag"..." catch` wraps `finish()` in `?`; `for`-loop binder type annotations enforce viewness.
+- **Language rejections (`v0.0.26`):** bare `fails` naming a primitive or type param must be qualified; unconstrained `impl` params, phantom-generic derives, and invalid `@std.Name` (`std.NameAttrs { text: str }`) are rejected. Direct refs to packages not in `deps`/`test_deps` are rejected (`#8925`), deps on `<dir>/internal/*` outside `<dir>` are refused (`#8533`), and a depended-on member's `entry` is not a program root (`#8271`).
+- **`std.Storable`:** borrow-free bound on 13 generic `std`/`pkg` fns (`Secret.from_mut`, `filter_map_fold`, `grpc`, `http`, `sql.each`, `ui.View`, `verify.Spec`); excludes capture-free `fn(...)`, `CancelToken`, `ScopeFrame`, `Task`, and `BorrowedFd`.
 - **Rule P / P′:** sole named variant field sits at position 0 (`Option.Some(x)`, `.Ok(v)`, `.Err(e)`, `.Tick(n)`). Multi-field variants use braces (`.Note { tag: "ok" }`). Bare `Some(x)`/`None` fail as expressions (valid in `match`/`is`/`let ... else`).
 - **No positional rest:** `Pt(a, ..)` is refused — write `Pt(a, _)`. `..` works only in braced patterns (`.Note { score, .. }`).
 - **Legacy reserved words:** `region` and `recur` remain keywords — escape identifiers as `r#region` / `r#recur`.
@@ -39,4 +43,4 @@ Companion to `skills/blood/SKILL.md`. Verify edge cases live via `blood guide la
 
 ## `@derive(std.SoA)` Generated API
 
-- Emits `{T}.SoA` with `priv std.Vec<F>` columns (sealed to `T`'s home namespace), `{T}.SoA.View` (`view_of`/`view_of_mut`), `{T}.SoA.Ref` (`get_view`), `{T}.SoA.Iter` (`iter`/`next`), `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`.
+- Emits `{T}.SoA` with `priv std.Vec<F>` columns (sealed to `T`'s home namespace; refuses borrowed fields, `Field.may_borrow`), `{T}.SoA.View` (`view_of`/`view_of_mut`), `{T}.SoA.Ref` (`get_view`), `{T}.SoA.Iter` (`iter`/`next`), `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`.

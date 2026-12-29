@@ -1,6 +1,6 @@
 ---
 name: blood-upgrade
-description: Upgrading Blood projects across pre-alpha releases (v0.0.23→v0.0.24→v0.0.25+). Use when updating the compiler, reading UPGRADE.md or to-*.blood recipes, updating package.lock, or running blood rewrite and lint --fix.
+description: Upgrading Blood projects across pre-alpha releases (v0.0.23→v0.0.24→v0.0.25→v0.0.26+). Use when updating the compiler, reading UPGRADE.md or to-*.blood recipes, updating package.lock, or running blood rewrite and lint --fix.
 ---
 
 # Upgrading Blood Projects
@@ -12,6 +12,13 @@ Pre-alpha `0.x` (no back-compat). Exact order (`blood guide upgrading`):
 3. **Lockfile:** `source: .Blood` locks strictly to `refs/tags/v<X.Y.Z>` (no `--tag`/`--branch`/`--rev`). Run `BLOOD_TOOLCHAIN=X.Y.Z blood pkg update --dry-run` → `BLOOD_TOOLCHAIN=X.Y.Z blood pkg update && blood pkg fetch [--offline]`. Commit `package.lock` (or use `--allow-dirty` in step 4).
 4. **Rewrites (Linux/macOS live fs only; Windows exits `2`):** run `blood rewrite --list` first to see live enabled passes (never assume a pass is enabled; `flip-visibility` is disabled until cutover). Preview `blood rewrite --to X.Y.Z [--from A.B.C] [--in DIR]...`, then `--apply` (loop across bridge releases; **`--to` bumps `toolchain:` unless `--in`**). **`--to` and `leading-dot` batch atomically; syntax-only `--pass`/`RULES.blood` commit per file.** Requires clean Git tree (or `--allow-dirty`).
 5. **Autofix & verify:** `blood lint --fix --dry-run` → `blood lint --fix` (**no clean-tree guard**; **`--frozen` rejects `lint --fix` without `--dry-run`**; autofixes 4 rules: `redundant_self_copy`, `needless_clone`, `dead_provide_arena`, `needless_get_cloned`; skips `unmarked_copy`), then **`blood check` → `blood test` → `blood lint`** (+ `blood build`).
+
+## `v0.0.25` → `v0.0.26` Migration (`UPGRADE.md` + `to-0.0.26.blood`)
+
+- **Run:** `blood pkg update` → `blood rewrite --to 0.0.26 --from 0.0.25` → `--apply` (`--allow-dirty` if dirty); new built-in pass `--pass drop-batches`. Versions: min pin `0.0.26`, `CACHE_FORMAT` 43, `WIRE_VERSION` 32, `FORM_VERSION` 5, `hot_state_abi` v13.
+- **Manual `package.blood` edits:** add `otel.http` (`.Stdio` newly required for former `otel`-only callers; drop removed `log.otlp`; add direct `otel` dep if naming `otel.Header`, with no `Grant`); drop `caps: [.Fs]` from `audio`/`audio.sfx` (now `caps: []`); drop removed `ui.inbox` / removed `ui.inbox.darwin`.
+- **Silent & format changes:** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) ALWAYS binds a local — write `{ CONST: CONST }` (`#7118`). `wyhash`/`WyHash` digests change on non-zero input; `kv` SST v4 rejects v3 (`Error.Corrupt`); `gpu` `CacheHeader` misses (`#9953`).
+- **Removed tools/APIs:** removed `daemon` verb, `BLOOD_DAEMON*` env vars (`#9314`), and `blood-dev`'s `changelog` subcommand. Replaced/dropped: `std.bytes.Writer` → `Vec<u8>` (`#8654`), `MmapAdvice`/`FileAdvice` → `std.sys.AccessAdvice`, `gzip.Bits` → `std.compress.deflate.Bits`, `bitmap.Dense` → `std.BitSet`, `binfmt.{SpanCursor,ByteSink}` → `Reader`/`Vec<u8>`, `pg.{Uuid,Bound}` → `std.{Uuid,Bound}`, `Compression.None` → `Identity`, `walk.RawWalk` → `walk.Walk.next_raw` (`#9385`), `std.Storable` bounds on 13 generic fns (`Secret.from_mut`, `filter_map_fold`, `grpc`, `http`, `sql.each`, `ui.View`, `verify.Spec`), `ClientReactorCore` `submit_{open,read,close}` fail `ClientError` (`CloseMode`/`Close`, `submit_cancel` → `Cancel`, `#9927`).
 
 ## `v0.0.23` → `v0.0.24` → `v0.0.25` Highlights
 

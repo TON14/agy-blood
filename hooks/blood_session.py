@@ -395,7 +395,7 @@ def build_message(payload: dict) -> str | None:
     if rc == 0:
         override = os.environ.get("BLOOD_TOOLCHAIN")
         extra = f", BLOOD_TOOLCHAIN={override}" if override else ""
-        bdev = probe.locate_blood_dev(blood_bin)
+        bdev = probe.locate_blood_dev(blood_bin, version=active_ver)
         bdev_tag = " + blood-dev" if bdev else ""
         lines.append(f"- Active CLI: {first_ver_line} (`{blood_bin}`{extra}){bdev_tag}")
     else:
@@ -441,12 +441,15 @@ def build_message(payload: dict) -> str | None:
     bundle = probe.resolve_share_bundle(blood_bin, active_ver, cwd=first_cwd)
     skill_path = bundle.get("skill_md")
     upgrade_path = bundle.get("upgrade_md")
+    guide_dir = bundle.get("guide_dir")
     std_sig = bundle.get("std_sig")
     pkg_sig = bundle.get("pkg_sig")
     if skill_path:
         lines.append(f"- Live upstream skill: `{skill_path}`")
     if upgrade_path:
         lines.append(f"- Live upgrade notes: `{upgrade_path}`")
+    if guide_dir:
+        lines.append(f"- Live guide cards: `{guide_dir}`")
     if bundle.get("share_version_skew"):
         lines.append(
             f"- Share skew: skill/.version `{bundle['share_skill_version']}` != active CLI `{active_ver}`"
@@ -461,7 +464,16 @@ def build_message(payload: dict) -> str | None:
             lines.append("- Skill examples missing: `share/skill/examples/` not found")
 
     daemon_val = os.environ.get("BLOOD_DAEMON")
-    if daemon_val == "1":
+    if probe._version_at_least(active_ver, (0, 0, 26)):
+        if daemon_val is not None and daemon_val != "":
+            lines.append(
+                f"- Warning: BLOOD_DAEMON was removed in Blood 0.0.26 (#9314) and is ignored (got {daemon_val!r})"
+            )
+        for dk in sorted(
+            k for k in os.environ if k.startswith("BLOOD_DAEMON") and k != "BLOOD_DAEMON" and os.environ[k] != ""
+        ):
+            lines.append(f"- Warning: {dk} was removed in Blood 0.0.26 (#9314) and is ignored")
+    elif daemon_val == "1":
         lines.append("- Daemon: BLOOD_DAEMON=1 enabled (check/build use resident daemon)")
     elif daemon_val is not None and daemon_val not in ("", "0"):
         lines.append(f"- Warning: invalid BLOOD_DAEMON={daemon_val!r} (expected '', '0', or '1')")

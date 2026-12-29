@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,3 +42,86 @@ jobs:
           print(f'Validated {len(files)} Python files, 3 JSON manifests, and version v{ver}')"
       - name: Run plugin unit & contract tests
         run: python -m unittest discover -s tests -v
+
+  blood-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Ensure Clang >= 16 and lld
+        run: |
+          set -euo pipefail
+          pkgs=()
+          need_clang=1
+          if command -v clang >/dev/null 2>&1; then
+            ver="$(clang --version | head -n1)"
+            echo "Found: $ver"
+            major="$(printf '%s\n' "$ver" | sed -nE 's/.*clang version ([0-9]+).*/\1/p' | head -n1)"
+            if [ -n "$major" ] && [ "$major" -ge 16 ]; then
+              need_clang=0
+            fi
+          fi
+          if [ "$need_clang" -eq 1 ]; then
+            pkgs+=(clang)
+          fi
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            pkgs+=(lld)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+          clang --version | head -n1
+          command -v ld.lld
+      - name: Install latest Blood release (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          eff_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' https://github.com/anomalyco/blood/releases/latest)"
+          eff_url="${eff_url%/}"
+          tag="${eff_url##*/}"
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "error: unexpected latest release tag: $tag (from $eff_url)" >&2
+            exit 1
+          fi
+          ver="${tag#v}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/${tag}"
+          curl -fsSL -o "${tmp}/SHA256SUMS.txt" "${base}/SHA256SUMS.txt"
+          curl -fsSL -o "${tmp}/${archive}" "${base}/${archive}"
+          expected="$(awk -v f="${archive}" '$2 == f || $2 == "*" f {print $1; exit}' "${tmp}/SHA256SUMS.txt")"
+          if ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "error: valid SHA-256 for ${archive} not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "${expected}" "${tmp}/${archive}" | sha256sum -c -
+          mkdir -p "${tmp}/extract"
+          tar -xzf "${tmp}/${archive}" -C "${tmp}/extract"
+          blood_path="$(find "${tmp}/extract" -maxdepth 2 -type f -name blood | head -n1)"
+          if [ -z "${blood_path}" ]; then
+            echo "error: blood binary not found in ${archive}" >&2
+            exit 1
+          fi
+          src_root="$(dirname "${blood_path}")"
+          install_dir="${HOME}/.blood/toolchains/${tag}"
+          rm -rf "${install_dir}"
+          mkdir -p "${install_dir}" "${HOME}/.blood/bin"
+          cp -a "${src_root}/." "${install_dir}/"
+          chmod +x "${install_dir}/blood"
+          ln -sfn "${install_dir}/blood" "${HOME}/.blood/bin/blood"
+          if [ -f "${install_dir}/blood-dev" ]; then
+            chmod +x "${install_dir}/blood-dev"
+            ln -sfn "${install_dir}/blood-dev" "${HOME}/.blood/bin/blood-dev"
+          fi
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.blood/bin/blood" --version
+      - name: Run coverage audit and eval grader selftest
+        run: |
+          set -euo pipefail
+          python3 tests/audit_coverage.py
+          python3 -B evals/grade.py --selftest

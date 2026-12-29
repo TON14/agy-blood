@@ -287,8 +287,49 @@ def _build_minimal_wasm(export_name: str = "add") -> bytes:
     return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + exp_sec + code_sec
 
 
-def _locate_blood_dev_independent(blood_bin: Path) -> Path | None:
+def _is_under_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _preferred_toolchain_dirs_independent(blood_bin: Path, version: str | None) -> list[Path]:
+    """Return ~/.blood/toolchains/<ver> dirs when blood_bin resolves under ~/.blood."""
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return []
+    blood_home = home / ".blood"
+    toolchains = blood_home / "toolchains"
+    if not toolchains.is_dir():
+        return []
+    try:
+        if not _is_under_dir(blood_bin.resolve(), blood_home.resolve()):
+            return []
+    except OSError:
+        return []
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+    for raw in (version, (os.environ.get("BLOOD_TOOLCHAIN") or "").strip()):
+        if not raw:
+            continue
+        norm = raw[1:] if raw.startswith("v") else raw
+        for cand in (toolchains / f"v{norm}", toolchains / norm):
+            if cand not in seen and cand.is_dir():
+                seen.add(cand)
+                dirs.append(cand)
+    return dirs
+
+
+def _locate_blood_dev_independent(blood_bin: Path, version: str | None = None) -> Path | None:
     names = ("blood-dev.exe", "blood-dev") if (os.name == "nt" or sys.platform == "win32") else ("blood-dev",)
+    for tc_dir in _preferred_toolchain_dirs_independent(blood_bin, version):
+        for name in names:
+            cand = tc_dir / name
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                return cand
     for name in names:
         cand = blood_bin.parent / name
         if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
@@ -505,10 +546,19 @@ def locate_blood_independent() -> Path | None:
 
 def find_share_dir_independent(blood_bin: Path, version: str | None) -> Path | None:
     candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+
+    for tc_dir in _preferred_toolchain_dirs_independent(blood_bin, version):
+        _add(tc_dir / "share")
     try:
         resolved_dir = blood_bin.resolve().parent
-        candidates.append(resolved_dir / "share")
-        candidates.append(resolved_dir.parent / "share" / "blood")
+        _add(resolved_dir / "share")
+        _add(resolved_dir.parent / "share" / "blood")
     except OSError:
         pass
     try:
@@ -516,10 +566,10 @@ def find_share_dir_independent(blood_bin: Path, version: str | None) -> Path | N
     except RuntimeError:
         home = None
     if version and home is not None:
-        candidates.append(home / ".blood" / "toolchains" / f"v{version}" / "share")
+        _add(home / ".blood" / "toolchains" / f"v{version}" / "share")
     win_local = os.environ.get("LOCALAPPDATA")
     if win_local:
-        candidates.append(Path(win_local) / "Programs" / "Blood" / "share" / "blood")
+        _add(Path(win_local) / "Programs" / "Blood" / "share" / "blood")
     for share in candidates:
         if share.is_dir() and ((share / "skill").is_dir() or (share / "migrations").is_dir()):
             return share
@@ -716,7 +766,7 @@ def collect_live_snapshot(blood_bin: Path) -> dict:
     pkg_sig_file = pkg_sig if (pkg_sig and pkg_sig.is_file()) else None
 
     extra_env_chunks = [help_all, *verb_helps.values(), *guide_texts.values()]
-    blood_dev_bin = _locate_blood_dev_independent(blood_bin)
+    blood_dev_bin = _locate_blood_dev_independent(blood_bin, version=version)
     blood_dev_cmds: list[str] = []
     blood_dev_flags_by_cmd: dict[str, set[str]] = {}
     blood_dev_ci_flags: dict[str, set[str]] = {}

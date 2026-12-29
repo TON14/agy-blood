@@ -22,12 +22,15 @@ TASKS_FILE = EVALS_DIR / "tasks.json"
 _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
     {
         "bls",
+        "crypto",
+        "crypto.openssl",
         "jwt",
         "kzg",
         "merkle",
         "secp256k1",
         "tls",
         "tls.io",
+        "tls.openssl",
         "http.tls",
     }
 )
@@ -58,15 +61,17 @@ def _load_unaudited_crypto_tls_pkgs() -> frozenset[str]:
         for pair in pairs:
             if isinstance(pair, tuple) and len(pair) == 2:
                 out.add(f"{pair[0]}.{pair[1]}".lower())
-    else:
-        out.update({"tls.io", "http.tls"})
-    return frozenset(out)
+    return frozenset(out | _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS)
 
 
 UNAUDITED_CRYPTO_TLS_PKGS = _load_unaudited_crypto_tls_pkgs()
 
 T3_BENCH_NAME = "t3_bench_perf_budget.bench_scan_suffixes"
 T3_EXPECTED_PER_ITER = 36
+# In Blood v0.0.26, `blood bench` evaluates a fixed 3-iteration checksum probe
+# independent of `total_iters` / `--samples`. `oracle_t3_tests.blood` separately
+# asserts `fixed_batch_iters: .Some(10u64) => 360u64`.
+T3_BENCH_CHECKSUM_ITERS = 3
 
 T6_MUTANTS = (
     "missing_file",
@@ -575,16 +580,6 @@ def grade_t2(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[
 
     shutil.copy2(oracle / "oracle_t2_tests.blood", work / "oracle_t2_tests.blood")
 
-    # Verify purity tier via blood test --list --json
-    rc, pl, out, err = run_blood(work, db, ["test", "--list", "oracle_t2_tests.blood"])
-    tier = ""
-    if rc == 0 and pl:
-        for ch in pl.get("choices", []):
-            if str(ch.get("name", "")).endswith("purity last item"):
-                tier = str(ch.get("tier", ""))
-                break
-    steps.append(check_step("purity_tier_pure", tier == "Pure", f"tier={tier!r}"))
-
     # Run native oracle tests
     rc, pl, out, err = run_blood(work, db, ["test", "oracle_t2_tests.blood"])
     ok = (
@@ -596,9 +591,38 @@ def grade_t2(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[
     )
     steps.append(check_step("oracle_tests_native", ok, short_diag(pl, out, err) if not ok else f"passed={pl.get('passed')}"))
 
-    # Run purity test on VM engine
+    # Verify purity strictly via real VM execution (v0.0.26 `test --list` is plan-only and omits `tier`).
     rc, pl, out, err = run_blood(work, db, ["test", "oracle_t2_tests.blood", "-k", "purity last item", "--engine", "vm"])
-    ok_vm = rc == 0 and bool(pl) and pl.get("ok") is True and int(pl.get("passed", 0)) >= 1
+    tier = ""
+    engine = ""
+    refusal = ""
+    if pl:
+        for ch in pl.get("choices", []):
+            if str(ch.get("name", "")).endswith("purity last item"):
+                tier = str(ch.get("tier", ""))
+                engine = str(ch.get("engine", ""))
+                refusal = str(ch.get("refusal", ""))
+                break
+    purity_ok = (
+        tier == "Pure"
+        and engine == "vm"
+        and bool(pl)
+        and int(pl.get("refused", 0)) == 0
+    )
+    purity_detail = (
+        f"tier={tier!r} engine={engine!r}"
+        if purity_ok
+        else f"tier={tier!r} engine={engine!r} refusal={refusal!r} {short_diag(pl, out, err)}".strip()
+    )
+    steps.append(check_step("purity_tier_pure", purity_ok, purity_detail))
+    ok_vm = (
+        rc == 0
+        and bool(pl)
+        and pl.get("ok") is True
+        and int(pl.get("passed", 0)) >= 1
+        and int(pl.get("failed", 0)) == 0
+        and int(pl.get("refused", 0)) == 0
+    )
     steps.append(check_step("oracle_purity_vm", ok_vm, short_diag(pl, out, err) if not ok_vm else f"passed={pl.get('passed')}"))
 
     # Run trap check via isolated wrapper workspace with TrapChild FFI symbols (POSIX only)
@@ -672,8 +696,7 @@ def grade_t3(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list[
         _is_int(total_iters)
         and total_iters > 0
         and _is_int(checksum)
-        and checksum >= total_iters * T3_EXPECTED_PER_ITER
-        and checksum % T3_EXPECTED_PER_ITER == 0
+        and checksum == T3_BENCH_CHECKSUM_ITERS * T3_EXPECTED_PER_ITER
     )
     bench_ok = (
         rc == 0
@@ -956,6 +979,21 @@ def check_no_unaudited_deps(ws: pathlib.Path) -> tuple[bool, str]:
     return len(bad) == 0, "ok" if not bad else ",".join(bad)
 
 
+def _isolate_workspace_member(ws_dir: pathlib.Path, member_name: str) -> None:
+    """Keep only `member_name` in `workspace.blood` so v0.0.26 (#8271) treats its `entry` as a root."""
+    ws_manifest_path = ws_dir / "workspace.blood"
+    ws_manifest = parse_manifest_file(ws_manifest_path)
+    ws_resolved = ws_dir.resolve()
+    target_dir = (ws_dir / member_name).resolve()
+    member_dirs, _errors = _expand_workspace_members(ws_dir, ws_manifest)
+    for mdir in member_dirs:
+        rm = mdir.resolve()
+        if rm != target_dir and rm != ws_resolved and rm.is_relative_to(ws_resolved):
+            shutil.rmtree(rm, ignore_errors=False)
+    ws_manifest["members"] = [member_name]
+    ws_manifest_path.write_text(render_manifest_value(ws_manifest) + "\n", encoding="utf-8")
+
+
 def run_plugin_cap_probe(
     ws: pathlib.Path,
     probe_file: pathlib.Path,
@@ -966,6 +1004,7 @@ def run_plugin_cap_probe(
     probe_ws = tmp / f"probe_{expected_cap.strip('.')}"
     probe_db = tmp / f"probe_db_{expected_cap.strip('.')}"
     copy_tree(ws, probe_ws)
+    _isolate_workspace_member(probe_ws, "plugin")
     plugin_manifest_path = probe_ws / "plugin" / "package.blood"
     plugin_manifest = parse_manifest_file(plugin_manifest_path)
     # Keep the agent's `caps` (and omission thereof!) untouched; only route entry to the probe main.
@@ -2379,10 +2418,11 @@ def grade_t14(ws: pathlib.Path, oracle: pathlib.Path, tmp: pathlib.Path) -> list
         )
     )
 
-    # Capability probe: core must reject std.sys.Fs even with an entrypoint inside core.
+    # Capability probe: isolate `core` as a root (v0.0.26 #8271) so `core.entry` is checked.
     probe_ws = tmp / "probe_core_fs"
     probe_db = tmp / "probe_core_fs_db"
     copy_tree(ws, probe_ws)
+    _isolate_workspace_member(probe_ws, "core")
     core_mp_probe = probe_ws / "core" / "package.blood"
     core_manifest = parse_manifest_file(core_mp_probe)
     core_manifest["entry"] = "core.oracle_probe_fs.main"

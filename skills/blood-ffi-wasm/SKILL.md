@@ -16,15 +16,15 @@ On demand: `blood guide ffi`, `blood guide packages`, or `blood_probe.py --searc
 
 ## Exports, `abi.*` & Native Builds
 
-- `@export("sym") pub fn f(...) -> R`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Needs-free local-`ffi` roots can wire `provide { ... }` (not in fetched pkgs). **3 `@export` rules:** (1) only same-package `main`, tests, or needs-free exports may call it (share code via plain `fn`); (2) `[T]`/`mut [T]` allow `(NULL, 0)` empty, trap on `(NULL, n > 0)`; (3) no slice returns (use `Ptr<u8>` + `mut u32` or packed `u64`).
+- `@export("sym") pub fn f(...) -> R`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s (uncalled `extern service` ops with non-C return shapes are rejected). Needs-free local-`ffi` roots can wire `provide { ... }` (not in fetched pkgs). **3 `@export` rules:** (1) only same-package `main`, tests, or needs-free exports may call it (share code via plain `fn`); (2) `[T]`/`mut [T]` allow `(NULL, 0)` empty, trap on `(NULL, n > 0)`; (3) no slice returns (use `Ptr<u8>` + `mut u32` or packed `u64`).
 - Signal handlers: `@c_fn("sym", signal_safe: true)` (no `provide`/scopes/`@budget`).
 - `NULL` for `CStr`/`Ptr`/`MutPtr`/struct traps on entry (incl. `wasm32`) — use `Option<...>`. Native `cdylib`/`staticlib` return `0` on trap: check `blood_last_trap_code()` immediately on same thread.
 - **Two-phase sizing ABI:** return `-needed_bytes` when output buffer is too small; NUL-terminate error buffers sliced via `msg.floor_char_boundary(...)`. For images, prefer `image.probe` + `image.decode_into` (zero double buffer).
-- `@derive(abi.C, Copy)` (`@repr(C)`/`@repr(C, uN|iN)`; also on non-generic `fn`/`extern service` → `C_for_<name>() -> str`), `abi.Metal`, `abi.Wgsl`, `abi.Hlsl`, `abi.Swift`, `bind.Pack` (`binfmt` for LEB128).
+- `@derive(abi.C, Copy)` (`@repr(C)`/`@repr(C, uN|iN)`; also on non-generic `fn`/`extern service` → `C_for_<name>() -> str`, `_blood_abi_*`), `abi.Metal`, `abi.Wgsl`, `abi.Hlsl`, `abi.Swift`, `bind.Pack` (`binfmt` for LEB128).
 - `blood build PKG --emit cdylib --emit-header out.h -o libfoo.so` (header declares `blood_thread_enter`/`blood_thread_leave`, `blood_last_trap_code`/`blood_last_trap_msg`, `blood_cdylib_last_trap`).
 - `blood build PKG --emit staticlib --target ios-arm64 --rt-prefix NAME -o libfoo.a` — **Apple arm64 & Linux x86-64/arm64 (glibc/musl; not Android)** (unique `--rt-prefix` for 2+ libs). Apple triples: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos`/`visionos`/`watchos` + `-arm64`/`-sim-arm64`. SDKs: `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK`.
 - Linker flags: Windows `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (**bare ASCII basename `<= 64 B`**, auto-links `delayimp`); macOS `-Wl,-rpath,@loader_path/lib`; **Linux `$ORIGIN` refused**. Use `--opt z` (size) vs `--opt 3` (speed).
-- Hot-reload: `blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib` (`std.hot`). `--symbols` adds debug info on `build`/`run`.
+- Hot-reload (`hot_state_abi` v13): `blood build app.main --export-rt -o app` (ELF/Mach-O host, cannot combine with `--emit`) + `blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib` (`std.hot`). Root `pub` non-generic `@export` `--emit dylib` roots allow only non-`@indirect` `extern service` `needs` within the package's `ffi`; generic non-lib link roots and non-`main`/non-root `needs` are rejected. `--symbols` adds debug info on `build`/`run`.
 
 ## WebAssembly
 

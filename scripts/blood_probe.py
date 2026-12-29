@@ -221,13 +221,78 @@ def locate_blood() -> Path | None:
     return None
 
 
-def locate_blood_dev(blood_bin: Path | None = None) -> Path | None:
+def _parse_version_tuple(version: str | None) -> tuple[int, int, int] | None:
+    if not version:
+        return None
+    m = re.match(r"^\s*v?(\d+)\.(\d+)\.(\d+)", version)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def _version_at_least(version: str | None, minimum: tuple[int, int, int]) -> bool:
+    parsed = _parse_version_tuple(version)
+    return parsed is not None and parsed >= minimum
+
+
+def _is_under_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _preferred_toolchain_dirs(blood_bin: Path | None, version: str | None = None) -> list[Path]:
+    """Return installed ~/.blood/toolchains/<ver> dirs when blood_bin dispatches via ~/.blood."""
+    home = safe_home()
+    if home is None:
+        return []
+    blood_home = home / ".blood"
+    toolchains = blood_home / "toolchains"
+    if not safe_is_dir(toolchains):
+        return []
+    if blood_bin is not None:
+        try:
+            resolved = blood_bin.resolve()
+            blood_home_res = blood_home.resolve()
+        except OSError:
+            return []
+        if not _is_under_dir(resolved, blood_home_res):
+            return []
+    dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(cand: Path) -> None:
+        if cand not in seen and safe_is_dir(cand):
+            seen.add(cand)
+            dirs.append(cand)
+
+    if version:
+        vnorm = version[1:] if version.startswith("v") else version
+        _add(toolchains / f"v{vnorm}")
+        _add(toolchains / vnorm)
+    tc = (os.environ.get("BLOOD_TOOLCHAIN") or "").strip()
+    if tc:
+        tc_norm = tc[1:] if tc.startswith("v") else tc
+        _add(toolchains / f"v{tc_norm}")
+        _add(toolchains / tc)
+    return dirs
+
+
+def locate_blood_dev(blood_bin: Path | None = None, version: str | None = None) -> Path | None:
     """Locate sibling `blood-dev` utility bundled with Blood toolchains."""
     is_win = os.name == "nt" or sys.platform == "win32"
     names = ("blood-dev.exe", "blood-dev") if is_win else ("blood-dev",)
 
     def _is_exec(p: Path) -> bool:
         return safe_is_file(p) and (is_win or os.access(p, os.X_OK))
+
+    for tc_dir in _preferred_toolchain_dirs(blood_bin, version=version):
+        for exe_name in names:
+            cand = tc_dir / exe_name
+            if _is_exec(cand):
+                return cand
 
     if blood_bin is not None:
         dirs: list[Path] = [blood_bin.parent]
@@ -777,20 +842,29 @@ def run_capture(
 
 def iter_share_dirs(blood_bin: Path | None, version: str | None, cwd: Path | None = None) -> list[Path]:
     candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+
+    for tc_dir in _preferred_toolchain_dirs(blood_bin, version=version):
+        _add(tc_dir / "share")
     if blood_bin is not None:
         try:
             bin_path = blood_bin if blood_bin.is_absolute() or cwd is None else (cwd / blood_bin)
             resolved_dir = bin_path.resolve().parent
-            candidates.append(resolved_dir / "share")
-            candidates.append(resolved_dir.parent / "share" / "blood")
+            _add(resolved_dir / "share")
+            _add(resolved_dir.parent / "share" / "blood")
         except OSError:
             pass
     home = safe_home()
     if version and home is not None:
-        candidates.append(home / ".blood" / "toolchains" / f"v{version}" / "share")
+        _add(home / ".blood" / "toolchains" / f"v{version}" / "share")
     win_local = os.environ.get("LOCALAPPDATA")
     if win_local:
-        candidates.append(Path(win_local) / "Programs" / "Blood" / "share" / "blood")
+        _add(Path(win_local) / "Programs" / "Blood" / "share" / "blood")
     return candidates
 
 
@@ -817,6 +891,7 @@ def resolve_share_bundle(blood_bin: Path | None, version: str | None, cwd: Path 
         "upgrade_md": None,
         "api_diff_txt": None,
         "refs_dir": None,
+        "guide_dir": None,
         "examples_dir": None,
         "migrations_dir": None,
         "share_skill_version": None,
@@ -837,6 +912,9 @@ def resolve_share_bundle(blood_bin: Path | None, version: str | None, cwd: Path 
     refs_dir = share / "skill" / "references"
     if safe_is_dir(refs_dir):
         bundle["refs_dir"] = str(refs_dir)
+    guide_dir = share / "guide"
+    if safe_is_dir(guide_dir):
+        bundle["guide_dir"] = str(guide_dir)
     examples_dir = share / "skill" / "examples"
     if safe_is_dir(examples_dir):
         bundle["examples_dir"] = str(examples_dir)
@@ -1301,13 +1379,14 @@ def inspect_env(cwd: Path) -> dict:
             "skill_md",
             "upgrade_md",
             "api_diff_txt",
+            "guide_dir",
             "examples_dir",
             "share_skill_version",
             "share_version_skew",
         ):
             blood_info[key] = bundle[key]
 
-    blood_dev_bin = locate_blood_dev(blood_bin)
+    blood_dev_bin = locate_blood_dev(blood_bin, version=blood_info["version"])
     blood_dev_info: dict = {
         "path": str(blood_dev_bin) if blood_dev_bin else None,
         "version": None,
@@ -1912,6 +1991,15 @@ def iter_ref_files(bundle: dict) -> list[tuple[str, Path]]:
             for p in sorted(refs_dir.glob("*.md")):
                 if safe_is_file(p):
                     files.append((f"skill/references/{p.name}", p))
+        except OSError:
+            pass
+    guide_dir_s = bundle.get("guide_dir")
+    if guide_dir_s:
+        guide_dir = Path(guide_dir_s)
+        try:
+            for p in sorted(guide_dir.glob("*.md")):
+                if safe_is_file(p):
+                    files.append((f"guide/{p.name}", p))
         except OSError:
             pass
     mig_dir_s = bundle.get("migrations_dir")
@@ -3759,7 +3847,13 @@ def run_health(
     fetch_limit = limit if include_deps else min(200, max(limit * 5, 50))
     map_cmd = [str(blood_bin), "--json", "map", "--hotspots", "--smells", "--deps", "--limit", str(fetch_limit)]
     lint_cmd = [str(blood_bin), "--json", "lint", "--dead"]
-    if os.environ.get("BLOOD_DAEMON") == "1":
+    daemon_parallel = os.environ.get("BLOOD_DAEMON") == "1"
+    if daemon_parallel:
+        vrc, vout = run_short([str(blood_bin), "--version"], cwd=cwd, timeout=3.0)
+        vm = VER_RE.search(vout.splitlines()[0]) if vrc == 0 and vout else None
+        if vm and _version_at_least(vm.group(1), (0, 0, 26)):
+            daemon_parallel = False
+    if daemon_parallel:
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_map = pool.submit(run_capture, map_cmd, cwd, timeout)
             fut_lint = pool.submit(run_capture, lint_cmd, cwd, timeout)
@@ -3771,8 +3865,9 @@ def run_health(
         if lint_rc == 2 and "query engine is unavailable" in f"{lint_out}\n{lint_err}".lower():
             lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=timeout)
     else:
-        # Without BLOOD_DAEMON=1, Blood's query store holds an exclusive file lock per invocation;
-        # sequential execution avoids guaranteed lock contention and is measurably faster.
+        # Without an active daemon (or on Blood >= 0.0.26 where blood daemon is removed),
+        # Blood's query store holds an exclusive file lock per invocation; sequential execution
+        # avoids guaranteed lock contention and is measurably faster.
         map_rc, map_out, map_err = run_capture(map_cmd, cwd=cwd, timeout=timeout)
         lint_rc, lint_out, lint_err = run_capture(lint_cmd, cwd=cwd, timeout=timeout)
 
@@ -4804,6 +4899,7 @@ def run_doctor(cwd: Path) -> dict:
         "skill_md": b["skill_md"],
         "upgrade_md": b["upgrade_md"],
         "api_diff_txt": b["api_diff_txt"],
+        "guide_dir": b.get("guide_dir"),
         "examples_dir": b["examples_dir"],
     }
 
@@ -4816,8 +4912,12 @@ def run_doctor(cwd: Path) -> dict:
     git_dir = manifest_root or cwd
     git_info = inspect_git_status(git_dir)
 
+    daemon_removed = _version_at_least(active_ver, (0, 0, 26))
     daemon_val = os.environ.get("BLOOD_DAEMON")
-    daemon_enabled = daemon_val == "1"
+    daemon_enabled = (not daemon_removed) and daemon_val == "1"
+    extra_daemon_vars = sorted(
+        k for k in os.environ if k.startswith("BLOOD_DAEMON") and k != "BLOOD_DAEMON" and os.environ[k] != ""
+    )
 
     clang_path = tools.get("clang")
     clang_ok = bool(c["ok"])
@@ -4866,7 +4966,14 @@ def run_doctor(cwd: Path) -> dict:
             f"git tree has {git_info['dirty_count']} modified and {git_info['untracked_count']} untracked "
             "file(s); `blood rewrite --apply` will refuse without --allow-dirty"
         )
-    if daemon_val is not None and daemon_val != "" and daemon_val not in ("0", "1"):
+    if daemon_removed:
+        if daemon_val is not None and daemon_val != "":
+            warnings.append(
+                f"BLOOD_DAEMON is removed in Blood 0.0.26 (#9314) and ignored (got {daemon_val!r}); unset it"
+            )
+        for dk in extra_daemon_vars:
+            warnings.append(f"{dk} is removed in Blood 0.0.26 (#9314) and ignored; unset it")
+    elif daemon_val is not None and daemon_val != "" and daemon_val not in ("0", "1"):
         warnings.append(
             f"BLOOD_DAEMON={daemon_val!r} is unrecognized (use '1' to enable or '0'/unset to disable)"
         )
@@ -4924,7 +5031,7 @@ def run_doctor(cwd: Path) -> dict:
             "is_compiler_repo": m["is_compiler_repo"],
         },
         "git": git_info,
-        "blood_daemon": {"value": daemon_val, "enabled": daemon_enabled},
+        "blood_daemon": {"value": daemon_val, "enabled": daemon_enabled, "removed": daemon_removed},
         "toolchain_deps": {
             "clang": {
                 "path": clang_path,
@@ -6602,6 +6709,15 @@ def format_doctor(data: dict) -> str:
     g = data["git"]
     deps = data["toolchain_deps"]
     lp = data["linux_perf"]
+    daemon_info = data["blood_daemon"]
+    if daemon_info.get("removed"):
+        daemon_text = (
+            f"{daemon_info['value']} (removed in 0.0.26, ignored)"
+            if daemon_info["value"]
+            else "removed in 0.0.26 (ignored)"
+        )
+    else:
+        daemon_text = daemon_info["value"] or "unset"
     lines = [
         f"Doctor: {'OK' if data['ok'] else 'FAIL'} ({data['cwd']})",
         f"- Blood: {b['raw_version'] or 'missing'} ({b['path'] or 'not found'})",
@@ -6611,7 +6727,7 @@ def format_doctor(data: dict) -> str:
         f"- Rewrite passes ({len(data.get('rewrite_passes') or [])}): {', '.join(data.get('rewrite_passes') or []) or 'none'}",
         f"- Manifest: {m['path'] or 'none'} (pin={m['toolchain_pin'] or 'none'}, status={m['pin_status']})",
         f"- Git: in_repo={g['in_repo']} dirty={g['dirty_count']} untracked={g['untracked_count']} rewrite_apply_blocked={g['rewrite_apply_blocked']}",
-        f"- BLOOD_DAEMON: {data['blood_daemon']['value'] or 'unset'}",
+        f"- BLOOD_DAEMON: {daemon_text}",
         f"- Deps: clang={'ok' if deps['clang']['ok'] else 'missing/old/unknown'} ld.lld={'ok' if deps['ld_lld']['ok'] else 'missing'} wasm-ld={'ok' if deps['wasm_ld']['ok'] else 'missing'} llvm-profdata={'ok' if deps['llvm_profdata']['ok'] else 'missing'}",
         f"- blood-lint.json: {'yes' if data['blood_lint_json']['present'] else 'no'}",
     ]

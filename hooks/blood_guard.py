@@ -19,9 +19,11 @@ import re
 import sys
 import urllib.parse
 
-SINGLE_UNAUDITED_PKGS = frozenset({"bls", "jwt", "kzg", "merkle", "secp256k1", "tls"})
-PAIR_UNAUDITED_PKGS = frozenset({("tls", "io"), ("http", "tls")})
-UNAUDITED_CRYPTO_PKGS = SINGLE_UNAUDITED_PKGS | frozenset({"tls.io", "http.tls", "http/tls", "tls/io"})
+SINGLE_UNAUDITED_PKGS = frozenset({"bls", "crypto", "jwt", "kzg", "merkle", "secp256k1", "tls"})
+PAIR_UNAUDITED_PKGS = frozenset({("crypto", "openssl"), ("tls", "io"), ("tls", "openssl"), ("http", "tls")})
+UNAUDITED_CRYPTO_PKGS = SINGLE_UNAUDITED_PKGS | frozenset(
+    {"crypto.openssl", "crypto/openssl", "tls.io", "tls/io", "tls.openssl", "tls/openssl", "http.tls", "http/tls"}
+)
 BLOOD_GLOBAL_VALUE_FLAGS = frozenset(
     {
         "--db",
@@ -64,7 +66,25 @@ TEST_VALUE_FLAGS = frozenset(
 HYPHEN_UNAUDITED_PKGS = frozenset(
     f"{pfx}{pkg}"
     for pfx in ("blood-", "blood_")
-    for pkg in (SINGLE_UNAUDITED_PKGS | frozenset({"tls-io", "tls_io", "http-tls", "http_tls", "tls.io", "http.tls"}))
+    for pkg in (
+        SINGLE_UNAUDITED_PKGS
+        | frozenset(
+            {
+                "crypto-openssl",
+                "crypto_openssl",
+                "crypto.openssl",
+                "tls-io",
+                "tls_io",
+                "tls.io",
+                "tls-openssl",
+                "tls_openssl",
+                "tls.openssl",
+                "http-tls",
+                "http_tls",
+                "http.tls",
+            }
+        )
+    )
 )
 WRAPPER_CMDS = frozenset({"env", "command", "exec", "sudo", "time", "nice", "nohup", "setsid", "stdbuf", "xargs", "chrt", "taskset"})
 WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
@@ -106,7 +126,7 @@ DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
 REL_WIN_PREFIX_RE = re.compile(r"^\.\.?\\$")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^/]*(/.*)?$")
 SCP_GIT_RE = re.compile(r"^[^/@\s]+@[^:/\s]+:(.+)$")
-WIN_PKG_PREFIXES = frozenset({"pkg", "http", "tls", "bls", "jwt", "kzg", "merkle", "secp256k1"})
+WIN_PKG_PREFIXES = frozenset({"pkg", "http", "tls", "bls", "crypto", "jwt", "kzg", "merkle", "secp256k1"})
 BLOOD_WORD_RE = re.compile(r"\bblood\b")
 BLOOD_CMD_RE = re.compile(
     r"\bblood\s+(?:v?\d+\.\d+(?:\.\d+)?|cli|new|check|test|build|run|lint|map|show|profile|bench|pkg|toolchain|rewrite|load|cache|update|daemon|lsp|guide)\b"
@@ -1363,7 +1383,7 @@ def _unquote_bounded(val: str) -> str:
 
 
 def _matches_unaudited_token(tok: str) -> bool:
-    return tok in SINGLE_UNAUDITED_PKGS or tok in ("tls.io", "http.tls") or tok in HYPHEN_UNAUDITED_PKGS
+    return tok in UNAUDITED_CRYPTO_PKGS or tok in HYPHEN_UNAUDITED_PKGS
 
 
 def _is_unaudited_path(val: str, *, _check_query: bool = True) -> bool:
@@ -1775,8 +1795,9 @@ def check_run_command(
                     "decision": "ask",
                     "reason": (
                         f"Unaudited pre-alpha Blood crypto/TLS package (`{hit}`): Blood's crypto and TLS "
-                        "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `jwt`, `kzg`, `merkle`, `secp256k1`, "
-                        "`tls`, `tls.io`, `http.tls`) are unaudited and not for production. Confirm adding it."
+                        "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `crypto`, `crypto.openssl`, `jwt`, `kzg`, "
+                        "`merkle`, `secp256k1`, `tls`, `tls.io`, `tls.openssl`, `http.tls`) are unaudited and "
+                        "not for production. Confirm adding it."
                     ),
                 }
         elif sub == "cache" and ask_result is None:
@@ -2145,8 +2166,9 @@ def _unaudited_manifest_ask(base: str, lit: str) -> dict:
         "decision": "ask",
         "reason": (
             f"Manifest edit to `{base}` references `{lit}` — Blood crypto/TLS packages "
-            "(pkg/tls, pkg/tls/io, pkg/http/tls, pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, "
-            "pkg/secp256k1) are unaudited and not for production use. Confirm this change?"
+            "(pkg/crypto, pkg/crypto/openssl, pkg/tls, pkg/tls/io, pkg/tls/openssl, pkg/http/tls, "
+            "pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, pkg/secp256k1) are unaudited and not for "
+            "production use. Confirm this change?"
         ),
     }
 

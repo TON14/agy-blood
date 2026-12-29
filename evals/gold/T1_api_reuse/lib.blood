@@ -51,10 +51,10 @@ pub fn StringArena.len(a: StringArena) -> u64 {
 
 pub fn encode_frame(payload: [u8]) -> Option<Vec<u8>> {
     if payload.len() > 0xFFFFFFFFu64 { return .None }
-    let w = std.bytes.Writer.with_capacity(4u64 + payload.len())
+    let w: Vec<u8> = Vec.with_capacity<u8>(4u64 + payload.len())
     w.push_u32_le(payload.len().to_u32())
     w.push_bytes(payload)
-    .Some(move w.into_vec())
+    .Some(move w)
 }
 
 pub fn decode_frame(frame: [u8]) -> Option<Vec<u8>> {

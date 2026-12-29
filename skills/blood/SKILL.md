@@ -13,17 +13,13 @@ Via `blood_probe.py` (path from `SessionStart`): `--env`, `--catalog`, `--search
 
 CLI: `blood map --sig` / `--file PATH --kind fn|type|trait|impl|test --names --limit N`; `blood show --docs|--callers|--expanded SYM...`; `blood guide list` (`overview`, `language`, `ownership`, `effects`, `traps`, `std`, `style`, `naming`).
 
-Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closures, Rule P/P′, DI layers, clone ladder, contracts, `std.SoA`) and [references/std-gems.md](references/std-gems.md) (containers, `Bytes.*`, `std.*`, `cli.*`, `bind.*`, all 90 `pkg/*` prefixes, `@derive`).
+Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closures, Rule P/P′, DI layers, clone ladder, contracts, `std.SoA`) and [references/std-gems.md](references/std-gems.md) (containers, `Bytes.*`, `std.*`, `cli.*`, `bind.*`, all 91 `pkg/*` prefixes, `@derive`).
 
 ## CLI Workflow, Store Model & `--json`
 
-- **Order:** `blood test` (`--dev` default; `blood run` defaults `--dev`; `--update` may mutate sources); `blood check` first for type/API/new-file/upgrade/`main()`/`caps` edits or before `--read-only-store`. Finish: `blood check && blood lint` (+ `blood build`, `--release` default). `--format=compact` on green runs; `BLOOD_DAEMON=1` (`check`/`build` only); `blood --help-all` lists all verbs.
-- **Store:** `--slot`, `--frozen`, `--read-only-store` (needs prior `blood check`), `--store-branch` (**not** on `test`).
-- **`--json`:**
-  - `check`/`load` includes `route`, `stage`, `packages`, `head`, `generation`, `ok`, `diagnostics` (no `span`/`code`), `peak_rss_bytes`, `work`.
-  - `lint` includes `schema_version: 1`, `count`, `errors`, `warnings`, `advice`, `findings` (`--dead` adds `dead`: `dead`, `test_only`, `dead_count`).
-  - `test` (`--list`) includes `ok`, `listed`, `picked`, `executed`, `cached`, `passed`, `failed`, `skipped`, `refused`, `omitted`, `exclusions`, `refusals`, `choices`, `exit_code`. `build` refuses (exit `2`) without `ENTRY`, emitting `{ ok: false, error }` without `message`. `map`/`show`/`bench`/`profile` accept `--json`.
-  - CLI parse errors include `{ ok: false, error, message }`: exit `1` host refusals (`workspace_refused`); exit `2` parse errors, `no_project`, `no_store` (note `build` missing-`ENTRY` omits `message`). **`run`/`lsp` reject `--json`.**
+- **Order:** `blood test` (`--dev` default; `blood run` defaults `--dev`; `--update` may mutate sources); `blood check` first for type/API/new-file/upgrade/`main()`/`caps` edits or before `--read-only-store`. Finish: `blood check && blood lint` (+ `blood build`, `--release` default; `--export-rt` for hot-reload host). `--format=compact` on green runs; `--offline`, `blood pkg search`, `blood lsp --stdio`; `blood guide` reads `share/guide/`; `blood --help-all` lists verbs.
+- **Store:** `--slot`, `--frozen`, `--read-only-store` (prior `blood check`), `--store-branch` (**not** on `test`). Foreign `--db`/`BLOOD_DB` exits `2` (non-`load`).
+- **`--json`:** `check`/`load` (`route`, `stage`, `packages`, `head`, `generation`, `ok`, `diagnostics`, `peak_rss_bytes`, `work`); `lint` (`schema_version: 1`, `count`, `errors`, `warnings`, `advice`, `findings`; `--dead` adds `dead`: `dead`, `test_only`, `dead_count`); `test --list` (plan-only, omits prep metadata); `show --expanded --json` (`ExpandedDefJson`); `build` refuses (exit `2`) without `ENTRY` (no `message`). `map` exits `1` on missing path; `bench --compare` exits `1` on `0` hits; CLI errors emit `{ ok: false, error, message }` (`1` host refusal, `2` parse/`no_project`/`no_store`). **`run`/`lsp` reject `--json`.**
 
 ## Core Laws & Traps
 
@@ -33,8 +29,10 @@ Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closure
 - Asymmetric `std.sys`: `Fs.read_text(p)` vs free `std.sys.write_text(p, s)`; `Stdio.write_out` / `eprintln`. `std.sys.MemFs()` (parens optional in `provide`); `std.sys.Env.Fixed(move map: std.sys.EnvMap)` takes `std.sys.EnvMap` (`std.sys.EnvMap.empty()` / `EnvMap.from(...)`, not 0-arg).
 - `defer`/`errdefer`: structured exits only (not traps); avoid `for x in vec` inside `defer` when mutating `vec`. `loop (i: u64 = 0) { continue(i + 1) }`; `while expr is Pat`; `is` binds tighter than `??`; `provide { std.mem.Arena } { .. }`.
 - `s.len()`, `view T`, `get_view`/`get_cloned`, `std.mem.take`; **`let tail: view str = s[a..b]`** (omitting `: view str` may heap-alloc `>23B`). `std.sys.Stat.len` (`u64`); `std.os.args()[0]` (1st arg); match `std.os.target()` directly (no `wasm()` helper).
+- **Silent pattern trap (#7118):** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) ALWAYS binds a local — write `{ CONST: CONST }`. Scalar views peel in patterns/`??`/`?`; `??` checks widened fallback; `tag"..." catch` wraps `finish()` in `?`; `for` binders enforce viewness.
+- **`std.Storable` & deps:** `std.Storable` excludes capture-free `fn(...)`, `CancelToken`, `ScopeFrame`, `Task`, `BorrowedFd`; `SoA` refuses borrowed fields (`Field.may_borrow`). Rejects undeclared pkg refs (#8925), outside `internal/*` deps (#8533); dep `entry` is not a root (#8271).
 - `std.u64.MAX`, `.Some(x)`/`.None`/`.Ok(x)`/`.Err(e)`, `fail .Bad` (no `::`). `x.to_u64()` (no `as`): source signedness; float→int saturates (NaN→`0`).
 - `str.clear()` taints `Pure` tests to `HostEffectful` (`let s = ""` or `Bytes.clear()`). `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>`. Plain `<T>` requires `Discard` (`<T: ?Discard>` for linear).
 - `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `|x|`, capturing `fn(...)`). Tests: `assert false` or `std.test.{fail_msg,assert_msg,assert_eq}`.
 
-Essentials: `std.SecureMap`, `std.BTreeMap`, `std.VecDeque`, `std.mem.{Arena,take}`, `std.r#test.TempDir` (`std.test.TempDir`), `std.sys.MemFs()`. Unaudited crypto/TLS: `rules/AGENTS.md`. Review via `blood-reviewer` (`--review-pack`).
+Essentials: `std.SecureMap`, `std.BTreeMap`, `std.VecDeque`, `std.mem.{Arena,take}`, `std.r#test.TempDir`, `std.sys.MemFs()`. Unaudited crypto/TLS: `rules/AGENTS.md`. Review via `blood-reviewer`.

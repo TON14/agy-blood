@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.9.2)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.10.0)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.9.2")
+        self.assertEqual(manifest["version"], "0.10.0")
         logo_rel = manifest["logo"]
         self.assertIsInstance(logo_rel, str)
         self.assertFalse(Path(logo_rel).is_absolute(), f"logo must be relative: {logo_rel}")
@@ -1430,7 +1430,8 @@ class TestBloodProbeAndCoverage(_IsolatedCacheTestCase):
             check=True,
         )
         cat = json.loads(cat_proc.stdout)
-        self.assertGreaterEqual(len(cat["verbs"]), 19)
+        min_verbs = 18 if blood_probe._version_at_least(cat.get("version"), (0, 0, 26)) else 19
+        self.assertGreaterEqual(len(cat["verbs"]), min_verbs)
         self.assertGreaterEqual(len(cat["flags_by_verb"].get("test", [])), 15)
         self.assertGreaterEqual(len(cat["topics"]), 16)
         self.assertEqual(len(cat["pkg_categories"]), 10)
@@ -1472,6 +1473,25 @@ class TestBloodProbeAndCoverage(_IsolatedCacheTestCase):
         self.assertTrue(json.loads(flag_proc.stdout)["cli"])
 
         audit_env = os.environ.copy()
+        tasks_data = json.loads((ROOT / "evals" / "tasks.json").read_text(encoding="utf-8"))
+        target_tc = str(tasks_data.get("toolchain") or "")
+        active_ver = cat.get("version")
+        active_tuple = blood_probe._parse_version_tuple(active_ver)
+        target_tuple = blood_probe._parse_version_tuple(target_tc)
+        if (
+            not audit_env.get("BLOOD_TOOLCHAIN")
+            and target_tc
+            and active_tuple is not None
+            and target_tuple is not None
+            and active_tuple < target_tuple
+        ):
+            tc_dir = Path.home() / ".blood" / "toolchains" / f"v{target_tc}"
+            if tc_dir.is_dir():
+                audit_env["BLOOD_TOOLCHAIN"] = target_tc
+            else:
+                self.skipTest(
+                    f"coverage audit targets Blood {target_tc} (active {active_ver}; install v{target_tc} or set BLOOD_TOOLCHAIN)"
+                )
         if not audit_env.get("BLOOD_CACHE_DIR"):
             orig_xdg = self._saved_cache_env.get("XDG_CACHE_HOME")
             orig_local = self._saved_cache_env.get("LOCALAPPDATA")
@@ -5929,6 +5949,364 @@ class TestV092Upgrades(_IsolatedCacheTestCase):
                 any(expect_sub in h for h in d_al.get("std", [])),
                 f"live alias {alias_q} missed {expect_sub}: {d_al}",
             )
+
+
+class TestV0100Upgrades(_IsolatedCacheTestCase):
+    """Cross-OS tests for v0.10.0 Blood 0.0.26 support and 0.0.25 compatibility."""
+
+    PROBE = ROOT / "scripts" / "blood_probe.py"
+
+    def _clean_daemon_env(self, base: dict[str, str]) -> dict[str, str]:
+        return {k: v for k, v in base.items() if not k.startswith("BLOOD_DAEMON")}
+
+    def _make_version_stub_env(
+        self,
+        t: Path,
+        ver: str,
+        *,
+        with_guide_dir: bool = False,
+    ) -> tuple[Path, dict[str, str]]:
+        bindir = t / "bin"
+        skill_dir = bindir / "share" / "skill"
+        (skill_dir / "examples").mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        (skill_dir / ".version").write_text(f"{ver}\n", encoding="utf-8")
+        if with_guide_dir:
+            guide_dir = bindir / "share" / "guide"
+            guide_dir.mkdir(parents=True, exist_ok=True)
+            (guide_dir / "overview.md").write_text("# overview\n", encoding="utf-8")
+            (guide_dir / "concurrency.md").write_text("# concurrency\n", encoding="utf-8")
+            (guide_dir / "ignore.txt").write_text("not markdown\n", encoding="utf-8")
+        make_py_stub(
+            bindir,
+            "blood",
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            f"if args == ['--version']: print('blood {ver}'); sys.exit(0)\n"
+            "if args == ['rewrite', '--list']: print('explicit-visibility'); sys.exit(0)\n"
+            "sys.exit(0)\n",
+        )
+        make_py_stub(bindir, "clang", 'print("clang version 18.0.0")')
+        env = self._clean_daemon_env(
+            {
+                "PATH": path_with(bindir, include_git=False),
+                "HOME": str(t / "nohome"),
+                "USERPROFILE": str(t / "nohome"),
+            }
+        )
+        return bindir, self._iso_env(env)
+
+    def test_guard_unaudited_crypto_and_openssl_packages(self) -> None:
+        ask_cmds = (
+            "blood pkg add crypto",
+            "blood pkg add crypto.openssl",
+            "blood pkg add pkg/crypto/openssl@0.0.26",
+            "blood pkg add tls.openssl",
+            "blood pkg add pkg/tls/openssl",
+            "blood pkg add --test crypto.openssl",
+            "blood pkg add blood-crypto-openssl",
+            "blood pkg add blood_crypto_openssl",
+            "blood pkg add blood-tls-openssl",
+            "blood pkg add https://github.com/org/blood-crypto-openssl.git",
+            r"blood pkg add C:\ws\pkg\crypto",
+            r"blood pkg add C:\ws\pkg\crypto\openssl",
+            r"blood pkg add C:\ws\pkg\tls\openssl",
+            r"C:\Users\dev\.blood\bin\blood.exe pkg add crypto",
+            "blood pkg add --offline crypto",
+            "blood pkg add --offline crypto.openssl",
+            "blood pkg add --offline tls.openssl",
+        )
+        for cmd in ask_cmds:
+            res = blood_guard.check_run_command(cmd)
+            self.assertEqual(res.get("decision"), "ask", f"expected ask for {cmd!r}, got {res!r}")
+
+        allow_cmds = (
+            "blood pkg search crypto",
+            "blood pkg add cryptography",
+            "blood pkg add my_crypto_util",
+            "blood pkg add --dry-run crypto",
+            "blood pkg add --dry-run crypto.openssl",
+            "blood pkg add --dry-run tls.openssl",
+        )
+        for cmd in allow_cmds:
+            res = blood_guard.check_run_command(cmd)
+            self.assertEqual(res, {}, f"false positive for {cmd!r}: {res!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pkg_file = t / "package.blood"
+            ws_file = t / "workspace.blood"
+
+            for pkg_lit in (
+                'Dep { name: "crypto", source: .Blood }',
+                'Dep { name: "crypto.openssl", source: .Blood }',
+                'Dep { name: "tls.openssl", source: .Blood }',
+                'Dep { name: "app", path: "pkg/crypto/openssl" }',
+                'Dep { name: "app", path: "pkg/tls/openssl" }',
+            ):
+                content = f'Package {{ name: "app", caps: [], deps: [{pkg_lit}] }}\n'
+                res = blood_guard.evaluate(
+                    {"toolCall": {"name": "write_file", "args": {"Path": str(pkg_file), "Content": content}}, "cwd": str(t)}
+                )
+                self.assertEqual(res.get("decision"), "ask", f"expected ask for {pkg_lit!r}, got {res!r}")
+
+            for grant_lit in (
+                'Grant { via: ["app", "crypto"] }',
+                'Grant { via: ["app", "crypto.openssl"] }',
+                'Grant { via: ["app", "tls.openssl"] }',
+            ):
+                content = f'Workspace {{ members: ["app"], grants: [{grant_lit}] }}\n'
+                res = blood_guard.evaluate(
+                    {"toolCall": {"name": "write_file", "args": {"Path": str(ws_file), "Content": content}}, "cwd": str(t)}
+                )
+                self.assertEqual(res.get("decision"), "ask", f"expected ask for {grant_lit!r}, got {res!r}")
+
+            for safe_lit in (
+                'Dep { name: "cryptography", source: .Blood }',
+                'Dep { name: "my_crypto_util", source: .Blood }',
+            ):
+                content = f'Package {{ name: "app", caps: [], deps: [{safe_lit}] }}\n'
+                res = blood_guard.evaluate(
+                    {"toolCall": {"name": "write_file", "args": {"Path": str(pkg_file), "Content": content}}, "cwd": str(t)}
+                )
+                self.assertEqual(res, {}, f"false positive for {safe_lit!r}: {res!r}")
+
+    def test_daemon_removed_on_026_and_preserved_on_025(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "ws"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "ws", caps: [] }\n', encoding="utf-8")
+
+            t26 = t / "v26"
+            t26.mkdir()
+            _bin26, env26 = self._make_version_stub_env(t26, "0.0.26", with_guide_dir=True)
+            t25 = t / "v25"
+            t25.mkdir()
+            _bin25, env25 = self._make_version_stub_env(t25, "0.0.25", with_guide_dir=False)
+
+            daemon_keys = [k for k in os.environ if k.startswith("BLOOD_DAEMON")]
+            saved_keys = ("PATH", "HOME", "USERPROFILE", "LOCALAPPDATA", "BLOOD_CC", "BLOOD_TOOLCHAIN", *daemon_keys)
+            saved = {k: os.environ.get(k) for k in saved_keys}
+            try:
+                for dk in daemon_keys:
+                    os.environ.pop(dk, None)
+                os.environ.pop("LOCALAPPDATA", None)
+                os.environ.pop("BLOOD_CC", None)
+                os.environ.pop("BLOOD_TOOLCHAIN", None)
+
+                # 0.0.26 with BLOOD_DAEMON unset -> NO tip, NO warning.
+                os.environ["PATH"] = env26["PATH"]
+                os.environ["HOME"] = env26["HOME"]
+                os.environ["USERPROFILE"] = env26["USERPROFILE"]
+                doc26_unset = blood_probe.run_doctor(ws)
+                self.assertIs(doc26_unset["blood_daemon"]["removed"], True)
+                self.assertIs(doc26_unset["blood_daemon"]["enabled"], False)
+                self.assertIsNone(doc26_unset["blood_daemon"]["value"])
+                self.assertFalse(any("BLOOD_DAEMON" in tip for tip in doc26_unset.get("tips", [])), doc26_unset)
+                self.assertFalse(any("BLOOD_DAEMON" in w for w in doc26_unset.get("warnings", [])), doc26_unset)
+                self.assertIn("removed in 0.0.26 (ignored)", blood_probe.format_doctor(doc26_unset))
+                sess26_unset = run_hook(
+                    HOOK_SCRIPT_SESSION,
+                    {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                    env_extra=env26,
+                    env_unset=("BLOOD_CC", "BLOOD_DAEMON", "BLOOD_DAEMON_SOCK", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+                )
+                msg26_unset = sess26_unset["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertNotIn("BLOOD_DAEMON", msg26_unset)
+
+                # 0.0.26 with BLOOD_DAEMON=0, BLOOD_DAEMON=1, and BLOOD_DAEMON_SOCK -> #9314 warnings.
+                for val in ("0", "1"):
+                    os.environ["BLOOD_DAEMON"] = val
+                    doc26_val = blood_probe.run_doctor(ws)
+                    self.assertIs(doc26_val["blood_daemon"]["removed"], True)
+                    self.assertIs(doc26_val["blood_daemon"]["enabled"], False)
+                    warns = "\n".join(doc26_val.get("warnings", []))
+                    self.assertIn("#9314", warns)
+                    self.assertIn("BLOOD_DAEMON", warns)
+                    self.assertIn(f"{val} (removed in 0.0.26, ignored)", blood_probe.format_doctor(doc26_val))
+                    sess26_val = run_hook(
+                        HOOK_SCRIPT_SESSION,
+                        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                        env_extra=dict(env26, BLOOD_DAEMON=val),
+                        env_unset=("BLOOD_CC", "BLOOD_DAEMON_SOCK", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+                    )
+                    msg26_val = sess26_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("#9314", msg26_val)
+                    self.assertIn("BLOOD_DAEMON", msg26_val)
+                    self.assertNotIn("resident daemon", msg26_val)
+
+                os.environ.pop("BLOOD_DAEMON", None)
+                os.environ["BLOOD_DAEMON_SOCK"] = str(t / "daemon.sock")
+                try:
+                    doc26_sock = blood_probe.run_doctor(ws)
+                    self.assertTrue(
+                        any("BLOOD_DAEMON_SOCK" in w and "#9314" in w for w in doc26_sock.get("warnings", [])),
+                        doc26_sock,
+                    )
+                    sess26_sock = run_hook(
+                        HOOK_SCRIPT_SESSION,
+                        {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                        env_extra=dict(env26, BLOOD_DAEMON_SOCK=str(t / "daemon.sock")),
+                        env_unset=("BLOOD_CC", "BLOOD_DAEMON", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+                    )
+                    msg26_sock = sess26_sock["injectSteps"][0]["systemMessage"]["systemMessage"]
+                    self.assertIn("BLOOD_DAEMON_SOCK", msg26_sock)
+                    self.assertIn("#9314", msg26_sock)
+                finally:
+                    os.environ.pop("BLOOD_DAEMON_SOCK", None)
+
+                # 0.0.25 preserves tip when unset and enables daemon when BLOOD_DAEMON=1.
+                os.environ["PATH"] = env25["PATH"]
+                os.environ["HOME"] = env25["HOME"]
+                os.environ["USERPROFILE"] = env25["USERPROFILE"]
+                doc25_unset = blood_probe.run_doctor(ws)
+                self.assertIs(doc25_unset["blood_daemon"]["removed"], False)
+                self.assertIs(doc25_unset["blood_daemon"]["enabled"], False)
+                self.assertTrue(any("BLOOD_DAEMON" in tip for tip in doc25_unset.get("tips", [])), doc25_unset)
+                self.assertFalse(any("BLOOD_DAEMON" in w for w in doc25_unset.get("warnings", [])), doc25_unset)
+
+                os.environ["BLOOD_DAEMON"] = "1"
+                doc25_on = blood_probe.run_doctor(ws)
+                self.assertIs(doc25_on["blood_daemon"]["removed"], False)
+                self.assertIs(doc25_on["blood_daemon"]["enabled"], True)
+                self.assertFalse(any("#9314" in w for w in doc25_on.get("warnings", [])), doc25_on)
+                sess25_on = run_hook(
+                    HOOK_SCRIPT_SESSION,
+                    {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                    env_extra=dict(env25, BLOOD_DAEMON="1"),
+                    env_unset=("BLOOD_CC", "BLOOD_DAEMON_SOCK", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+                )
+                msg25_on = sess25_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("BLOOD_DAEMON=1 enabled", msg25_on)
+                self.assertNotIn("#9314", msg25_on)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_resolve_share_bundle_iter_ref_files_and_session_guide_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "app"
+            ws.mkdir()
+            (ws / "package.blood").write_text('Package { name: "app", caps: [] }\n', encoding="utf-8")
+
+            t26 = t / "v26"
+            t26.mkdir()
+            bin26, env26 = self._make_version_stub_env(t26, "0.0.26", with_guide_dir=True)
+            bundle26 = blood_probe.resolve_share_bundle(bin26 / "blood", "0.0.26")
+            expected_guide = str((bin26 / "share" / "guide").resolve())
+            self.assertEqual(bundle26["guide_dir"], expected_guide)
+            ref_labels26 = [label for label, _p in blood_probe.iter_ref_files(bundle26)]
+            self.assertIn("guide/concurrency.md", ref_labels26)
+            self.assertIn("guide/overview.md", ref_labels26)
+            self.assertNotIn("guide/ignore.txt", ref_labels26)
+
+            sess26 = run_hook(
+                HOOK_SCRIPT_SESSION,
+                {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                env_extra=env26,
+                env_unset=("BLOOD_CC", "BLOOD_DAEMON", "BLOOD_DAEMON_SOCK", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+            )
+            msg26 = sess26["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn(f"Live guide cards: `{expected_guide}`", msg26)
+
+            t25 = t / "v25"
+            t25.mkdir()
+            bin25, env25 = self._make_version_stub_env(t25, "0.0.25", with_guide_dir=False)
+            bundle25 = blood_probe.resolve_share_bundle(bin25 / "blood", "0.0.25")
+            self.assertIsNone(bundle25["guide_dir"])
+            ref_labels25 = [label for label, _p in blood_probe.iter_ref_files(bundle25)]
+            self.assertFalse(any(label.startswith("guide/") for label in ref_labels25), ref_labels25)
+
+            sess25 = run_hook(
+                HOOK_SCRIPT_SESSION,
+                {"workspacePaths": [str(ws)], "cwd": str(ws)},
+                env_extra=env25,
+                env_unset=("BLOOD_CC", "BLOOD_DAEMON", "BLOOD_DAEMON_SOCK", "BLOOD_TOOLCHAIN", "LOCALAPPDATA"),
+            )
+            msg25 = sess25["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertNotIn("Live guide cards:", msg25)
+
+    def test_version_at_least_edge_cases(self) -> None:
+        cases = (
+            ("0.0.26", (0, 0, 26), True),
+            ("v0.0.26", (0, 0, 26), True),
+            ("  v0.0.26-rc.1+build.4", (0, 0, 26), True),
+            ("0.0.26-alpha.1", (0, 0, 26), True),
+            ("0.1.0", (0, 0, 26), True),
+            ("1.0.0", (0, 0, 26), True),
+            ("0.0.25", (0, 0, 26), False),
+            ("v0.0.25-rc.2", (0, 0, 26), False),
+            (None, (0, 0, 26), False),
+            ("", (0, 0, 26), False),
+            ("unknown", (0, 0, 26), False),
+            ("0.0", (0, 0, 26), False),
+        )
+        for ver, minimum, expected in cases:
+            self.assertIs(
+                blood_probe._version_at_least(ver, minimum),
+                expected,
+                f"_version_at_least({ver!r}, {minimum!r}) != {expected!r}",
+            )
+
+    def test_shim_dispatch_locate_blood_dev_and_iter_share_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_home = t / "home"
+            tc25 = fake_home / ".blood" / "toolchains" / "v0.0.25"
+            tc26 = fake_home / ".blood" / "toolchains" / "v0.0.26"
+            for tc in (tc25, tc26):
+                (tc / "share" / "skill").mkdir(parents=True)
+                make_py_stub(tc, "blood", f'print("blood {tc.name[1:]}")')
+                make_py_stub(tc, "blood-dev", f'print("blood-dev {tc.name[1:]}")')
+
+            blood25_exe = next(p for p in (tc25 / "blood.cmd", tc25 / "blood") if p.is_file())
+            bdev26_exe = next(p for p in (tc26 / "blood-dev.cmd", tc26 / "blood-dev") if p.is_file())
+            shim_dir = fake_home / ".blood" / "bin"
+            shim_dir.mkdir(parents=True)
+            if os.name != "nt":
+                shim = shim_dir / "blood"
+                shim.symlink_to(blood25_exe)
+            else:
+                shim = make_py_stub(shim_dir, "blood", 'print("blood 0.0.26")')
+
+            custom_dir = t / "custom_blood"
+            (custom_dir / "share" / "skill").mkdir(parents=True)
+            custom_blood = make_py_stub(custom_dir, "blood", 'print("blood 0.0.26")')
+            custom_bdev = make_py_stub(custom_dir, "blood-dev", 'print("blood-dev custom")')
+
+            saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "BLOOD_TOOLCHAIN", "PATH", "LOCALAPPDATA")}
+            try:
+                os.environ["HOME"] = str(fake_home)
+                os.environ["USERPROFILE"] = str(fake_home)
+                os.environ.pop("LOCALAPPDATA", None)
+                os.environ["PATH"] = str(t / "empty_path")
+
+                # Reported version beats stale BLOOD_TOOLCHAIN on shim under ~/.blood/.
+                os.environ["BLOOD_TOOLCHAIN"] = "0.0.25"
+                self.assertEqual(blood_probe.locate_blood_dev(shim, version="0.0.26"), bdev26_exe)
+                self.assertEqual(blood_probe.locate_blood_dev(shim, version="v0.0.26"), bdev26_exe)
+                self.assertEqual(blood_probe.iter_share_dirs(shim, "0.0.26")[0], tc26 / "share")
+                self.assertEqual(blood_probe.iter_share_dirs(shim, "v0.0.26")[0], tc26 / "share")
+
+                # Without reported version, BLOOD_TOOLCHAIN still guides shim dispatch.
+                os.environ["BLOOD_TOOLCHAIN"] = "0.0.26"
+                self.assertEqual(blood_probe.locate_blood_dev(shim, version=None), bdev26_exe)
+                self.assertEqual(blood_probe.iter_share_dirs(shim, None)[0], tc26 / "share")
+
+                # Custom binary outside ~/.blood/ is never overridden by ~/.blood/toolchains or BLOOD_TOOLCHAIN.
+                self.assertEqual(blood_probe.locate_blood_dev(custom_blood, version="0.0.26"), custom_bdev)
+                self.assertEqual(blood_probe.iter_share_dirs(custom_blood, "0.0.26")[0], (custom_dir / "share").resolve())
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":
