@@ -286,6 +286,7 @@ EXPLAIN_EXTRA_CODES = (
     "unsupported_service_needs",
     "multi_letter_generic",
     "cache_keys",
+    "blood_repo",
     "dbg_in_release",
     "unsupported:closure",
     "remove_front_in_loop",

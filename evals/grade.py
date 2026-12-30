@@ -23,6 +23,7 @@ _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
     {
         "bls",
         "crypto",
+        "crypto.awslc",
         "crypto.openssl",
         "jwt",
         "kzg",
@@ -30,6 +31,7 @@ _FALLBACK_UNAUDITED_CRYPTO_TLS_PKGS = frozenset(
         "secp256k1",
         "tls",
         "tls.io",
+        "tls.awslc",
         "tls.openssl",
         "http.tls",
         "quic",

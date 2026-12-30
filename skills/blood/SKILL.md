@@ -13,7 +13,7 @@ Via `blood_probe.py` (path from `SessionStart`): `--env`, `--catalog`, `--search
 
 CLI: `blood map --sig|--hotspots|--smells|--deps` / `--file PATH --kind fn|type|trait|impl|test --names --limit N`; `blood show --docs|--callers|--expanded SYM...`; `blood guide list` (`overview`, `language`, `ownership`, `effects`, `traps`, `std`, `style`, `naming`).
 
-Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closures, Rule P/P′, DI layers, clone ladder, contracts, `std.SoA`) and [references/std-gems.md](references/std-gems.md) (containers, `Bytes.*`, `std.*`, `cli.*`, `bind.*`, all 91 `pkg/*` prefixes, `@derive`).
+Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closures, Rule P/P′, DI layers, clone ladder, contracts, `std.SoA`) and [references/std-gems.md](references/std-gems.md) (containers, `Bytes.*`, `std.*`, `cli.*`, `bind.*`, all 92 `pkg/*` prefixes, `@derive`).
 
 ## CLI Workflow, Store Model & `--json`
 
@@ -32,7 +32,7 @@ Deep refs: [references/syntax-effects.md](references/syntax-effects.md) (closure
 - **Silent pattern trap (#7118):** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) ALWAYS binds a local — write `{ CONST: CONST }`. Scalar views peel in patterns/`??`/`?`; `??` checks widened fallback; `tag"..." catch` wraps `finish()` in `?`; `for` binders enforce viewness.
 - **`std.Storable` & deps:** `std.Storable` excludes capture-free `fn(...)`, `CancelToken`, `ScopeFrame`, `Task`, `BorrowedFd`; `SoA` refuses borrowed fields (`Field.may_borrow`). Rejects undeclared pkg refs (#8925), outside `internal/*` deps (#8533); dep `entry` is not a root (#8271).
 - `std.u64.MAX`, `.Some(x)`/`.None`/`.Ok(x)`/`.Err(e)`, `fail .Bad` (no `::`). `x.to_u64()` (no `as`): source signedness; float→int saturates (NaN→`0`).
-- `str.clear()` taints `Pure` tests to `HostEffectful` (`let s = ""` or `Bytes.clear()`). `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>`. Plain `<T>` requires `Discard` (`<T: ?Discard>` for linear).
+- `str.clear()` taints `Pure` tests to `HostEffectful` (`let s = ""` or `Bytes.clear()`). `match move x` / `let .Some(v) = x else { return }` for `Option<linear T>`. Plain `<T>` requires `Discard` (`<T: ?Discard>` for linear, incl. `std.Box` + `into_inner` on `0.0.27+`). `std.Unsafe` shares `provide { ... }` (`0.0.28+`).
 - `"$name ${user.name}"`, `s.push(t)`, `r#"..."#`, `//`/`///` (no `/* */`, `+` on `str`, `|x|`, capturing `fn(...)`). Tests: `test "ok" { assert false }` (no `@test fn`) or `std.test.{fail_msg,assert_msg,assert_eq}`.
 
 Essentials: `std.SecureMap`, `std.BTreeMap`, `std.VecDeque`, `std.mem.{Arena,take}`, `std.r#test.TempDir`, `std.sys.MemFs()`. Unaudited crypto/TLS: `rules/AGENTS.md`. Review via `blood-reviewer`.

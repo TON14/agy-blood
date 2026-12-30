@@ -23,9 +23,24 @@ import urllib.parse
 HOOK_DEADLINE_SECS = 2.2
 
 SINGLE_UNAUDITED_PKGS = frozenset({"bls", "crypto", "jwt", "kzg", "merkle", "quic", "secp256k1", "tls"})
-PAIR_UNAUDITED_PKGS = frozenset({("crypto", "openssl"), ("tls", "io"), ("tls", "openssl"), ("http", "tls"), ("http", "h3")})
+PAIR_UNAUDITED_PKGS = frozenset({("crypto", "awslc"), ("crypto", "openssl"), ("tls", "io"), ("tls", "awslc"), ("tls", "openssl"), ("http", "tls"), ("http", "h3")})
 UNAUDITED_CRYPTO_PKGS = SINGLE_UNAUDITED_PKGS | frozenset(
-    {"crypto.openssl", "crypto/openssl", "tls.io", "tls/io", "tls.openssl", "tls/openssl", "http.tls", "http/tls", "http.h3", "http/h3"}
+    {
+        "crypto.awslc",
+        "crypto/awslc",
+        "crypto.openssl",
+        "crypto/openssl",
+        "tls.io",
+        "tls/io",
+        "tls.awslc",
+        "tls/awslc",
+        "tls.openssl",
+        "tls/openssl",
+        "http.tls",
+        "http/tls",
+        "http.h3",
+        "http/h3",
+    }
 )
 BLOOD_GLOBAL_VALUE_FLAGS = frozenset(
     {
@@ -73,12 +88,18 @@ HYPHEN_UNAUDITED_PKGS = frozenset(
         SINGLE_UNAUDITED_PKGS
         | frozenset(
             {
+                "crypto-awslc",
+                "crypto_awslc",
+                "crypto.awslc",
                 "crypto-openssl",
                 "crypto_openssl",
                 "crypto.openssl",
                 "tls-io",
                 "tls_io",
                 "tls.io",
+                "tls-awslc",
+                "tls_awslc",
+                "tls.awslc",
                 "tls-openssl",
                 "tls_openssl",
                 "tls.openssl",
@@ -1826,8 +1847,8 @@ def check_run_command(
                     "decision": "ask",
                     "reason": (
                         f"Unaudited pre-alpha Blood crypto/TLS package (`{hit}`): Blood's crypto and TLS "
-                        "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `crypto`, `crypto.openssl`, `jwt`, `kzg`, "
-                        "`merkle`, `secp256k1`, `tls`, `tls.io`, `tls.openssl`, `http.tls`, `quic`, `http.h3`) are unaudited and "
+                        "(`std.crypto`, BLAKE3 in `std.hash`, `bls`, `crypto`, `crypto.awslc`, `crypto.openssl`, `jwt`, `kzg`, "
+                        "`merkle`, `secp256k1`, `tls`, `tls.io`, `tls.awslc`, `tls.openssl`, `http.tls`, `quic`, `http.h3`) are unaudited and "
                         "not for production. Confirm adding it."
                     ),
                 }
@@ -2197,7 +2218,7 @@ def _unaudited_manifest_ask(base: str, lit: str) -> dict:
         "decision": "ask",
         "reason": (
             f"Manifest edit to `{base}` references `{lit}` — Blood crypto/TLS packages "
-            "(pkg/crypto, pkg/crypto/openssl, pkg/tls, pkg/tls/io, pkg/tls/openssl, pkg/http/tls, "
+            "(pkg/crypto, pkg/crypto/awslc, pkg/crypto/openssl, pkg/tls, pkg/tls/io, pkg/tls/awslc, pkg/tls/openssl, pkg/http/tls, "
             "pkg/quic, pkg/http/h3, pkg/jwt, pkg/bls, pkg/kzg, pkg/merkle, pkg/secp256k1) are unaudited and not for "
             "production use. Confirm this change?"
         ),

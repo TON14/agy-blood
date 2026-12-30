@@ -116,6 +116,7 @@ BLOOD_ENV_KEYS = [
     "BLOOD_DB",
     "BLOOD_IOS_SDK",
     "BLOOD_JOBS",
+    "BLOOD_LLVM_BIN",
     "BLOOD_LOG",
     "BLOOD_NO_VERDICT_CACHE",
     "BLOOD_OBJ_CACHE",
@@ -3151,7 +3152,7 @@ def _index_live_cli_diagnostics(
 
     lint_help = _get_verb_help("lint")
     if lint_help:
-        for code in ("multi_letter_generic", "cache_keys"):
+        for code in ("multi_letter_generic", "cache_keys", "blood_repo"):
             if code in lint_help:
                 snippet = _extract_centered_snippet(lint_help, code, _MAX_EXPLAIN_CHARS)
                 add(

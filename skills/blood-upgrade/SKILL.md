@@ -1,6 +1,6 @@
 ---
 name: blood-upgrade
-description: Upgrading Blood projects across pre-alpha releases (v0.0.23→v0.0.24→v0.0.25→v0.0.26+). Use when updating the compiler, reading UPGRADE.md or to-*.blood recipes, updating package.lock, or running blood rewrite and lint --fix.
+description: Upgrading Blood projects across pre-alpha releases (v0.0.23→…→v0.0.28+). Use when updating the compiler, reading UPGRADE.md or to-*.blood recipes, updating package.lock, or running blood rewrite and lint --fix.
 ---
 
 # Upgrading Blood Projects
@@ -13,21 +13,18 @@ Pre-alpha `0.x` (no back-compat). Exact order (`blood guide upgrading`):
 4. **Rewrites (Linux/macOS live fs only; Windows exits `2`):** prefix `BLOOD_TOOLCHAIN=X.Y.Z` (or `local`) until `toolchain:` is bumped, or min-pin exits `2`. Run `BLOOD_TOOLCHAIN=X.Y.Z blood rewrite --list` first (never assume a pass is enabled; `flip-visibility` is disabled until cutover). Preview `BLOOD_TOOLCHAIN=X.Y.Z blood rewrite --to X.Y.Z [--from A.B.C] [--in DIR]...`, then `--apply` (loop across bridge releases; **`--to` bumps `toolchain:` unless `--in`**). **`--to` and `leading-dot` batch atomically; syntax-only `--pass`/`RULES.blood` commit per file.** Requires clean Git tree (or `--allow-dirty`). **Scope gap:** `rewrite` scans only the root package — also grep nested `examples/*`, `bench/*`, `conformance/*`, and CI tarball pins (`pinned-commits.json`, `.github/workflows/*.yml`).
 5. **Autofix & verify:** `blood lint --fix --dry-run` → `blood lint --fix` (**no clean-tree guard**; **`--frozen` rejects `lint --fix` without `--dry-run`**; autofixes 4 rules: `redundant_self_copy`, `needless_clone`, `dead_provide_arena`, `needless_get_cloned`; skips `unmarked_copy`), then **`blood check` → `blood test` → `blood lint`** (+ `blood build`).
 
-## `v0.0.25` → `v0.0.26` Migration (`UPGRADE.md` + `to-0.0.26.blood`)
+## `v0.0.27` → `v0.0.28` (`UPGRADE.md` + `to-0.0.28.blood`)
 
-- **Run:** `BLOOD_TOOLCHAIN=0.0.26` (or `local`): `blood pkg update` → `blood pkg fetch` → `blood rewrite --to 0.0.26 --from 0.0.25` → `--apply` (`--allow-dirty` if dirty); new built-in pass `--pass drop-batches`. Versions: min pin `0.0.26`, `CACHE_FORMAT` 43, `WIRE_VERSION` 32, `FORM_VERSION` 5, `hot_state_abi` v13.
-- **Manual `package.blood` edits:** add `otel.http` (`.Stdio` newly required for former `otel`-only callers; drop removed `log.otlp`; add direct `otel` dep if naming `otel.Header`, with no `Grant`); drop `caps: [.Fs]` from `audio`/`audio.sfx` (now `caps: []`); drop removed `ui.inbox` / removed `ui.inbox.darwin`.
-- **Silent & format changes:** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) ALWAYS binds a local — write `{ CONST: CONST }` (`#7118`). `wyhash`/`WyHash` digests change on non-zero input; `kv` SST v4 rejects v3 (`Error.Corrupt`); `gpu` `CacheHeader` misses (`#9953`).
-- **Removed/replaced:** `daemon`, `BLOOD_DAEMON*` (`#9314`), `blood-dev` `changelog`; `std.bytes.Writer`→`Vec<u8>` (`#8654`), `MmapAdvice`/`FileAdvice`→`std.sys.AccessAdvice`, `gzip.Bits`→`std.compress.deflate.Bits`, `bitmap.Dense`→`std.BitSet`, `binfmt.{SpanCursor,ByteSink}`→`Reader`/`Vec<u8>`, `pg.{Uuid,Bound}`→`std.{Uuid,Bound}`, `Compression.None`→`Identity`, `walk.RawWalk`→`walk.Walk.next_raw` (`#9385`). **Added bounds/errors:** `std.Storable` on 13 generic fns (`Secret.from_mut`, `filter_map_fold`, `grpc`, `http`, `sql.each`, `ui.View`, `verify.Spec`); `ClientReactorCore` `submit_{open,read,close}` fail `ClientError` (`#9927`).
+- **Run:** `blood pkg update` → `blood rewrite --to 0.0.28 --from 0.0.27` → `--apply`. Same store/cache/ABI as `0.0.27` (`CACHE_FORMAT` 47, `WIRE_VERSION` 33, `HOT_LEASE_UNWIND_ABI` 2).
+- **Removed/replaced:** `crypto.openssl.{Sys,Live}` & `tls.openssl.{Sys,Live}` → `crypto.awslc.{Sys,Live}` & `tls.awslc.{Sys,Live}` via `Ffi.archives` (`awslc` `v5.19.0-1`; no `RsaPssPss*`; Argon2 enabled; PBKDF2 `> INT_MAX` → `InvalidParams`). Replace `Dep`/`Grant` before `pkg lock`.
+- **Changed & behavior:** `ui.Input.Wheel` (`notch`, `page`), `ui.engine.Ephemera` (`wheel_kind`), `ui.engine.ScrollAt` (`wheel*`); `otel` sends `otel.USER_AGENT` (`OTel-OTLP-Exporter-blood/0.0.28`); `cli.report` exits `1` on non-`BrokenPipe` stdout errors; `--read-only-store` fetches `Ffi.archives` (`--frozen`/`--offline` stay offline); `banned_knob_name` (`lexicon`) adds `Ctx`/`Ctrl`/`Err` + `service`/`trait`/non-public; `std.Unsafe` allowed beside sibling providers; `std.ffi.{Ptr, MutPtr, CFn}` origin checked.
 
-## `v0.0.23` → `v0.0.24` → `v0.0.25` Highlights
+## `v0.0.26` → `v0.0.27` (`UPGRADE.md` + `to-0.0.27.blood`)
 
-- From `v0.0.23`, update deps first, then run `blood rewrite --to 0.0.24 --from 0.0.23` and `--apply` (no new breaking changes in `v0.0.25`).
-- Key `to-0.0.24.blood` renames/removals (add new direct deps manually — `rewrite` does not edit `package.blood`):
-  - `ui.motion.*` (34 items) → `motion.*`; `ui.render_plan.{Texture,Fence}` → `gpu.{ResourceId,Fence}` (`Leases` → `LeaseTracker`); `ui.web.Wakeup` → `ui.Wakeup`; `ui.srgb_u8_to_linear` → `color.from_srgb_u8`; `ui.engine.{I64_MAX,I64_MIN}` → `std.i64.{MAX,MIN}`.
-  - `otel.{TraceId,SpanId}` → `std.log.{TraceId,SpanId}`; `otel.SpanContext` → `otel.TraceContext` (`TraceFlags` removed).
-  - `http.TraceContext` → `std.log.SpanContext`; free `parse_traceparent` in `std.log` → `std.log.SpanContext.parse_traceparent`.
-  - `vt.{KITTY_PLACEHOLDER,KITTY_DIACRITIC_COUNT,kitty_diacritic_index}` & `ui.terminal.KITTY_PLACEHOLDER_CP` → `ui.tokens.*`.
-  - `http.{Pool,Fetch*}` removed → `http.Client.{Live,Reactor}` (**`timeout = 0` flip:** disables a phase ceiling instead of timing out immediately as `FetchRequest.timeout_ms = 0` did).
-  - `image.png.{try_fast_inflate,build_gen_lit,...}` removed → `image.png.inflate_rows` / `inflate_rows_with_cap`.
-- `v0.0.25` fixes: `#8143` (`test_caps` for `test_deps` derives), `#8147` (loop-body `view_escapes` regression), `#8352` (ThinLTO cold trap-section globals), `#8148` (cold-check perf), `#8367` (batched layout/header demands).
+- **`Grant.source` order:** add `source: .Blood` or `.Git { url, path? }` to root `Grant`s (and `.Random` for `bsqlite`/`sql.sqlite`) **before** `BLOOD_TOOLCHAIN=local blood pkg update && blood rewrite --to 0.0.27 --from 0.0.26 --apply --allow-dirty` (`.blood-version` is manual). Versions: `CACHE_FORMAT` 47, `WIRE_VERSION` 33, `SIG_HASH_DOMAIN` `b2.sig.v17`, `hot_state_abi` v14, `HOT_LEASE_UNWIND_ABI` 2, `hot_box_tag` v2 (rebuild host+dylib together).
+- **Breaking:** `tls.Tls` (+`open_server`/`accept`/`close_server`/`tls.Server`/`tls.Disabled`) & `crypto.Crypto` explicit in `needs` across `http`/`grpc`/`pg`/`sql.pg`/`redis`/`jwt`/`ui.terminal`; `http.ClientTls*` & `tls.UnauditedStore` removed (provide `tls.Unaudited` once at root/test). `bsqlite`/`sql.sqlite` add `.Random` + `std.sys.Random`. `http.FileOptions` adds `dotfiles: .Forbid` (use `.WellKnown` for `/.well-known`). `grpc` adds `Deflate`/`Zstd` (`186` B header budget); `mcp` raises cap to 16 MiB & `2026-07-28`. `std` repeat-fill requires `T: std.Clone`; `std.Box<T: ?Discard>`; owned `@interior_mut` & `fork` inner stateful `provide` rejected; `wasm32` retires instance on trap; `blood_repo` gates repo-only lint rules (`unwired_export` now checks `pkg/`).
+
+## `v0.0.23` → `v0.0.26` Summary
+
+- **`v0.0.25` → `v0.0.26`:** `--pass drop-batches`; `daemon`/`BLOOD_DAEMON*` removed (`#9314`); `audio` `caps: []`; `{ CONST: CONST }` pattern trap (`#7118`); `std.bytes.Writer`→`Vec<u8>`; `MmapAdvice`→`std.sys.AccessAdvice`; `bitmap.Dense`→`std.BitSet`; `pg.{Uuid,Bound}`→`std.*`; `Compression.None`→`Identity`; `std.Storable` on 13 generic fns; `otel.http` `.Stdio` cap; `log.otlp` removed, `ui.inbox*` removed; `wyhash`/SST v4 breaks.
+- **`v0.0.23` → `v0.0.24` (`0.0.25` had no breaks):** `ui.motion.*`→`motion.*`, `http.{Pool,Fetch*}`→`http.Client.{Live,Reactor}` (`timeout=0` disables ceiling), `otel.{TraceId,SpanId}`→`std.log.*`, `http.TraceContext`→`std.log.SpanContext`, `vt.KITTY_*`→`ui.tokens.*`.

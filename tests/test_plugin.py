@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.0.26-0.11.0)."""
+"""Deterministic stdlib-only cross-OS verifier for the agy-blood plugin (v0.0.28-0.12.0)."""
 
 from __future__ import annotations
 
@@ -243,7 +243,7 @@ class TestManifestAndDocs(unittest.TestCase):
         unknown = set(manifest) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown, set(), f"unknown plugin.json keys: {unknown}")
         self.assertEqual(manifest["name"], "agy-blood")
-        self.assertEqual(manifest["version"], "0.0.26-0.11.0")
+        self.assertEqual(manifest["version"], "0.0.28-0.12.0")
         tasks_ver = json.loads((ROOT / "evals" / "tasks.json").read_text(encoding="utf-8"))["toolchain"]
         self.assertTrue(
             manifest["version"].startswith(f"{tasks_ver}-"),
@@ -6005,20 +6005,33 @@ class TestV0100Upgrades(_IsolatedCacheTestCase):
     def test_guard_unaudited_crypto_and_openssl_packages(self) -> None:
         ask_cmds = (
             "blood pkg add crypto",
+            "blood pkg add crypto.awslc",
+            "blood pkg add pkg/crypto/awslc@0.0.28",
+            "blood pkg add tls.awslc",
+            "blood pkg add pkg/tls/awslc",
             "blood pkg add crypto.openssl",
             "blood pkg add pkg/crypto/openssl@0.0.26",
             "blood pkg add tls.openssl",
             "blood pkg add pkg/tls/openssl",
+            "blood pkg add --test crypto.awslc",
             "blood pkg add --test crypto.openssl",
+            "blood pkg add blood-crypto-awslc",
+            "blood pkg add blood_crypto_awslc",
+            "blood pkg add blood-tls-awslc",
+            "blood pkg add https://github.com/org/blood-crypto-awslc.git",
             "blood pkg add blood-crypto-openssl",
             "blood pkg add blood_crypto_openssl",
             "blood pkg add blood-tls-openssl",
             "blood pkg add https://github.com/org/blood-crypto-openssl.git",
             r"blood pkg add C:\ws\pkg\crypto",
+            r"blood pkg add C:\ws\pkg\crypto\awslc",
+            r"blood pkg add C:\ws\pkg\tls\awslc",
             r"blood pkg add C:\ws\pkg\crypto\openssl",
             r"blood pkg add C:\ws\pkg\tls\openssl",
             r"C:\Users\dev\.blood\bin\blood.exe pkg add crypto",
             "blood pkg add --offline crypto",
+            "blood pkg add --offline crypto.awslc",
+            "blood pkg add --offline tls.awslc",
             "blood pkg add --offline crypto.openssl",
             "blood pkg add --offline tls.openssl",
         )
@@ -6031,6 +6044,8 @@ class TestV0100Upgrades(_IsolatedCacheTestCase):
             "blood pkg add cryptography",
             "blood pkg add my_crypto_util",
             "blood pkg add --dry-run crypto",
+            "blood pkg add --dry-run crypto.awslc",
+            "blood pkg add --dry-run tls.awslc",
             "blood pkg add --dry-run crypto.openssl",
             "blood pkg add --dry-run tls.openssl",
         )
@@ -6045,6 +6060,10 @@ class TestV0100Upgrades(_IsolatedCacheTestCase):
 
             for pkg_lit in (
                 'Dep { name: "crypto", source: .Blood }',
+                'Dep { name: "crypto.awslc", source: .Blood }',
+                'Dep { name: "tls.awslc", source: .Blood }',
+                'Dep { name: "app", path: "pkg/crypto/awslc" }',
+                'Dep { name: "app", path: "pkg/tls/awslc" }',
                 'Dep { name: "crypto.openssl", source: .Blood }',
                 'Dep { name: "tls.openssl", source: .Blood }',
                 'Dep { name: "app", path: "pkg/crypto/openssl" }',
@@ -6058,6 +6077,8 @@ class TestV0100Upgrades(_IsolatedCacheTestCase):
 
             for grant_lit in (
                 'Grant { via: ["app", "crypto"] }',
+                'Grant { via: ["app", "crypto.awslc"], source: .Blood }',
+                'Grant { via: ["app", "tls.awslc"], source: .Blood }',
                 'Grant { via: ["app", "crypto.openssl"] }',
                 'Grant { via: ["app", "tls.openssl"] }',
             ):
